@@ -491,13 +491,14 @@ impl MkvMuxer {
             }
             MediaKind::Video => {
                 let nal_len = self.tracks[idx].nal_len;
-                if me_container::codec::split_annexb(&p.data).is_empty() {
+                let (out, any) = convert::annexb_to_avcc_checked(&p.data, nal_len);
+                if !any {
                     return Err(MediaError::Bitstream(format!(
                         "轨道 {} 的视频采样不是 Annex-B（找不到起始码）",
                         p.track_id
                     )));
                 }
-                Ok(convert::annexb_to_avcc(&p.data, nal_len))
+                Ok(out)
             }
             MediaKind::Audio if codec == CodecId::Aac => Ok(crate::mp4::strip_adts(&p.data)),
             _ => Ok(p.data.clone()),

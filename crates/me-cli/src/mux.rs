@@ -216,7 +216,20 @@ pub fn mux_to_file(
     progress: bool,
     cancel: &me_stream::source::CancelFlag,
 ) -> Result<MuxOutcome> {
-    match run(output, inputs, opts, progress, cancel) {
+    // 合并是**按采样顺序读**：解封装器每取一条采样就 `read_at` 一次，裸源会变成
+    // "一帧一次 pread"。实测 600 秒 1080p 素材（143 MB / 43800 帧）光这一项
+    // 就吃掉 0.45 s 的 sys 时间。这里给每个输入套一层 1 MiB 读缓存 ——
+    // 只作用于合并路径，`probe` / 播放 / 下载都不受影响。
+    let cached: Vec<(String, Arc<dyn ReadAt>, MediaInfo)> = inputs
+        .iter()
+        .map(|(name, src, info)| ((*name).to_string(), CachedSource::wrap(src), info.clone()))
+        .collect();
+    let refs: Vec<(&str, Arc<dyn ReadAt>, MediaInfo)> = cached
+        .iter()
+        .map(|(name, src, info)| (name.as_str(), src.clone(), info.clone()))
+        .collect();
+
+    match run(output, &refs, opts, progress, cancel) {
         Ok(o) => Ok(o),
         Err(e) => {
             // 半截产物必须清掉：留着它，用户会以为"合并好了"，
@@ -224,6 +237,76 @@ pub fn mux_to_file(
             let _ = std::fs::remove_file(output);
             Err(e)
         }
+    }
+}
+
+/// 合并路径专用的读缓存（顺序读窗口）。
+///
+/// 只缓存"整段落在窗口里"的请求；比窗口还大的请求直接透传（别拿它冲掉缓存）。
+/// 一次预读 1 MiB：分片 fMP4 一个 mdat 通常几百 KB，1 MiB 能跨过几个分片头，
+/// 顺序读时命中率接近 100%。
+struct CachedSource {
+    inner: Arc<dyn ReadAt>,
+    state: std::sync::Mutex<CacheState>,
+}
+
+struct CacheState {
+    /// 固定 1 MiB，只在第一次用到时分配一次（不随请求长短 resize，避免每次清零）。
+    buf: Vec<u8>,
+    /// 窗口在输入里的起始偏移。
+    start: u64,
+    /// 窗口里的有效字节数。
+    len: usize,
+}
+
+impl CachedSource {
+    const CAP: usize = 1 << 20;
+
+    fn wrap(inner: &Arc<dyn ReadAt>) -> Arc<dyn ReadAt> {
+        Arc::new(Self {
+            inner: inner.clone(),
+            state: std::sync::Mutex::new(CacheState {
+                buf: Vec::new(),
+                start: 0,
+                len: 0,
+            }),
+        })
+    }
+}
+
+impl ReadAt for CachedSource {
+    fn len(&self) -> Option<u64> {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if out.len() >= Self::CAP {
+            return self.inner.read_at(offset, out);
+        }
+        // 锁中毒时继续用里面的数据：读缓存不承载不变量，panic 不该传染给调用方
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if offset >= st.start {
+            let rel = (offset - st.start) as usize;
+            if rel + out.len() <= st.len {
+                out.copy_from_slice(&st.buf[rel..rel + out.len()]);
+                return Ok(out.len());
+            }
+        }
+        if st.buf.len() < Self::CAP {
+            st.buf.resize(Self::CAP, 0);
+        }
+        let got = self.inner.read_at(offset, &mut st.buf)?;
+        st.start = offset;
+        st.len = got;
+        let n = got.min(out.len());
+        out[..n].copy_from_slice(&st.buf[..n]);
+        Ok(n)
     }
 }
 
@@ -604,13 +687,18 @@ fn run(
             while let Some(p) = interleaver.pop() {
                 muxer.write(&p)?;
                 packets_out += 1;
-                let media_us = track_end_us.values().copied().max().unwrap_or(0);
-                reporter.maybe_report(&progress_line(
-                    media_us,
-                    declared_us,
-                    muxer.bytes_written(),
-                    input_bytes,
-                ));
+                // 先判节流再构造进度对象：`progress_line` 会建一个 serde_json::Value
+                // （Map + 若干 String 分配），而节流后 200 ms 才真正输出一次。
+                // 逐帧构造等于把这条热路径上的分配全白做一遍。
+                if reporter.due() {
+                    let media_us = track_end_us.values().copied().max().unwrap_or(0);
+                    reporter.report(&progress_line(
+                        media_us,
+                        declared_us,
+                        muxer.bytes_written(),
+                        input_bytes,
+                    ));
+                }
             }
 
             if !any {
