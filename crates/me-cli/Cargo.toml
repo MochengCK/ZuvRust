@@ -32,6 +32,16 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 # 集成测试各自点名需要的模块：Cargo 的 required-features 会跳过不满足的组合。
+#
+# ⚠️ example 也必须声明 `required-features`：它 `use me_mux`，而 `me-mux` 是
+# optional 依赖（只有 `mux` 特性才带上）。CI 会跑
+# `cargo check --all-targets --no-default-features --features audio` 这类
+# **不含 mux** 的组合，`--all-targets` 连 example 一起编 —— 漏了这行就是
+# `unresolved import me_mux`（2026-12-09 CI 红在最后一步）。
+[[example]]
+name = "gen_bench"
+required-features = ["mux"]
+
 [[test]]
 name = "cli_contract"
 required-features = ["mux"]
