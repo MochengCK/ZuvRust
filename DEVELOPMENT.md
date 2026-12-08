@@ -1584,3 +1584,31 @@ cargo run --release -p me-cli --example gen_bench -- /tmp/zuvrust-bench 600 8000
 所以载荷只能先落临时文件。要消掉它得"预留 moov 空间 + 溢出降级"，会改变产物结构
 （多一个 `free` 盒）并引入一条难测的降级路径 —— **这一轮没做**，留待有明确需求时再评估。
 `.mkv` / `.ts` 没有这个二次拷贝，所以它们的 0.8 s 已经接近"读一遍 + 写一遍"的下限。
+
+### 8.4 不标准输入的对拍
+
+单次扫描与 SWAR 是**逐字节等价**的重写，所以验收不是"跑通了"，而是**与旧实现逐字节相同**：
+
+- `single_pass_scan_matches_reference_on_every_short_combination`：穷举长度 ≤ 9 的
+  `{00, 01, AA}` 全部组合（**11.8 万条**，含 3/4 字节起始码、连续起始码、空 NAL、
+  末尾只剩起始码、完全没有起始码）× 4 种 `nal_len`，逐条与"`split_annexb` + 逐个拷"的
+  参照实现比对；同时断言 `any` 与 `split_annexb(...).is_empty()` 一致。
+- `single_pass_scan_matches_reference_on_random_data`：2 万条随机数据（字节分布刻意偏向
+  `0x00`/`0x01`，命中起始码的概率远高于真实码流）× 4 种 `nal_len`。
+- `find_zero_finds_every_zero`：穷举 8 字节的 `{00, 01, FF}` 组合 × 全部起点，
+  逐个断言"第一个 0 的位置"—— SWAR 漏一个 0 就等于丢一个起始码。
+- `cached_source_reads_exactly_like_the_raw_source` / `..._streams_sequentially...`：
+  4000 次随机读 + 顺序流式读，与裸 `Cursor` 比**返回值与内容**；覆盖命中窗口、
+  跨窗口边界、比窗口大的请求、末尾短读、越界。
+
+端到端另有一组"不标准但真实"的用例（`me-cli/src/mux.rs`）：
+
+| 用例 | 为什么真实 |
+|---|---|
+| 一帧里 3 个 NAL（SPS+PPS+IDR，3/4 字节起始码混用） | TS 源转封装的常态 |
+| 一帧 1.5 MiB（超过 1 MiB 读缓存窗口） | 4K / 高码率的 I 帧 |
+| 采样时长为 0 + 起点 12.5 s | 分片输入的 `mvhd` 常是 0，HLS 分片不从 0 开始 |
+| 截断的输入 | 下载中断 / 磁盘满 —— 必须明确报错且**不留半截产物** |
+
+⚠️ 截断那条同时覆盖 `CachedSource` 的短读：缓存窗口要如实返回"只读到这么多"，
+不能补齐、也不能假装成功。

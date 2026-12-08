@@ -1539,4 +1539,324 @@ mod tests {
         // 段起点 1 秒 + 段内 0.5 秒 → 输出刻度 135000
         assert_eq!(shift_ticks(src, out, 500, 0, 1_000_000), 135_000);
     }
+
+    // ───────────────────── 读缓存的等价性（不能改变任何一个字节） ─────────────────────
+
+    /// 造一段"每个字节都不同"的数据：内容错位一眼就能看出来。
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// 随机偏移/长度的读，必须与直接读**返回值与内容都一致**。
+    ///
+    /// 覆盖：命中窗口、跨越窗口边界、比窗口还大的请求、文件末尾短读、越界。
+    #[test]
+    fn cached_source_reads_exactly_like_the_raw_source() {
+        let data = pattern(3 * CachedSource::CAP + 12_345);
+        let raw: Arc<dyn ReadAt> = Arc::new(me_core::Cursor::new(data.clone()));
+        let cached = CachedSource::wrap(&raw);
+
+        // 固定种子的 LCG：失败可复现
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+
+        for case in 0..4_000 {
+            let offset = (next() as usize % (data.len() + 64)) as u64;
+            // 长度分布：多数是小读（采样大小），少数跨窗口/超过窗口
+            let len = match next() % 10 {
+                0 => (next() as usize % (2 * CachedSource::CAP)) + 1, // 超大
+                1..=3 => (next() as usize % 9_000) + 1,               // 一帧的量级
+                _ => (next() as usize % 64) + 1,                      // 小读
+            };
+            let mut a = vec![0u8; len];
+            let mut b = vec![0u8; len];
+            let na = raw.read_at(offset, &mut a).expect("裸源读");
+            let nb = cached.read_at(offset, &mut b).expect("缓存源读");
+            assert_eq!(na, nb, "用例 #{case} 返回值不一致（offset={offset} len={len}）");
+            assert_eq!(a[..na], b[..nb], "用例 #{case} 内容不一致（offset={offset} len={len}）");
+        }
+    }
+
+    /// 顺序读（合并的真实形态）：一帧一帧往后读，必须与直接读逐字节相同。
+    #[test]
+    fn cached_source_streams_sequentially_without_drift() {
+        let data = pattern(2 * CachedSource::CAP + 777);
+        let raw: Arc<dyn ReadAt> = Arc::new(me_core::Cursor::new(data.clone()));
+        let cached = CachedSource::wrap(&raw);
+
+        let mut offset = 0usize;
+        let mut frame = 0usize;
+        while offset < data.len() {
+            // 帧长在 1..=9000 之间循环，故意让读跨越缓存窗口
+            let len = 1 + (frame * 137) % 9_000;
+            let want = len.min(data.len() - offset);
+            let mut a = vec![0u8; want];
+            let mut b = vec![0u8; want];
+            let na = raw.read_at(offset as u64, &mut a).unwrap();
+            let nb = cached.read_at(offset as u64, &mut b).unwrap();
+            assert_eq!(na, nb, "第 {frame} 帧返回值不一致");
+            assert_eq!(a, b, "第 {frame} 帧内容不一致（offset={offset}）");
+            offset += want;
+            frame += 1;
+        }
+        // 末尾之后：两个源都返回 0
+        let mut tail = [0u8; 16];
+        assert_eq!(raw.read_at(offset as u64, &mut tail).unwrap(), 0);
+        assert_eq!(cached.read_at(offset as u64, &mut tail).unwrap(), 0);
+    }
+
+    /// 空请求、`len()` 透传、比窗口大的单次请求都不能出岔子。
+    #[test]
+    fn cached_source_edges_are_harmless() {
+        let data = pattern(CachedSource::CAP / 2);
+        let raw: Arc<dyn ReadAt> = Arc::new(me_core::Cursor::new(data.clone()));
+        let cached = CachedSource::wrap(&raw);
+
+        assert_eq!(cached.len(), raw.len(), "len() 必须原样透传");
+
+        let mut empty = [0u8; 0];
+        assert_eq!(cached.read_at(0, &mut empty).unwrap(), 0);
+
+        // 恰好等于窗口大小的请求走"透传"分支
+        let mut big = vec![0u8; CachedSource::CAP];
+        let n = cached.read_at(0, &mut big).unwrap();
+        assert_eq!(n, data.len(), "短文件上的大请求要如实短读");
+        assert_eq!(&big[..n], &data[..]);
+
+        // 大请求之后再小读，缓存仍要正确（不能残留上一次的大请求内容）
+        let mut small = vec![0u8; 32];
+        assert_eq!(cached.read_at(100, &mut small).unwrap(), 32);
+        assert_eq!(&small[..], &data[100..132]);
+    }
+
+    // ───────────────────── "不标准"的输入也要能合并 ─────────────────────
+
+    /// 一帧里塞多个 NAL（SPS + PPS + IDR，且 3/4 字节起始码混用）。
+    ///
+    /// 这是 **TS 源转封装**的常态：TS 的每个 PES 里参数集和片数据挤在一起，
+    /// 而 fMP4 的 `avcC` 已经把参数集单独存了一份。多 NAL 一帧必须原样
+    /// 转成多个长度前缀，既不能只取第一个、也不能把参数集吃掉。
+    fn video_packet_multi_nal(dts: i64, keyframe: bool) -> Packet {
+        let mut v = Vec::new();
+        v.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E]); // SPS（4 字节起始码）
+        v.extend_from_slice(&[0, 0, 1, 0x68, 0xCE, 0x3C, 0x80]); // PPS（3 字节起始码）
+        v.extend_from_slice(&[0, 0, 0, 1]);
+        v.push(if keyframe { 0x65 } else { 0x41 });
+        v.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        let mut p = Packet::new(1, dts, dts, 1000, v);
+        p.keyframe = keyframe;
+        p
+    }
+
+    /// 一帧比读缓存窗口还大（1.5 MiB）：走 `CachedSource` 的透传分支。
+    ///
+    /// 真实场景是 4K / 高码率的 I 帧 —— 一帧几 MB 很正常。缓存层必须
+    /// **原样短读/长读**，不能因为"装不下"就截断。
+    fn video_packet_huge(dts: i64, keyframe: bool, bytes: usize) -> Packet {
+        let mut v = Vec::with_capacity(bytes + 5);
+        v.extend_from_slice(&[0, 0, 0, 1]);
+        v.push(if keyframe { 0x65 } else { 0x41 });
+        // 填充不能用 0（会被当成起始码），用 0xAA
+        v.resize(bytes + 5, 0xAA);
+        let mut p = Packet::new(1, dts, dts, 1000, v);
+        p.keyframe = keyframe;
+        p
+    }
+
+    #[test]
+    fn a_frame_with_several_nals_merges_without_losing_any() {
+        let dir = tmp_dir("multi-nal");
+        let src = dir.join("v.m4s");
+        {
+            let mut m = Mp4Muxer::new();
+            m.set_fragment_duration_us(1_000_000);
+            m.set_tracks(&[video_track()]).unwrap();
+            for i in 0..60 {
+                m.write_packet(&video_packet_multi_nal(i as i64 * 1000, i % 30 == 0))
+                    .unwrap();
+            }
+            std::fs::write(&src, m.finish().unwrap()).unwrap();
+        }
+
+        let out = dir.join("out.mp4");
+        let outcome = mux_to_file(
+            &out.to_string_lossy(),
+            &[(
+                src.to_string_lossy().as_ref(),
+                open_src(&src),
+                info_of(&src),
+            )],
+            MergeOptions::default(),
+            false,
+            &CancelFlag::new(),
+        )
+        .expect("多 NAL 一帧应当能合并");
+        assert_eq!(outcome.packets, 60, "帧数不能因为多 NAL 而变化");
+
+        // 读回产物：每一条采样都必须是 3 个 NAL（SPS / PPS / 片数据）
+        let mut d = me_container::demux::open(open_src(&out), &out.to_string_lossy()).unwrap();
+        let mut seen = 0usize;
+        while let Some(p) = d.next_packet().unwrap() {
+            if p.track_id != 1 {
+                continue;
+            }
+            let nals = me_container::codec::split_annexb(&p.data);
+            assert_eq!(
+                nals.len(),
+                3,
+                "第 {seen} 帧的 NAL 数不对（{} 个）：参数集或片数据被吞了",
+                nals.len()
+            );
+            assert_eq!(nals[0][0] & 0x1F, 7, "第 {seen} 帧第一个 NAL 应是 SPS");
+            assert_eq!(nals[1][0] & 0x1F, 8, "第 {seen} 帧第二个 NAL 应是 PPS");
+            seen += 1;
+        }
+        assert_eq!(seen, 60, "产物里的帧数不对");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_frame_larger_than_the_read_cache_merges_intact() {
+        const HUGE: usize = 3 * 1024 * 1024 / 2; // 1.5 MiB
+        let dir = tmp_dir("huge-frame");
+        let src = dir.join("v.m4s");
+        {
+            let mut m = Mp4Muxer::new();
+            m.set_fragment_duration_us(1_000_000);
+            m.set_tracks(&[video_track()]).unwrap();
+            for i in 0..6 {
+                m.write_packet(&video_packet_huge(i as i64 * 1000, i == 0, HUGE))
+                    .unwrap();
+            }
+            std::fs::write(&src, m.finish().unwrap()).unwrap();
+        }
+
+        let out = dir.join("out.mp4");
+        mux_to_file(
+            &out.to_string_lossy(),
+            &[(
+                src.to_string_lossy().as_ref(),
+                open_src(&src),
+                info_of(&src),
+            )],
+            MergeOptions::default(),
+            false,
+            &CancelFlag::new(),
+        )
+        .expect("超大帧应当能合并");
+
+        let mut d = me_container::demux::open(open_src(&out), &out.to_string_lossy()).unwrap();
+        let mut seen = 0usize;
+        while let Some(p) = d.next_packet().unwrap() {
+            if p.track_id != 1 {
+                continue;
+            }
+            assert_eq!(
+                p.data.len(),
+                HUGE + 5,
+                "第 {seen} 帧被截断了（读缓存不能因为装不下就丢数据）"
+            );
+            seen += 1;
+        }
+        assert_eq!(seen, 6, "产物里的帧数不对");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 截断的输入必须**明确报错**、并且**不留下半截产物**。
+    ///
+    /// 半截文件是最坏的结果：用户会以为"合并好了"，下一次重试还会撞上
+    /// "输出已存在"。这里同时覆盖 `CachedSource` 的短读路径 —— 缓存窗口
+    /// 要如实返回"只读到这么多"，不能补齐、也不能假装成功。
+    #[test]
+    fn a_truncated_input_fails_loudly_and_leaves_no_half_file() {
+        let dir = tmp_dir("truncated");
+        let full = dir.join("v.m4s");
+        write_video_only(&full, 20);
+        let bytes = std::fs::read(&full).unwrap();
+        // 砍掉尾部 45%：一定切在某个 mdat 中间
+        let cut = dir.join("cut.m4s");
+        std::fs::write(&cut, &bytes[..bytes.len() * 55 / 100]).unwrap();
+
+        let out = dir.join("out.mp4");
+        let err = match mux_to_file(
+            &out.to_string_lossy(),
+            &[(
+                cut.to_string_lossy().as_ref(),
+                open_src(&cut),
+                info_of(&cut),
+            )],
+            MergeOptions::default(),
+            false,
+            &CancelFlag::new(),
+        ) {
+            Ok(_) => panic!("截断的输入不能当成成功"),
+            Err(e) => e,
+        };
+        let text = err.to_string();
+        assert!(
+            text.contains("需要更多数据") || text.contains("数据"),
+            "错误要说人话：{text}"
+        );
+        assert!(!out.exists(), "失败时不能留下半截产物");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 采样时长为 0（分片输入的 `mvhd` 常常是 0）+ 时间戳不从 0 开始：
+    /// 合并后时间轴必须单调，且音视频都从同一个零点起算。
+    #[test]
+    fn zero_durations_and_a_nonzero_start_still_produce_a_monotonic_timeline() {
+        let dir = tmp_dir("zero-dur");
+        let src = dir.join("v.m4s");
+        {
+            let mut m = Mp4Muxer::new();
+            m.set_fragment_duration_us(1_000_000);
+            m.set_tracks(&[video_track()]).unwrap();
+            // 起始 12.5 秒（HLS 分片的常态）+ 时长为 0
+            for i in 0..30 {
+                let dts = 12_500 * 30 + i as i64 * 1000;
+                let mut p = video_packet(dts, i == 0);
+                p.duration = 0;
+                m.write_packet(&p).unwrap();
+            }
+            std::fs::write(&src, m.finish().unwrap()).unwrap();
+        }
+
+        let out = dir.join("out.mp4");
+        mux_to_file(
+            &out.to_string_lossy(),
+            &[(
+                src.to_string_lossy().as_ref(),
+                open_src(&src),
+                info_of(&src),
+            )],
+            MergeOptions::default(),
+            false,
+            &CancelFlag::new(),
+        )
+        .expect("时长为 0 的输入应当能合并");
+
+        let mut d = me_container::demux::open(open_src(&out), &out.to_string_lossy()).unwrap();
+        let mut last = i64::MIN;
+        let mut first = None;
+        while let Some(p) = d.next_packet().unwrap() {
+            if p.track_id != 1 {
+                continue;
+            }
+            if first.is_none() {
+                first = Some(p.dts);
+            }
+            assert!(p.dts >= last, "时间戳倒退了：{} < {}", p.dts, last);
+            last = p.dts;
+        }
+        // 起点必须被归零（否则播放器会以为前面有一大段空白）
+        let first = first.expect("产物里没有画面");
+        assert!(
+            first.abs() < 1_000,
+            "起始时间戳没有被归零：{first}（刻度，时基 30000）"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

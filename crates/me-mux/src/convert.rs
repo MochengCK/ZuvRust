@@ -609,4 +609,156 @@ mod tests {
         let _ = avcc_to_annexb(&data, 0);
         let _ = annexb_to_avcc(&data, 0);
     }
+
+    // ───────────────────── 与旧实现的对拍（不标准输入也要一致） ─────────────────────
+
+    /// 优化前的参照实现：`split_annexb` 拆成切片数组再逐个拷。
+    ///
+    /// 单次扫描版本（`annexb_to_avcc_inner`）必须与它**逐字节相同** ——
+    /// 包括各种不规范的起始码组合。这里把它原样抄一份当"黄金参照"，
+    /// 免得以后有人顺手"优化"掉这条对拍。
+    fn reference_annexb_to_avcc(data: &[u8], nal_len: u8) -> Vec<u8> {
+        let nal_len = nal_len.clamp(1, 4) as usize;
+        let nals = codec::split_annexb(data);
+        let mut out = Vec::with_capacity(data.len() + nals.len() * nal_len);
+        for n in nals {
+            let len = n.len();
+            for i in (0..nal_len).rev() {
+                out.push(((len >> (8 * i)) & 0xFF) as u8);
+            }
+            out.extend_from_slice(n);
+        }
+        out
+    }
+
+    /// 穷举所有长度 ≤ 9 的 `{00, 01, AA}` 组合（含 3/4 字节起始码、连续起始码、
+    /// 空 NAL、末尾只剩起始码、完全没有起始码），逐条与参照实现比对。
+    #[test]
+    fn single_pass_scan_matches_reference_on_every_short_combination() {
+        const ALPHABET: [u8; 3] = [0x00, 0x01, 0xAA];
+        let mut checked = 0usize;
+        // 三进制计数器：0..=3^10 覆盖长度 0..=9 的全部组合
+        let mut total = 1usize;
+        for _ in 0..10 {
+            total *= 3;
+        }
+        for code in 0..total {
+            let mut n = code;
+            let mut data = Vec::new();
+            for _ in 0..10 {
+                if n == 0 {
+                    break;
+                }
+                data.push(ALPHABET[n % 3]);
+                n /= 3;
+            }
+            for nal_len in [1u8, 2, 3, 4] {
+                let got = annexb_to_avcc(&data, nal_len);
+                let want = reference_annexb_to_avcc(&data, nal_len);
+                assert_eq!(
+                    got, want,
+                    "与参照实现不一致：data={data:02X?} nal_len={nal_len}"
+                );
+                // `any` 必须与"参照实现拆出的 NAL 非空"一致
+                let (_, any) = annexb_to_avcc_checked(&data, nal_len);
+                assert_eq!(
+                    any,
+                    !codec::split_annexb(&data).is_empty(),
+                    "空输入的判定不一致：data={data:02X?}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 100_000, "穷举覆盖面太小：{checked}");
+    }
+
+    /// 随机字节（偏向 0x00 / 0x01，命中起始码的概率远高于真实码流）上的对拍。
+    #[test]
+    fn single_pass_scan_matches_reference_on_random_data() {
+        // 固定种子的 LCG：失败可复现，不引入 rand 依赖
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for case in 0..20_000 {
+            let len = (next() % 400) as usize;
+            let mut data = Vec::with_capacity(len);
+            for _ in 0..len {
+                // 一半概率直接给 0/1（制造起始码），另一半给普通字节
+                let b = match next() % 8 {
+                    0 => 0x00,
+                    1 => 0x01,
+                    2 => 0x00,
+                    _ => (next() & 0xFF) as u8,
+                };
+                data.push(b);
+            }
+            for nal_len in [1u8, 2, 3, 4] {
+                assert_eq!(
+                    annexb_to_avcc(&data, nal_len),
+                    reference_annexb_to_avcc(&data, nal_len),
+                    "随机用例 #{case} 与参照实现不一致（len={} nal_len={nal_len}）",
+                    data.len()
+                );
+            }
+        }
+    }
+
+    /// 真实形态的边界：混合 3/4 字节起始码、参数集与帧、末尾带/不带内容。
+    #[test]
+    fn single_pass_scan_handles_real_world_start_code_mix() {
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("空", vec![]),
+            ("只有 3 字节起始码", vec![0, 0, 1]),
+            ("只有 4 字节起始码", vec![0, 0, 0, 1]),
+            ("起始码后无内容", vec![0, 0, 0, 1, 0, 0, 1]),
+            ("连续三个起始码", vec![0, 0, 1, 0, 0, 1, 0, 0, 1]),
+            ("单个 0", vec![0]),
+            ("两个 0", vec![0, 0]),
+            ("全零", vec![0; 32]),
+            ("没有起始码", vec![0x65, 0x11, 0x22, 0x33]),
+            // 4 字节 + 3 字节混用（TS 转封装时很常见）
+            (
+                "混用 3/4 字节",
+                vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xCE, 0, 0, 0, 1, 0x65, 0x88],
+            ),
+            // NAL 内容里出现 00 00 01（防竞争字节被破坏的坏码流）
+            (
+                "内容里含伪起始码",
+                vec![0, 0, 1, 0x65, 0xAA, 0, 0, 1, 0xBB],
+            ),
+            // 五个 0 后跟 1：4 字节起始码前还多一个 0
+            ("五个 0 加 1", vec![0, 0, 0, 0, 0, 1, 0x65]),
+        ];
+        for (name, data) in cases {
+            for nal_len in [1u8, 2, 3, 4] {
+                assert_eq!(
+                    annexb_to_avcc(&data, nal_len),
+                    reference_annexb_to_avcc(&data, nal_len),
+                    "用例「{name}」与参照实现不一致（nal_len={nal_len}）"
+                );
+            }
+        }
+    }
+
+    /// 单次扫描的 `find_zero` 不能漏掉任何 0 —— 它决定了起始码能不能被找到。
+    #[test]
+    fn find_zero_finds_every_zero() {
+        // 穷举 0..=8 字节的 {00, 01, FF} 组合，逐个断言"第一个 0 的位置"
+        const ALPHABET: [u8; 3] = [0x00, 0x01, 0xFF];
+        for code in 0..6561usize {
+            // 3^8
+            let mut n = code;
+            let mut data = Vec::new();
+            for _ in 0..8 {
+                data.push(ALPHABET[n % 3]);
+                n /= 3;
+            }
+            for from in 0..=data.len() {
+                let want = data[from..].iter().position(|&b| b == 0).map(|p| p + from);
+                assert_eq!(find_zero(&data, from), want, "data={data:02X?} from={from}");
+            }
+        }
+    }
 }
