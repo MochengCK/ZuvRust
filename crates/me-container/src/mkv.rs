@@ -847,7 +847,9 @@ impl MkvDemuxer {
             } else {
                 default_dur.clamp(0, u32::MAX as i64) as u32
             };
-            let mut packet = Packet::new(track_id, dts, pts, dur, content);
+            // Packet::new 的参数顺序是 (track_id, pts, dts, duration, data)：
+            // pts 是显示时间（B 帧下可回跳），dts 是解码顺序（必须单调）。
+            let mut packet = Packet::new(track_id, pts, dts, dur, content);
             packet.keyframe = keyframe;
             self.push_with_duration(packet);
         }
