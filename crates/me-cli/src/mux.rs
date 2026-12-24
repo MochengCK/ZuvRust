@@ -652,7 +652,18 @@ fn run(
     // 它只作参考（分片源常常没有声明时长），但 MKV 的 `Info.Duration` 可以先用它 ——
     // 播放器/探针就不用先扫全文件才知道有多长（MP4 产物收尾时会写真实
     // `mvhd/tkhd/mdhd` 时长）。
-    let mut declared_us: i64 = inputs.iter().filter_map(|(_, _, i)| i.duration_us).sum();
+    // 同段里的多条输入是**并联**的轨道（DASH 的画面流 + 声音流各占一个输入，
+    // 时长都等于整条视频）：按段取最大再跨段求和。直接对 inputs 求和会把
+    // 并联的时长加两遍（414 秒的片子报成 829 秒，进度条与跳转全歪）。
+    let mut declared_us: i64 = segments
+        .iter()
+        .map(|seg| {
+            seg.iter()
+                .filter_map(|si| inputs[si.input_index].2.duration_us)
+                .max()
+                .unwrap_or(0)
+        })
+        .sum();
     // 裁剪后声明时长也要跟着缩，否则进度条按整条视频算，永远走不到 100%
     if let (Some(c), true) = (clip, declared_us > 0) {
         let end = c.end_us.unwrap_or(declared_us).min(declared_us);
@@ -695,11 +706,14 @@ fn run(
     // 各自的 `tfdt` 仍然严格递增（分片封装器的硬要求是**每轨**递增，不是跨轨）。
     let mut track_start_us: HashMap<u32, i64> = HashMap::new();
     let mut track_end_us: HashMap<u32, i64> = HashMap::new();
+    // 弹幕字幕：按时间逐条随媒体包写出（游标指向下一条待写字幕）。
+    // 不能整条推进交织器：字幕队列跨整部片子，交织器"其他轨暂时没数据"时的
+    // 窗口兜底会一口气把整条字幕倒出来（产物变成先几十个纯字幕簇再画面）。
+    let mut subtitle_cursor: usize = 0;
 
-    for (seg_index, seg) in segments.iter().enumerate() {
+    for seg in &segments {
         cancel.check()?;
         let mut interleaver = Interleaver::new(&out_tracks);
-        let mut subtitle_injected = false;
 
         // 时间轴零点**按输入**取输入里第一条采样的 **pts**（不是每条轨各取 dts）。
         //
@@ -851,28 +865,22 @@ fn run(
                 }
             }
 
-            // 字幕轨：等第一轮画面/声音各推进一条后再注入，避免交织器在
-            // 其他轨还没数据时把整条字幕队列按窗口提前吐出来（产物会先字幕后画面）。
-            if !subtitle_injected {
-                subtitle_injected = true;
-                if let Some((sub_id, sub_packets)) = &subtitle_track {
-                    if seg_index == 0 {
-                        for sp in sub_packets {
-                            let end_us = sp.pts + sp.duration as i64;
-                            let e = track_end_us.entry(*sub_id).or_insert(i64::MIN);
-                            if end_us > *e {
-                                *e = end_us;
-                            }
-                            interleaver.push(sp.clone())?;
-                        }
-                    }
-                    interleaver.finish_track(*sub_id);
-                }
-            }
-
             // 边推边取：缓冲只保留"窗口"那么大的量（2 秒媒体数据），
             // 不随产物增长 —— 这是"内存占用与文件大小无关"的另一半
             while let Some(p) = interleaver.pop() {
+                let media_us = out_timebases
+                    .get(&p.track_id)
+                    .map(|tb| tb.ticks_to_us(p.dts))
+                    .unwrap_or(0);
+                write_subtitles_until(
+                    &mut muxer,
+                    &subtitle_track,
+                    &mut subtitle_cursor,
+                    media_us,
+                    &out_timebases,
+                    &mut track_end_us,
+                    &mut packets_out,
+                )?;
                 muxer.write(&p)?;
                 packets_out += 1;
                 // 先判节流再构造进度对象：`progress_line` 会建一个 serde_json::Value
@@ -899,6 +907,19 @@ fn run(
         // （倒退会被 MP4 封装器当场拒绝），而段数不等的那一方也不会被推走。
         interleaver.flush();
         while let Some(p) = interleaver.pop() {
+            let media_us = out_timebases
+                .get(&p.track_id)
+                .map(|tb| tb.ticks_to_us(p.dts))
+                .unwrap_or(0);
+            write_subtitles_until(
+                &mut muxer,
+                &subtitle_track,
+                &mut subtitle_cursor,
+                media_us,
+                &out_timebases,
+                &mut track_end_us,
+                &mut packets_out,
+            )?;
             muxer.write(&p)?;
             packets_out += 1;
         }
@@ -909,6 +930,17 @@ fn run(
             }
         }
     }
+
+    // 媒体包全部写完后，把还没落盘的字幕（起点晚于最后一个媒体包）补上
+    write_subtitles_until(
+        &mut muxer,
+        &subtitle_track,
+        &mut subtitle_cursor,
+        i64::MAX,
+        &out_timebases,
+        &mut track_end_us,
+        &mut packets_out,
+    )?;
 
     // ── 6. 收尾 ──
     let bytes = muxer.finish()?;
@@ -939,6 +971,42 @@ fn run(
         tracks: out_tracks,
         inputs: inputs.len(),
     })
+}
+
+/// 把起点不晚于 `until_us` 的弹幕字幕写进封装器（调用方按媒体包时间推进游标）。
+///
+/// 字幕不是输入文件里的轨，时间戳本身就是全片时间（毫秒刻度），不需要段平移。
+/// 写进去的时机跟着媒体包走，簇/分片里字幕与画面声音自然按时间混排。
+fn write_subtitles_until(
+    muxer: &mut Muxer,
+    subtitle: &Option<(u32, Vec<Packet>)>,
+    cursor: &mut usize,
+    until_us: i64,
+    out_timebases: &HashMap<u32, Timebase>,
+    track_end_us: &mut HashMap<u32, i64>,
+    packets_out: &mut u64,
+) -> Result<()> {
+    let Some((sub_id, packets)) = subtitle else {
+        return Ok(());
+    };
+    let tb = out_timebases
+        .get(sub_id)
+        .copied()
+        .unwrap_or_else(|| Timebase::new(1000));
+    while let Some(sp) = packets.get(*cursor) {
+        if tb.ticks_to_us(sp.pts) > until_us {
+            break;
+        }
+        muxer.write(sp)?;
+        *packets_out += 1;
+        let end_us = tb.ticks_to_us(sp.pts + sp.duration as i64);
+        let e = track_end_us.entry(*sub_id).or_insert(i64::MIN);
+        if end_us > *e {
+            *e = end_us;
+        }
+        *cursor += 1;
+    }
+    Ok(())
 }
 
 /// 把源轨的一个刻度平移到输出时间轴（段起点 + 段内相对时间）。

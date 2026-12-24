@@ -211,8 +211,13 @@ fn opus_codec_delay_ns(extradata: &[u8]) -> Option<u64> {
 /// 末条用 `DefaultDuration` 兜底（与 `me-container` 的读取侧一致）。
 #[derive(Debug, Clone)]
 struct Sample {
-    /// 呈现时间（微秒，已经过时间轴归零）。
+    /// 呈现时间（微秒，已经过时间轴归零）：块里写的就是它（Matroska 的块时间戳
+    /// 是显示时间，没有单独的 dts 字段）。
     pts_us: i64,
+    /// 解码时间（微秒）：**簇内块的排列顺序按它来**。B 帧的 pts 在解码顺序里
+    /// 会回跳，按 pts 排会把画面重排成显示顺序 —— 解码器拿到乱序参考帧，
+    /// 表现就是整片发绿、卡顿。
+    dts_us: i64,
     keyframe: bool,
     data: Vec<u8>,
     /// 字幕采样需要 BlockDuration（毫秒）；音视频为 0。
@@ -470,7 +475,7 @@ impl MkvMuxer {
             0
         };
         let t = &mut self.tracks[idx];
-        t.samples.push(Sample { pts_us, keyframe: p.keyframe, data, duration_ms });
+        t.samples.push(Sample { pts_us, dts_us, keyframe: p.keyframe, data, duration_ms });
         t.last_dts_us = Some(dts_us);
         self.packets_written += 1;
         Ok(())
@@ -566,18 +571,22 @@ impl MkvMuxer {
         let cluster_ts_ms = self.cluster_start_us.div_euclid(1000).max(0);
         let mut body = el_uint(ID_CLUSTER_TS, cluster_ts_ms as u64);
 
-        // 块按 (pts, 轨道) 归并 —— 播放器喜欢簇内大致按时间排
+        // 块按 (dts, 轨道) 归并：**必须保持解码顺序**（轨内按 dts，跨轨按时间
+        // 交错）。不能按 pts 排 —— 带 B 帧的 H.264/H.265 里 pts 在解码顺序上会
+        // 回跳，按 pts 排等于把画面写成显示顺序，参考帧全乱（绿屏/卡顿）。
+        // 块里写的时间戳仍是 pts（第 3 条约定），只是排列顺序按 dts。
         let mut order: Vec<(i64, usize, usize)> = Vec::new();
         for (ti, t) in self.tracks.iter().enumerate() {
             for si in 0..t.samples.len() {
-                order.push((t.samples[si].pts_us, ti, si));
+                order.push((t.samples[si].dts_us, ti, si));
             }
         }
-        order.sort_by_key(|&(pts, ti, si)| (pts, ti, si));
+        order.sort_by_key(|&(dts, ti, si)| (dts, ti, si));
 
-        for (pts_us, ti, si) in order {
+        for (_dts_us, ti, si) in order {
             let t = &self.tracks[ti];
             let s = &t.samples[si];
+            let pts_us = s.pts_us;
             let rel_ms = pts_us.div_euclid(1000) - cluster_ts_ms;
             // 超出 i16 就**报错**，不能靠 `as i16` 截断：那会把时间戳静默变成
             // 一个看似合法的大负数，产物能生成但播放器一跳到这段就错位。
