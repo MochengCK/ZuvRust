@@ -82,6 +82,9 @@ const ID_DURATION: u32 = 0x4489;
 const ID_CLUSTER: u32 = 0x1F43_B675;
 const ID_CLUSTER_TS: u32 = 0xE7;
 const ID_SIMPLE_BLOCK: u32 = 0xA3;
+const ID_BLOCK_GROUP: u32 = 0xA0;
+const ID_BLOCK: u32 = 0xA1;
+const ID_BLOCK_DURATION: u32 = 0x9B;
 
 /// EBML ID → 最短大端字节（常量里已经带长度标记位）。
 fn id_bytes(id: u32) -> Vec<u8> {
@@ -160,6 +163,8 @@ fn codec_id_of(t: &Track) -> Result<&'static str> {
         (MediaKind::Audio, CodecId::Ac3) => "A_AC3",
         (MediaKind::Audio, CodecId::Eac3) => "A_EAC3",
         (MediaKind::Audio, CodecId::Flac) => "A_FLAC",
+        (MediaKind::Subtitle, CodecId::ASS) => "S_TEXT/ASS",
+        (MediaKind::Subtitle, CodecId::SUBRIP) => "S_TEXT/UTF8",
         (kind, codec) => {
             return Err(MediaError::Unsupported(format!(
                 "Matroska 封装暂不支持 {kind:?} 的 {}",
@@ -210,6 +215,8 @@ struct Sample {
     pts_us: i64,
     keyframe: bool,
     data: Vec<u8>,
+    /// 字幕采样需要 BlockDuration（毫秒）；音视频为 0。
+    duration_ms: u32,
 }
 
 /// 一条轨道的封装状态。
@@ -456,8 +463,14 @@ impl MkvMuxer {
         self.cluster_start_us = self.cluster_start_us.min(pts_us);
         self.cluster_end_us = self.cluster_end_us.max(pts_us);
         let data = self.convert_sample(idx, p)?;
+        let duration_ms = if self.tracks[idx].track.kind == MediaKind::Subtitle {
+            let us = tb.ticks_to_us(p.duration as i64);
+            (((us + 999) / 1000).max(1) as u32)
+        } else {
+            0
+        };
         let t = &mut self.tracks[idx];
-        t.samples.push(Sample { pts_us, keyframe: p.keyframe, data });
+        t.samples.push(Sample { pts_us, keyframe: p.keyframe, data, duration_ms });
         t.last_dts_us = Some(dts_us);
         self.packets_written += 1;
         Ok(())
@@ -578,11 +591,21 @@ impl MkvMuxer {
             }
             let mut blk = vint(Some(t.track.id as u64));
             blk.extend_from_slice(&(rel_ms as i16).to_be_bytes());
-            // 关键帧位：视频如实写、音频恒为关键帧（见模块抬头第 6 条）
-            let key = s.keyframe || t.track.kind == MediaKind::Audio;
-            blk.push(if key { 0x80 } else { 0x00 });
-            blk.extend_from_slice(&s.data);
-            body.extend_from_slice(&el(ID_SIMPLE_BLOCK, &blk));
+            if t.track.kind == MediaKind::Subtitle {
+                // 字幕走 BlockGroup + BlockDuration：SimpleBlock 没有时长，播放器只能
+                // 把一条字幕一直挂到下一句出现（弹幕会糊满屏幕）。
+                blk.push(0x00);
+                blk.extend_from_slice(&s.data);
+                let mut group = el(ID_BLOCK, &blk);
+                group.extend_from_slice(&el_uint(ID_BLOCK_DURATION, s.duration_ms.max(1) as u64));
+                body.extend_from_slice(&el(ID_BLOCK_GROUP, &group));
+            } else {
+                // 关键帧位：视频如实写、音频恒为关键帧（见模块抬头第 6 条）
+                let key = s.keyframe || t.track.kind == MediaKind::Audio;
+                blk.push(if key { 0x80 } else { 0x00 });
+                blk.extend_from_slice(&s.data);
+                body.extend_from_slice(&el(ID_SIMPLE_BLOCK, &blk));
+            }
         }
         self.sink.write_all(&el(ID_CLUSTER, &body))?;
 
@@ -601,7 +624,12 @@ fn track_entry(t: &EsTrack) -> Vec<u8> {
     let track = &t.track;
     let mut e = el_uint(ID_TRACK_NUMBER, track.id as u64);
     e.extend_from_slice(&el_uint(ID_TRACK_UID, track.id as u64));
-    let track_type = if track.kind == MediaKind::Video { 1 } else { 2 };
+    let track_type = match track.kind {
+        MediaKind::Video => 1,
+        MediaKind::Audio => 2,
+        MediaKind::Subtitle => 17,
+        MediaKind::Other => 17,
+    };
     e.extend_from_slice(&el_uint(ID_TRACK_TYPE, track_type));
     e.extend_from_slice(&el_uint(ID_FLAG_LACING, 0));
     e.extend_from_slice(&el_str(ID_CODEC_ID, t.codec_id));
@@ -630,7 +658,7 @@ fn track_entry(t: &EsTrack) -> Vec<u8> {
         let mut v = el_uint(ID_PIXEL_WIDTH, track.width as u64);
         v.extend_from_slice(&el_uint(ID_PIXEL_HEIGHT, track.height as u64));
         e.extend_from_slice(&el(ID_VIDEO, &v));
-    } else {
+    } else if track.kind == MediaKind::Audio {
         let rate = if track.sample_rate > 0 { track.sample_rate as f64 } else { 48_000.0 };
         let mut a = el_float(ID_SAMPLING_FREQ, rate);
         a.extend_from_slice(&el_uint(ID_CHANNELS, track.channels.max(1) as u64));

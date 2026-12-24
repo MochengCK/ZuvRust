@@ -784,6 +784,15 @@ impl Mp4Muxer {
                 Ok(out)
             }
             MediaKind::Audio if codec == CodecId::Aac => Ok(strip_adts(&p.data)),
+            MediaKind::Subtitle => {
+                // tx3g 采样 = 2 字节大端文本长度 + UTF-8 文本（超长截断到 u16）
+                let text = &p.data;
+                let len = text.len().min(u16::MAX as usize);
+                let mut out = Vec::with_capacity(len + 2);
+                out.extend_from_slice(&(len as u16).to_be_bytes());
+                out.extend_from_slice(&text[..len]);
+                Ok(out)
+            }
             _ => Ok(p.data.clone()),
         }
     }
@@ -1437,6 +1446,7 @@ fn write_stsd(w: &mut ByteWriter, t: &EsTrack) -> Result<()> {
     match t.track.kind {
         MediaKind::Video => write_visual_entry(w, t)?,
         MediaKind::Audio => write_audio_entry(w, t)?,
+        MediaKind::Subtitle => write_subtitle_entry(w, t)?,
         _ => {
             return Err(MediaError::Unsupported(format!(
                 "轨道 {} 的类型（{:?}）暂时不能写进 fMP4",
@@ -1445,6 +1455,43 @@ fn write_stsd(w: &mut ByteWriter, t: &EsTrack) -> Result<()> {
         }
     }
     box_close(w, stsd_at);
+    Ok(())
+}
+
+/// 字幕采样条目（`tx3g` = 3GPP timed text / mov_text）。
+///
+/// 只写默认样式（白字黑底、底部居中）：MP4 的 timed text 没有 ASS 的排版能力，
+/// 弹幕的文字内容与时间轴保住了，滚动/颜色等样式由播放器按默认样式显示。
+fn write_subtitle_entry(w: &mut ByteWriter, t: &EsTrack) -> Result<()> {
+    if !matches!(t.track.codec, CodecId::MOVTEXT | CodecId::ASS | CodecId::SUBRIP) {
+        return Err(MediaError::Unsupported(format!(
+            "{} 暂时不能写进 fMP4 的字幕轨",
+            t.track.codec.name()
+        )));
+    }
+    let entry_at = box_open(w, b"tx3g");
+    w.bytes(&[0u8; 6]); // reserved
+    w.u16_be(1); // data_reference_index
+    w.u32_be(0); // displayFlags
+    w.u8(0); // horizontal-justification
+    w.u8(0); // vertical-justification
+    w.bytes(&[0, 0, 0, 0]); // background-color
+    w.u16_be(0); // default-text-box top
+    w.u16_be(0); // left
+    w.u16_be(0); // bottom
+    w.u16_be(0); // right
+    w.u16_be(0); // style startChar
+    w.u16_be(0); // style endChar
+    w.u16_be(1); // style font-ID
+    w.u8(0); // style face-style-flags
+    w.u8(18); // style font-size
+    w.bytes(&[0xFF, 0xFF, 0xFF, 0xFF]); // style text-color (RGBA)
+    // font-table: 一项 Arial
+    w.u16_be(1); // entry-count
+    w.u16_be(1); // font-ID
+    w.u8(5); // font-name-length
+    w.bytes(b"Arial");
+    box_close(w, entry_at);
     Ok(())
 }
 

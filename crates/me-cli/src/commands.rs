@@ -245,7 +245,7 @@ fn cmd_mux(args: &[String]) -> Result<u8> {
     }
     let output = pos[0];
     let inputs = &pos[1..];
-    mux_files(args, output, inputs)
+    mux_files(args, output, inputs, opt(args, "subtitle"))
 }
 
 /// `remux <输出> <输入>`：换容器重新封装（不重编码）。
@@ -257,11 +257,11 @@ fn cmd_remux(args: &[String]) -> Result<u8> {
             "remux 需要一个输出与一个输入：zuvrust remux <输出> <输入>".into(),
         ));
     }
-    mux_files(args, pos[0], &pos[1..2])
+    mux_files(args, pos[0], &pos[1..2], None)
 }
 
 #[cfg(feature = "mux")]
-fn mux_files(args: &[String], output: &str, inputs: &[&str]) -> Result<u8> {
+fn mux_files(args: &[String], output: &str, inputs: &[&str], subtitle: Option<&str>) -> Result<u8> {
     let cancel = me_stream::CancelFlag::install();
     let client = me_stream::default_client()?;
     let opts = me_stream::OpenOptions { cancel: cancel.clone(), ..Default::default() };
@@ -332,7 +332,14 @@ fn mux_files(args: &[String], output: &str, inputs: &[&str]) -> Result<u8> {
         tracks,
         clip,
     };
-    let outcome = mux::mux_to_file(output, &refs, opts, has_flag(args, "--progress"), &cancel)?;
+    let outcome = mux::mux_to_file_with_subtitle(
+        output,
+        &refs,
+        opts,
+        has_flag(args, "--progress"),
+        &cancel,
+        subtitle,
+    )?;
     emit(args, &mux::outcome_json(&outcome));
     Ok(exit_code::OK)
 }

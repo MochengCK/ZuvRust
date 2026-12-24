@@ -917,6 +917,9 @@ fn build_args(
             push_inputs(&mut args, params)?;
             push_num(&mut args, "fragment-ms", opt_u64(params, "fragmentMs"));
             push_tracks(&mut args, params)?;
+            if let Some(subtitle) = opt_str(params, "subtitle") {
+                args.push(format!("--subtitle={subtitle}"));
+            }
             args.push("--progress".into());
         }
         "remux" => {

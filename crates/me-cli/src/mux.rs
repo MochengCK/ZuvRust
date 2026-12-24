@@ -208,6 +208,117 @@ pub enum TrackChoice {
     VideoOnly,
 }
 
+/// ASS 字幕里的一条对话（时间单位毫秒）。
+#[derive(Debug, Clone)]
+struct AssCue {
+    start_ms: i64,
+    duration_ms: u32,
+    /// Matroska `S_TEXT/ASS` 包体：`ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`
+    mkv_line: String,
+    /// 去掉样式覆盖码后的纯文本（给 MP4 tx3g 用）
+    plain_text: String,
+}
+
+/// 解析后的 ASS 弹幕字幕。
+#[derive(Debug, Clone)]
+struct AssSubtitleFile {
+    /// Matroska `CodecPrivate`：`[Events]` 之前的脚本头与样式段
+    header: String,
+    cues: Vec<AssCue>,
+}
+
+fn ass_time_to_ms(raw: &str) -> Option<i64> {
+    let parts: Vec<&str> = raw.trim().split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let h: f64 = parts[0].parse().ok()?;
+    let m: f64 = parts[1].parse().ok()?;
+    let sec: f64 = parts[2].parse().ok()?;
+    if !(h.is_finite() && m.is_finite() && sec.is_finite()) {
+        return None;
+    }
+    Some(((h * 3600.0 + m * 60.0 + sec) * 1000.0).round() as i64)
+}
+
+fn strip_ass_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_tag = false;
+    for ch in text.chars() {
+        match ch {
+            '{' => in_tag = true,
+            '}' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("\\N", " ").replace("\\n", " ")
+}
+
+fn parse_ass_subtitle(path: &str) -> Result<AssSubtitleFile> {
+    let content = std::fs::read_to_string(path).map_err(|e| {
+        MediaError::Container(format!("读取弹幕字幕文件失败（{path}）：{e}"))
+    })?;
+    let mut in_events = false;
+    let mut header_lines: Vec<String> = Vec::new();
+    let mut cues: Vec<AssCue> = Vec::new();
+    let mut read_order = 0u32;
+    for raw_line in content.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("[Events]") {
+            in_events = true;
+            continue;
+        }
+        if !in_events {
+            header_lines.push(line.to_string());
+            continue;
+        }
+        if !trimmed.to_ascii_lowercase().starts_with("dialogue:") {
+            continue;
+        }
+        let body = trimmed[9..].trim_start();
+        let fields: Vec<&str> = body.splitn(10, ',').collect();
+        if fields.len() < 10 {
+            continue;
+        }
+        let Some(start_ms) = ass_time_to_ms(fields[1]) else { continue };
+        let Some(end_ms) = ass_time_to_ms(fields[2]) else { continue };
+        if end_ms <= start_ms {
+            continue;
+        }
+        let text = fields[9].trim();
+        if text.is_empty() {
+            continue;
+        }
+        let plain = strip_ass_tags(text).trim().to_string();
+        if plain.is_empty() {
+            continue;
+        }
+        let mkv_line = format!(
+            "{read_order},{},{},{},{},{},{},{},{}",
+            fields[0], fields[3], fields[4], fields[5], fields[6], fields[7], fields[8], text
+        );
+        cues.push(AssCue {
+            start_ms,
+            duration_ms: (end_ms - start_ms).min(u32::MAX as i64) as u32,
+            mkv_line,
+            plain_text: plain,
+        });
+        read_order = read_order.saturating_add(1);
+    }
+    if header_lines.iter().all(|l| l.trim().is_empty()) {
+        header_lines = vec![
+            "[Script Info]".to_string(),
+            "ScriptType: v4.00+".to_string(),
+            "PlayResX: 1920".to_string(),
+            "PlayResY: 1080".to_string(),
+        ];
+    }
+    let header = format!("{}\n", header_lines.join("\n"));
+    Ok(AssSubtitleFile { header, cues })
+}
+
 /// 把若干输入合并成一个文件。
 pub fn mux_to_file(
     output: &str,
@@ -215,6 +326,21 @@ pub fn mux_to_file(
     opts: MergeOptions,
     progress: bool,
     cancel: &me_stream::source::CancelFlag,
+) -> Result<MuxOutcome> {
+    mux_to_file_with_subtitle(output, inputs, opts, progress, cancel, None)
+}
+
+/// 同 [`mux_to_file`]，额外把一条 ASS 字幕（弹幕）合并进产物。
+///
+/// 字幕走软字幕轨：Matroska 写 `S_TEXT/ASS`，MP4 写 `tx3g`（mov_text）。
+/// 其他容器（TS / FLV / WebM / 裸音频）不支持字幕轨，会明确报错。
+pub fn mux_to_file_with_subtitle(
+    output: &str,
+    inputs: &[(&str, Arc<dyn ReadAt>, MediaInfo)],
+    opts: MergeOptions,
+    progress: bool,
+    cancel: &me_stream::source::CancelFlag,
+    subtitle: Option<&str>,
 ) -> Result<MuxOutcome> {
     // 合并是**按采样顺序读**：解封装器每取一条采样就 `read_at` 一次，裸源会变成
     // "一帧一次 pread"。实测 600 秒 1080p 素材（143 MB / 43800 帧）光这一项
@@ -229,7 +355,7 @@ pub fn mux_to_file(
         .map(|(name, src, info)| (name.as_str(), src.clone(), info.clone()))
         .collect();
 
-    match run(output, &refs, opts, progress, cancel) {
+    match run(output, &refs, opts, progress, cancel, subtitle) {
         Ok(o) => Ok(o),
         Err(e) => {
             // 半截产物必须清掉：留着它，用户会以为"合并好了"，
@@ -316,6 +442,7 @@ fn run(
     opts: MergeOptions,
     progress: bool,
     cancel: &me_stream::source::CancelFlag,
+    subtitle: Option<&str>,
 ) -> Result<MuxOutcome> {
     let container = OutputContainer::from_path(output)?;
 
@@ -372,10 +499,51 @@ fn run(
     if let Some(&i) = audio_inputs.first() {
         if let Some(t) = pick_track(&inputs[i].2, MediaKind::Audio) {
             let mut ot = t.clone();
-            // 音频是最后一条轨道，到此不再需要新号
             ot.id = next_id;
+            next_id += 1;
             audio_out = Some(ot.id);
             out_tracks.push(ot);
+        }
+    }
+    // ── 2.2 弹幕字幕轨 ──
+    //
+    // 字幕不是输入文件里的轨（ASS 不是容器），而是由 `subtitle` 参数带来的
+    // 旁挂 ASS 弹幕：Matroska 原样写 S_TEXT/ASS，MP4 降级为 tx3g 纯文本。
+    let mut subtitle_track: Option<(u32, Vec<Packet>)> = None;
+    if let Some(sub_path) = subtitle {
+        let parsed = parse_ass_subtitle(sub_path)?;
+        let sub_id = next_id;
+        next_id += 1;
+        match container {
+            OutputContainer::Matroska => {
+                let mut t = Track::new(sub_id, MediaKind::Subtitle, CodecId::ASS, Timebase::new(1000));
+                t.extradata = parsed.header.as_bytes().to_vec();
+                t.language = Some("chi".into());
+                t.title = Some("Danmaku".into());
+                out_tracks.push(t);
+                let packets: Vec<Packet> = parsed
+                    .cues
+                    .iter()
+                    .map(|c| Packet::new(sub_id, c.start_ms, c.start_ms, c.duration_ms, c.mkv_line.as_bytes().to_vec()))
+                    .collect();
+                subtitle_track = Some((sub_id, packets));
+            }
+            OutputContainer::Fmp4 => {
+                let t = Track::new(sub_id, MediaKind::Subtitle, CodecId::MOVTEXT, Timebase::new(1000));
+                out_tracks.push(t);
+                let packets: Vec<Packet> = parsed
+                    .cues
+                    .iter()
+                    .map(|c| Packet::new(sub_id, c.start_ms, c.start_ms, c.duration_ms, c.plain_text.as_bytes().to_vec()))
+                    .collect();
+                subtitle_track = Some((sub_id, packets));
+            }
+            _ => {
+                return Err(MediaError::Unsupported(format!(
+                    "{} 容器不支持合并弹幕字幕轨（请改用 MP4 或 MKV）",
+                    container.name()
+                )))
+            }
         }
     }
     // ── 2.5 AC-3 的 `dac3` 补齐 ──
@@ -528,9 +696,10 @@ fn run(
     let mut track_start_us: HashMap<u32, i64> = HashMap::new();
     let mut track_end_us: HashMap<u32, i64> = HashMap::new();
 
-    for seg in &segments {
+    for (seg_index, seg) in segments.iter().enumerate() {
         cancel.check()?;
         let mut interleaver = Interleaver::new(&out_tracks);
+        let mut subtitle_injected = false;
 
         // 时间轴零点**按输入**取输入里第一条采样的 **pts**（不是每条轨各取 dts）。
         //
@@ -682,6 +851,25 @@ fn run(
                 }
             }
 
+            // 字幕轨：等第一轮画面/声音各推进一条后再注入，避免交织器在
+            // 其他轨还没数据时把整条字幕队列按窗口提前吐出来（产物会先字幕后画面）。
+            if !subtitle_injected {
+                subtitle_injected = true;
+                if let Some((sub_id, sub_packets)) = &subtitle_track {
+                    if seg_index == 0 {
+                        for sp in sub_packets {
+                            let end_us = sp.pts + sp.duration as i64;
+                            let e = track_end_us.entry(*sub_id).or_insert(i64::MIN);
+                            if end_us > *e {
+                                *e = end_us;
+                            }
+                            interleaver.push(sp.clone())?;
+                        }
+                    }
+                    interleaver.finish_track(*sub_id);
+                }
+            }
+
             // 边推边取：缓冲只保留"窗口"那么大的量（2 秒媒体数据），
             // 不随产物增长 —— 这是"内存占用与文件大小无关"的另一半
             while let Some(p) = interleaver.pop() {
@@ -804,6 +992,10 @@ fn check_codec_support(container: OutputContainer, tracks: &[Track]) -> Result<(
                     t.codec,
                     CodecId::Aac | CodecId::Mp3 | CodecId::Flac | CodecId::Opus | CodecId::Ac3
                 ),
+                MediaKind::Subtitle => matches!(
+                    t.codec,
+                    CodecId::MOVTEXT | CodecId::ASS | CodecId::SUBRIP
+                ),
                 _ => false,
             },
             // Matroska：视频四种都认；音频除 Vorbis 都认
@@ -817,6 +1009,7 @@ fn check_codec_support(container: OutputContainer, tracks: &[Track]) -> Result<(
                     CodecId::Aac | CodecId::Mp3 | CodecId::Opus | CodecId::Ac3 | CodecId::Eac3
                         | CodecId::Flac
                 ),
+                MediaKind::Subtitle => matches!(t.codec, CodecId::ASS | CodecId::SUBRIP),
                 _ => false,
             },
             // WebM 是 Matroska 的受限子集：VP8/VP9/AV1 + Opus（引擎没有 Vorbis）
