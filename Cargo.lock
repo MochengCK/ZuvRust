@@ -149,7 +149,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "me-bt"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "getrandom 0.3.4",
  "me-core",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "me-capi"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "me-container",
  "me-core",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "me-cli"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "me-container",
  "me-core",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "me-container"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "me-core",
  "serde",
@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "me-core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "serde",
  "thiserror",
@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "me-decode"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "me-core",
  "tracing",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "me-mux"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "me-container",
  "me-core",
@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "me-net"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "me-core",
  "serde",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "me-stream"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "me-container",
  "me-core",
