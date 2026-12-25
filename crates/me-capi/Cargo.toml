@@ -12,7 +12,8 @@ crate-type = ["cdylib", "staticlib"]
 [dependencies]
 me-core = { workspace = true }
 me-container = { workspace = true }
-me-stream = { workspace = true }
+# 播放会话要通过 me-stream 打开 HTTP / HLS / DASH，显式带上网络层（workspace 里默认关）。
+me-stream = { workspace = true, features = ["net"] }
 # 只取 `convert`（采样形态归一化），不要封装器
 me-mux = { workspace = true, default-features = false }
 me-decode = { workspace = true, default-features = false, features = ["audio", "video"] }

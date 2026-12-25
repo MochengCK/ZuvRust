@@ -12,7 +12,7 @@
 - **稳定的集成接口**：JSON-RPC 2.0、请求 ID、取消、进度与二进制流。见 [API-CN.md](API-CN.md)。
 - **官方 JavaScript 客户端**：[sdk/js](sdk/js)，零依赖，Node 18+。
 - **崩溃隔离**：每个任务跑在独立子进程里，坏文件不会拖垮应用进程。
-- **按模块构建**：只编自己需要的 `audio` / `video` / `mux`，也可任意组合。
+- **按模块构建**：只编自己需要的 `audio` / `video` / `mux` / `net`，也可任意组合。
 - **Apache-2.0**：商业与开源产品都可以宽松使用。
 
 ## 能做什么
@@ -131,33 +131,38 @@ ZuvRust 对缺失区间**等待**而不是当成损坏，同时反向上报播�
 
 ## 按模块构建
 
-引擎拆成三个可独立编译的模块：
+引擎拆成四个可独立编译的模块：
 
 | feature | 包含 | 典型应用 |
 | --- | --- | --- |
 | `audio` | AAC / MP3 / FLAC / Opus 解码器，`decode --audio` | 音频播放器、转换工具 |
 | `video` | AV1 软解 + H.264 硬解，`decode`、`stream --video=frames` | 视频播放器 |
 | `mux` | probe / mux / remux / fMP4 流转封装 | 下载器、合并工具 |
+| `net` | HTTP / HLS / DASH 取流（`download`、URL 输入；带 ureq + rustls + ring） | 流媒体下载/播放 |
 
-任意组合都合法。`probe`、`download`、`play`、`serve` 永远保留。
-`zuvrust version --json` 的 `modules` 字段会报告实际编进来的模块；
+任意组合都合法。`probe`、`play`、`serve` 永远保留：本地文件照常处理。
+没编 `net` 时，`download` 命令返回退出码 2 并提示用 `--features net` 重新构建，
+URL 输入报"当前构建未包含网络模块"；`version --json` 的 `protocols` 为空、
+`features` 不含 `download`（如实报告，宿主据此不把 URL 交给它）。
+`zuvrust version --json` 的 `modules` 字段报告实际编进来的 `audio` / `video` / `mux`；
 调用未编译的命令会返回退出码 2 和明确提示。
 
 ```sh
-./scripts/build-modules.sh --release --modules=mux
-./scripts/build-modules.sh --release --modules=audio,video
-./scripts/build-modules.sh --release --modules=audio,video,mux
+./scripts/build-modules.sh --release --modules=mux          # 桌面端：本地文件，无网络栈
+./scripts/build-modules.sh --release --modules=audio,video,net
+./scripts/build-modules.sh --release --modules=all          # 四个全开
 ```
 
-默认 Release 产物是给 Lerxu 桌面端的 `mux` 构建（桌面端播放界面暂时停用）。
-需要完整引擎时从源码构建，或手动运行 CI 工作流并填 `modules=audio,video,mux`。
+默认 Release 产物是给 Lerxu 桌面端的 `mux` 构建（桌面端播放界面暂时停用，
+只读本地文件，**刻意不带 `net`**：整条 TLS/HTTP 栈实测约 2.6 MB）。
+需要完整引擎时从源码构建，或手动运行 CI 工作流并填 `modules=audio,video,mux,net`。
 
 ## 从源码构建
 
 要求 Rust stable。Linux ARM64 交叉构建额外需要 `cargo-zigbuild`。
 
 ```sh
-cargo build --release                 # 三个模块全开
+cargo build --release                 # 四个模块全开
 ./scripts/build-modules.sh --release  # 带参数校验的构建包装
 cargo test --workspace
 ./scripts/check-arches.sh             # 交叉架构编译门禁

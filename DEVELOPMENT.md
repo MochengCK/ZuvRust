@@ -236,7 +236,9 @@ zuvrust version  [--json]                                  版本与支持的容
 从按模块构建开始，结果里多了一个 **`modules`** 字段：它是这个二进制**实际
 编译进来**的模块（`audio` / `video` / `mux` 的子集），与 `features` 一起由
 同一份 `#[cfg(feature = ...)]` 清单生成。未编译的命令不会"消失"或报内部错误，
-而是返回退出码 2 + 一句"需要用哪个 feature 重新构建"。
+而是返回退出码 2 + 一句"需要用哪个 feature 重新构建"。`net` 不进 `modules`
+数组：它体现在 `protocols`（无 `net` 时为 `[]`）与 `features`（无 `net` 时
+不含 `download`），以及 URL 输入/`download` 命令的报错里。
 
 ---
 
@@ -260,21 +262,29 @@ node sdk/js/test/run.mjs --bin target/debug/zuvrust
 
 ### 5.1 按模块构建
 
-三个模块各自是一个 Cargo feature，可以任意组合：
+四个模块各自是一个 Cargo feature，可以任意组合：
 
 | feature | 编译进来的东西 | 典型应用 |
 |---|---|---|
 | `audio` | `me-decode/audio`（AAC / MP3 / FLAC / Opus 软解） | 纯音频播放/转换 |
 | `video` | `me-decode/video`（AV1 软解、H.264 三平台硬解） | 视频播放器 |
 | `mux` | `me-mux` 的封装器（probe / mux / remux / fMP4 转封装） | 下载器、合并工具 |
+| `net` | `me-stream/net` → `me-net`（HTTP / HLS / DASH）＋ ureq / rustls / ring | 流媒体下载、URL 输入 |
 
-`probe` / `download` / `play` 属于基础层，任何组合都保留。`me-mux::convert`
-不依赖 `mux` feature（视频解码也要用它做 Annex-B ↔ AVCC 转换），所以它始终
-很小；封装器才由 `mux` 门控。
+`probe` / `play` / `serve` 属于基础层，任何组合都保留（本地文件照常处理）。
+`net` 门控 `me-stream` 的网络栈：没有它时 `download` 命令返回退出码 2 并提示
+`--features net`，`probe` 等命令的 URL 输入报"当前构建未包含网络模块"，
+`version --json` 的 `protocols` 为 `[]`、`features` 不含 `download`。
+`me-stream` 在 workspace 里声明为 `default-features = false`，需要网络的调用方
+（me-cli 的 `net`、me-capi）显式打开 `features = ["net"]`；me-cli 的 `mux` 组合
+因此**不**拖进 TLS/HTTP 栈（Linux release 实测 4.10 MB → 1.43 MB）。
+`me-mux::convert` 不依赖 `mux` feature（视频解码也要用它做 Annex-B ↔ AVCC
+转换），所以它始终很小；封装器才由 `mux` 门控。
 
 ```bash
-./scripts/build-modules.sh --modules=mux --release
-./scripts/build-modules.sh --modules=audio,video --release
+./scripts/build-modules.sh --modules=mux --release          # 桌面端：无 net
+./scripts/build-modules.sh --modules=audio,video,net --release
+./scripts/build-modules.sh --modules=all --release
 ./scripts/build-modules.sh --modules=audio,audio   # 报错：模块重复
 ```
 
@@ -282,12 +292,12 @@ node sdk/js/test/run.mjs --bin target/debug/zuvrust
 
 | 应用 | 模块 | 原因 |
 |---|---|---|
-| Lerxu 桌面端 | `mux` | 播放功能暂时停用，只需要 probe / mux / remux |
+| Lerxu 桌面端 | `mux` | 播放功能暂时停用，只需要 probe / mux / remux，且只读本地文件（不带 `net`） |
 
 以后新增应用时改这一处（或矩阵里的 `modules`），产物名保持不变，宿主回填路径
-就不用跟着改。手动触发工作流可以覆盖模块组合，用于验收 `audio` / `video` / 全量；
-非默认组合的产物名会带 `-audio-video-mux` 这类后缀，且**只上传 Actions artifact、
-不进 Release**（Release 只收桌面端默认的 mux 产物）。
+就不用跟着改。手动触发工作流可以覆盖模块组合，用于验收 `audio` / `video` /
+`net` / 全量；非默认组合的产物名会带 `-audio-video-mux-net` 这类后缀，且
+**只上传 Actions artifact、不进 Release**（Release 只收桌面端默认的 mux 产物）。
 
 ### 5.2 版本入口
 

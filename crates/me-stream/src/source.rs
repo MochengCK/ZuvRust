@@ -16,8 +16,20 @@ use std::time::{Duration, Instant};
 
 use me_core::{MediaError, ReadAt, Result};
 
+#[cfg(feature = "net")]
 use me_net::http::{HttpClient, HttpConfig};
+#[cfg(feature = "net")]
 use me_net::{dash, hls};
+
+/// 未编译 `net` 特性时的占位 HTTP 客户端：类型与签名保留，能力为空。
+///
+/// 为什么不是把 `client` 参数删掉或改成 `Option`：`open_input` / `default_client`
+/// 是 `probe / mux / remux / play / decode / stream` 共用的入口（本地文件也要经过
+/// 它），删参数会让每个调用点都按 feature 分叉。这里让类型照旧存在，
+/// 但任何网络输入都会在 [`open_input`] 里得到一条明确的"未包含网络模块"报错。
+#[cfg(not(feature = "net"))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HttpClient;
 
 // ---------------------------------------------------------------------------
 // 取消标志
@@ -589,17 +601,38 @@ pub fn open_input(client: &HttpClient, input: &str, opts: &OpenOptions) -> Resul
                 Ok(OpenedSource::Single(Arc::new(me_core::FileSource::open(input)?)))
             }
         }
+        #[cfg(feature = "net")]
         InputKind::Http => {
             // 直链：先问长度，能 Range 就惰性读
             let src = client.get_source(input)?;
             Ok(OpenedSource::Single(src))
         }
+        #[cfg(feature = "net")]
         InputKind::Hls => Ok(OpenedSource::Hls(open_hls(client, input, opts)?)),
+        #[cfg(feature = "net")]
         InputKind::Dash => Ok(OpenedSource::DashTracks(open_dash_tracks(client, input, opts)?)),
+        // 裁剪版（没编 `net`）：本地文件照常打开，网络地址如实报"没这个模块"。
+        // 用 Unsupported（退出码 2 = 用法错误）而不是内部错误：不是引擎坏了，
+        // 是这个二进制本来就没带网络栈，重试没有意义。
+        #[cfg(not(feature = "net"))]
+        InputKind::Http | InputKind::Hls | InputKind::Dash => {
+            let _ = (client, opts);
+            Err(net_disabled(input))
+        }
     }
 }
 
+/// 未编译 `net` 特性时，网络输入的明确报错。
+#[cfg(not(feature = "net"))]
+fn net_disabled(input: &str) -> MediaError {
+    MediaError::Unsupported(format!(
+        "当前构建未包含网络模块（`net` 特性），无法打开网络地址：{input}；\
+         请传入本地文件，或以 `--features net` 重新构建"
+    ))
+}
+
 /// 打开 HLS：主清单 → 选流 → 媒体清单 → 把分片拼成一条字节流。
+#[cfg(feature = "net")]
 pub fn open_hls(client: &HttpClient, url: &str, opts: &OpenOptions) -> Result<HlsSource> {
     let text = fetch_text(client, url)?;
     let base = url.to_string();
@@ -652,6 +685,7 @@ pub fn open_hls(client: &HttpClient, url: &str, opts: &OpenOptions) -> Result<Hl
 }
 
 /// 打开 DASH：选一条视频轨与一条音频轨（各自一条字节流）。
+#[cfg(feature = "net")]
 pub fn open_dash_tracks(client: &HttpClient, url: &str, opts: &OpenOptions) -> Result<Vec<DashTrack>> {
     let text = fetch_text(client, url)?;
     let mpd = dash::parse_mpd(&text, url)?;
@@ -722,6 +756,7 @@ pub fn open_dash_tracks(client: &HttpClient, url: &str, opts: &OpenOptions) -> R
 ///   CBC 是按 16 字节块链式解密的，取中间一段必须先有它前面所有块的密文；
 ///   要惰性就得"按块对齐地拉 + 从上一个关键块解起"，复杂且容易解错 ——
 ///   而 HLS 分片通常只有几百 KB，整段放内存是划算的取舍。
+#[cfg(feature = "net")]
 fn build_segment_source(
     client: &HttpClient,
     uri: &str,
@@ -766,24 +801,28 @@ fn build_segment_source(
     }
 }
 
+#[cfg(feature = "net")]
 fn fetch_text(client: &HttpClient, url: &str) -> Result<String> {
     let bytes = client.get(url)?;
     String::from_utf8(bytes).map_err(|_| MediaError::Protocol(format!("清单不是 UTF-8 文本：{url}")))
 }
 
 /// 把一个字节源裁成 `[base, base+len)` 的逻辑区间（HLS 的 `#EXT-X-BYTERANGE` 用它）。
+#[cfg(feature = "net")]
 pub struct RangeSource {
     inner: Arc<dyn ReadAt>,
     base: u64,
     len: u64,
 }
 
+#[cfg(feature = "net")]
 impl RangeSource {
     pub fn new(inner: Arc<dyn ReadAt>, base: u64, len: u64) -> Self {
         Self { inner, base, len }
     }
 }
 
+#[cfg(feature = "net")]
 impl ReadAt for RangeSource {
     fn len(&self) -> Option<u64> {
         Some(self.len)
@@ -799,13 +838,22 @@ impl ReadAt for RangeSource {
 }
 
 /// 默认的 HTTP 客户端（宿主没特殊要求时用它）。
+#[cfg(feature = "net")]
 pub fn default_client() -> Result<HttpClient> {
     HttpClient::new(HttpConfig::default())
+}
+
+/// 没编 `net` 特性时没有网络栈：给一个不带任何能力的占位客户端，
+/// 让调用方（`open_input` 的签名）保持同一套写法，网络输入由 `open_input` 拒绝。
+#[cfg(not(feature = "net"))]
+pub fn default_client() -> Result<HttpClient> {
+    Ok(HttpClient)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "net")]
     use me_core::Cursor;
     use std::io::{Seek, Write};
     use std::sync::atomic::AtomicUsize;
@@ -830,6 +878,7 @@ mod tests {
         assert!(msg.contains("下载引擎"), "文案必须点明该由谁下载：{msg}");
     }
 
+    #[cfg(feature = "net")]
     #[test]
     fn range_source_clips_reads() {
         let inner: Arc<dyn ReadAt> = Arc::new(Cursor::new((0u8..100).collect()));
@@ -1137,8 +1186,10 @@ mod tests {
     // HLS / DASH：起一个真 HTTP 服务器，走完整链路
     // -----------------------------------------------------------------------
 
+    #[cfg(feature = "net")]
     use crate::testutil::{Route, TestServer};
 
+    #[cfg(feature = "net")]
     fn read_all(src: &Arc<dyn ReadAt>) -> Vec<u8> {
         let mut out = Vec::new();
         let mut off = 0u64;
@@ -1154,6 +1205,7 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "net")]
     #[test]
     fn hls_vod_concatenates_segments_in_order() {
         let s1 = vec![0xAAu8; 100];
@@ -1180,6 +1232,7 @@ mod tests {
         assert_eq!(read_all(&hls.source), want, "三个分片必须按顺序逐字节拼起来");
     }
 
+    #[cfg(feature = "net")]
     #[test]
     fn hls_master_playlist_picks_a_variant() {
         let master = "#EXTM3U\n\
@@ -1206,6 +1259,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "net")]
     #[test]
     fn hls_byte_range_segments_are_clipped() {
         // 一个文件里放三段数据，用 BYTERANGE 各取一段
@@ -1228,6 +1282,7 @@ mod tests {
         assert_eq!(got, blob, "按字节范围切出来的三段拼起来必须等于原文件");
     }
 
+    #[cfg(feature = "net")]
     #[test]
     fn hls_encrypted_segment_is_decrypted() {
         // 密文由 OpenSSL（node 的 crypto）对 "ZuvRust-AES128!!"（16 字节）加密得到，
@@ -1255,12 +1310,14 @@ mod tests {
         assert_eq!(got, b"ZuvRust-AES128!!", "加密分片必须被解成明文（去掉 PKCS7 填充）");
     }
 
+    #[cfg(feature = "net")]
     fn hex_to_bytes(s: &str) -> Vec<u8> {
         (0..s.len() / 2)
             .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
             .collect()
     }
 
+    #[cfg(feature = "net")]
     #[test]
     fn dash_track_concatenates_init_and_segments() {
         let mpd = r#"<?xml version="1.0"?>
@@ -1307,6 +1364,7 @@ mod tests {
         assert_eq!(read_all(&tracks[0].source), want, "init + 三个媒体段必须按顺序拼起来");
     }
 
+    #[cfg(feature = "net")]
     #[test]
     fn hls_byte_range_works_when_the_server_ignores_range() {
         // 有些 CDN 无视 Range 直接回全量。这时**绝不能**把整段当成"你要的那一段"
@@ -1324,6 +1382,7 @@ mod tests {
         assert_eq!(got, blob[10..20].to_vec(), "服务器无视 Range 时引擎要自己按偏移切");
     }
 
+    #[cfg(feature = "net")]
     #[test]
     fn hls_live_playlist_has_no_duration() {        let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\na.ts\n#EXTINF:2.0,\nb.ts\n";
         let server = TestServer::serve(vec![

@@ -6,12 +6,15 @@
 #   audio  音频解析/解码（AAC / MP3 / FLAC / Opus）
 #   video  视频解析/解码（AV1 自研软解 + H.264 三平台硬解）
 #   mux    音视频合并 / 转封装（probe、mux、remux 走这条）
+#   net    网络协议（HTTP / HLS / DASH 下载与流式读取；带 ureq + rustls + ring）
 #
-# 默认三个全开（等价于 `cargo build`）。桌面端当前只用合并，CI 的产物命令是：
+# 默认四个全开（等价于 `cargo build`）。桌面端当前只用合并**且只读本地文件**，
+# CI 的产物命令是（刻意不带 `net`，省掉整条 TLS/HTTP 栈）：
 #   ./scripts/build-modules.sh --modules=mux --release
+# 需要完整能力（含下载 / URL）时用 `--modules=audio,video,mux,net` 或 `--modules=all`。
 #
 # 用法：
-#   ./scripts/build-modules.sh [--modules=audio,video,mux|all] [--release]
+#   ./scripts/build-modules.sh [--modules=audio,video,mux,net|all] [--release]
 #                              [--target=<triple>] [--zigbuild]
 #
 # `--zigbuild` 用 cargo-zigbuild 交叉到 aarch64-linux（zig 兼任 C 编译器与链接器）。
@@ -19,7 +22,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-MODULES="audio,video,mux"
+MODULES="audio,video,mux,net"
 PROFILE="debug"
 TARGET=""
 ZIGBUILD=0
@@ -44,7 +47,7 @@ for arg in "$@"; do
 done
 
 if [ "${MODULES}" = "all" ]; then
-  MODULES="audio,video,mux"
+  MODULES="audio,video,mux,net"
 fi
 
 IFS=',' read -r -a RAW <<< "${MODULES}"
@@ -54,9 +57,9 @@ if [ "${#RAW[@]}" -gt 0 ]; then
     m="${m//[[:space:]]/}"
     [ -n "${m}" ] || continue
     case "${m}" in
-      audio|video|mux) ;;
+      audio|video|mux|net) ;;
       *)
-        echo "未知模块：${m}（只认 audio / video / mux）" >&2
+        echo "未知模块：${m}（只认 audio / video / mux / net）" >&2
         exit 2
         ;;
     esac
@@ -69,7 +72,7 @@ if [ "${#RAW[@]}" -gt 0 ]; then
   done
 fi
 if [ "${#SELECTED[@]}" -eq 0 ]; then
-  echo "至少要选一个模块：audio / video / mux" >&2
+  echo "至少要选一个模块：audio / video / mux / net" >&2
   exit 2
 fi
 FEATURES="$(IFS=','; echo "${SELECTED[*]}")"

@@ -238,9 +238,17 @@ fn version_lists_capabilities_the_host_relies_on() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
+    #[cfg(feature = "net")]
     for want in ["http", "hls", "dash"] {
         assert!(protocols.contains(&want), "缺少协议 {want}（实际 {protocols:?}）");
     }
+    // 裁剪版（没编 `net`）必须**如实**报空：宿主据此才不会把 URL 交给一个
+    // 没有网络栈的二进制（那只会得到一条用法错误）。
+    #[cfg(not(feature = "net"))]
+    assert!(
+        protocols.is_empty(),
+        "未编 net 的裁剪版不该声称支持网络协议（实际 {protocols:?}）"
+    );
 
     // `concat` 缺失会让宿主把"多个分片合并"当成不支持
     let features: Vec<&str> = d["features"]
@@ -249,9 +257,17 @@ fn version_lists_capabilities_the_host_relies_on() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    for want in ["probe", "remux", "mux", "concat", "download", "play", "growing-file"] {
+    for want in ["probe", "remux", "mux", "concat", "play", "growing-file"] {
         assert!(features.contains(&want), "缺少能力 {want}（实际 {features:?}）");
     }
+    // `download` 与 protocols 同进同退：只有编了 `net` 才有
+    #[cfg(feature = "net")]
+    assert!(features.contains(&"download"), "缺少能力 download（实际 {features:?}）");
+    #[cfg(not(feature = "net"))]
+    assert!(
+        !features.contains(&"download"),
+        "未编 net 的裁剪版不该声称支持 download（实际 {features:?}）"
+    );
 
     // 边下边播契约：宿主据此决定要不要传 --avail
     assert_eq!(d["streaming"]["mode"], "growing-file");

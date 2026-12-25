@@ -51,7 +51,7 @@ on:
   workflow_dispatch:
     inputs:
       modules:
-        description: '要构建的模块（逗号分隔：audio / video / mux；可任意组合）'
+        description: '要构建的模块（逗号分隔：audio / video / mux / net；可任意组合）'
         required: false
         default: 'mux'
         type: string
@@ -71,15 +71,17 @@ env:
   ENGINE_MODULES: ${{ github.event.inputs.modules || 'mux' }}
 
 # ── 按应用裁剪模块 ───────────────────────────────────────────────────────────
-# 引擎支持三个可组合的模块：audio（音频解析/解码）、video（视频解析/解码）、
-# mux（音视频合并/转封装）。发布产物只编**应用真正用到的模块**：
+# 引擎支持四个可组合的模块：audio（音频解析/解码）、video（视频解析/解码）、
+# mux（音视频合并/转封装）、net（HTTP / HLS / DASH 下载与流式读取，带 TLS 栈）。
+# 发布产物只编**应用真正用到的模块**：
 #
-#   Lerxu 桌面端 → mux
-#     播放功能暂时停用（`MEDIA_PLAYER_ENABLED = false`），只调 probe / mux / remux；
+#   Lerxu 桌面端 → mux（**不含 net**）
+#     播放功能暂时停用（`MEDIA_PLAYER_ENABLED = false`），只调 probe / mux / remux，
+#     读的都是本地文件；net 会拖进 ureq + rustls + ring 整条网络栈（实测 ~2.6 MB），
 #     编进 audio/video 只会让每个安装包白背几 MB 解码器。
 #
-# 需要完整引擎时用 Actions 的 "Run workflow"，把 modules 填成 audio,video,mux。
-# 非默认组合的产物名会带 `-audio-video-mux` 这类后缀，且只上传 Actions artifact、
+# 需要完整引擎时用 Actions 的 "Run workflow"，把 modules 填成 audio,video,mux,net。
+# 非默认组合的产物名会带 `-audio-video-mux-net` 这类后缀，且只上传 Actions artifact、
 # 不进 Release（Release 只收桌面端默认的 mux 产物）。
 # 各组合的编译门禁在 `modules-check`（不产生产物）。
 #
@@ -152,8 +154,8 @@ jobs:
           [ -n "$ENGINE_MODULES" ] || { echo "::error::ENGINE_MODULES 不能为空"; exit 1; }
           for m in ${ENGINE_MODULES//,/ }; do
             case "$m" in
-              audio|video|mux) ;;
-              *) echo "::error::未知模块 $m（只认 audio / video / mux）"; exit 1 ;;
+              audio|video|mux|net) ;;
+              *) echo "::error::未知模块 $m（只认 audio / video / mux / net）"; exit 1 ;;
             esac
           done
           if [ "$ENGINE_MODULES" = "mux" ]; then
@@ -304,7 +306,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for f in audio video mux audio,video audio,mux video,mux audio,video,mux; do
+          # audio / video / mux 的 7 种组合，每种都跑「不带 net」与「带 net」两遍 ——
+          # net 现在是独立特性，桌面产物（mux）正是**不带 net** 的那一格，不能漏检。
+          for base in audio video mux audio,video audio,mux video,mux audio,video,mux; do
+            for f in "$base" "$base,net"; do
+              echo "=== me-cli: ${f}"
+              cargo check -p me-cli --all-targets --no-default-features --features "$f"
+            done
+          done
+          for f in net audio,net video,net audio,video,net; do
             echo "=== me-cli: ${f}"
             cargo check -p me-cli --all-targets --no-default-features --features "$f"
           done

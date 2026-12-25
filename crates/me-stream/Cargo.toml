@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 description = "流层：把来源（文件 / HTTP / HLS / DASH）的字节接进容器，提供边下边播的缓冲与寻址"
 
+# `net` = 网络协议层（me-net：HTTP / HLS / DASH，连带 ureq + rustls + ring 整条
+# TLS 栈）。关掉它，流层只保留本地文件 / 增长文件 / 播放器 —— 桌面端只用
+# `probe / mux / remux` 读本地文件，没有理由为此背 ~1 MB 的网络栈。
+# 默认开，保持 `cargo build/test` 与既有调用方（me-capi 等）的行为不变。
+[features]
+default = ["net"]
+net = ["dep:me-net"]
+
 [dependencies]
 serde_json = { workspace = true }
 # 只依赖这四层。刻意**不依赖 me-mux 与 me-bt**：
@@ -13,5 +21,6 @@ serde_json = { workspace = true }
 #   依赖它会让"播放依赖下载实现"这个假耦合留在依赖图里。
 me-core = { workspace = true }
 me-container = { workspace = true }
-me-net = { workspace = true }
+# 只有 `net` 特性才带上：没开时 me-net 以及它背后的 ureq/rustls/ring 完全不参与编译。
+me-net = { workspace = true, optional = true }
 tracing = { workspace = true }

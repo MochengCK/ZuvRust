@@ -16,7 +16,7 @@ progress notifications and binary media frames.
 - **Crash isolation** — every job runs in its own child process; a malformed file
   cannot take down your application.
 - **Modular builds** — compile only what your application needs: `audio`,
-  `video`, `mux`, or any combination.
+  `video`, `mux`, `net`, or any combination.
 - **Apache-2.0** — permissive licensing for commercial and open-source products.
 
 ## What it does
@@ -140,28 +140,34 @@ instead of treating them as corrupt data, and reports its playhead back.
 
 ## Module builds
 
-The engine is split into three independently compiled modules:
+The engine is split into four independently compiled modules:
 
 | Feature | Includes | Typical application |
 | --- | --- | --- |
 | `audio` | AAC / MP3 / FLAC / Opus decoders, `decode --audio` | audio players, converters |
 | `video` | AV1 software decode + H.264 hardware decode, `decode`, `stream --video=frames` | video players |
 | `mux` | probe / mux / remux / fMP4 stream remuxing | downloaders, merging tools |
+| `net` | HTTP / HLS / DASH fetching (`download`, URL inputs; brings ureq + rustls + ring) | streaming download/playback |
 
-Any combination is valid. `probe`, `download`, `play` and `serve` are always
-included. `zuvrust version --json` reports the compiled modules in `modules`;
-calling a command whose module was not compiled returns exit code 2 with a clear
-message.
+Any combination is valid. `probe`, `play` and `serve` are always included and keep
+working for local files. Without `net`, `download` returns exit code 2 pointing at
+`--features net`, URL inputs report that networking was not compiled in, and
+`version --json` reports empty `protocols` and no `download` feature (so a host
+never hands URLs to a binary that cannot open them). `zuvrust version --json`
+reports the compiled `audio` / `video` / `mux` modules in `modules`; calling a
+command whose module was not compiled returns exit code 2 with a clear message.
 
 ```sh
-./scripts/build-modules.sh --release --modules=mux
-./scripts/build-modules.sh --release --modules=audio,video
-./scripts/build-modules.sh --release --modules=audio,video,mux
+./scripts/build-modules.sh --release --modules=mux          # desktop: local files, no network stack
+./scripts/build-modules.sh --release --modules=audio,video,net
+./scripts/build-modules.sh --release --modules=all          # all four
 ```
 
 The default release artifacts are built with `mux` only for the Lerxu desktop
-application (its playback UI is temporarily disabled). For the full engine, build
-from source or run the CI workflow manually with `modules=audio,video,mux`.
+application (its playback UI is temporarily disabled and it only reads local files,
+so it deliberately excludes `net`: the TLS/HTTP stack measured ~2.6 MB). For the
+full engine, build from source or run the CI workflow manually with
+`modules=audio,video,mux,net`.
 
 ## Build from source
 

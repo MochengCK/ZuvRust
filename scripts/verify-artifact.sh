@@ -17,7 +17,10 @@
 #
 # 不传架构关键字时跳过架构断言（仍然会尝试运行它 —— 架构不对的话运行会直接失败，
 # 只是错误信息不如 `file` 明确）。
-# 期望模块是逗号分隔的 audio / video / mux（顺序不限）；不传时跳过模块断言。
+# 期望模块是逗号分隔的 audio / video / mux / net（顺序不限）；不传时跳过模块断言。
+# 注意：`net` 只出现在 feature 里，不进 `version.modules`（那是 audio / video / mux
+# 的子集）；它决定第 ⑤ 步契约测试按哪套特性编译 —— 产物有没有网络协议/下载能力，
+# 测试的期望值必须跟它一致（`--no-default-features --features ${EXPECT_MODULES}`）。
 #
 # ## 注意
 #
@@ -70,21 +73,26 @@ if [ -n "$EXPECT_MODULES" ]; then
   IFS=',' read -r -a MODLIST <<< "${EXPECT_MODULES}"
   for m in "${MODLIST[@]}"; do
     case "${m}" in
-      audio|video|mux) ;;
+      audio|video|mux|net) ;;
       *)
-        echo "!! 期望模块里有不认识的名字：${m}（只认 audio / video / mux）"
+        echo "!! 期望模块里有不认识的名字：${m}（只认 audio / video / mux / net）"
         exit 1
         ;;
     esac
   done
-  # `version --json` 的 modules 顺序固定为 audio / video / mux；这里先把期望值
-  # 归一化成同一顺序，再做一次**完整数组**的匹配（只查子串会放过"多编了模块"）。
+  # `version --json` 的 modules 顺序固定为 audio / video / mux（`net` 不进这个数组）；
+  # 这里先把期望值归一化成同一顺序，再做一次**完整数组**的匹配（只查子串会放过
+  # "多编了模块"）。
   NORMALIZED=""
   case ",${EXPECT_MODULES}," in *,audio,*) NORMALIZED="${NORMALIZED}audio," ;; esac
   case ",${EXPECT_MODULES}," in *,video,*) NORMALIZED="${NORMALIZED}video," ;; esac
   case ",${EXPECT_MODULES}," in *,mux,*) NORMALIZED="${NORMALIZED}mux," ;; esac
   NORMALIZED="${NORMALIZED%,}"
-  EXPECT_JSON="[\"$(printf '%s' "${NORMALIZED}" | sed 's/,/","/g')\"]"
+  if [ -n "${NORMALIZED}" ]; then
+    EXPECT_JSON="[\"$(printf '%s' "${NORMALIZED}" | sed 's/,/","/g')\"]"
+  else
+    EXPECT_JSON="[]"
+  fi
   if ! printf '%s' "${VERSION_JSON}" | grep -qF "\"modules\":${EXPECT_JSON}"; then
     echo "!! 产物模块与标注不符：期望 ${EXPECT_JSON}"
     echo "   裁剪版必须只带应用需要的模块；模块多了会白占体积，少了会让命令在运行时才报错。"
@@ -101,7 +109,11 @@ if [ "${RUN_CONTRACT}" = "1" ]; then
   echo "── ⑤ 用产物本身跑契约测试（ZUVRUST_BIN 指向它）"
   # 这一步把「被测对象」从 cargo 构建的那个换成**解包出来的这个**。
   # 契约测试真的 spawn 进程，所以它验的就是手上这个二进制。
-  ZUVRUST_BIN="$BIN" cargo test -p me-cli --test cli_contract
+  # **测试必须按产物同款特性编译**：`version` 里的 protocols / download 是随
+  # `net` 特性变化的，用默认（全开）编译去验一个不带 net 的产物会把"如实裁剪"
+  # 误判成失败。
+  ZUVRUST_BIN="$BIN" cargo test -p me-cli --test cli_contract \
+    --no-default-features --features "${EXPECT_MODULES:-mux}"
 else
   echo "── ⑤ 非 mux 组合：跳过 cli_contract（它覆盖 probe / mux / remux / stream-fMP4）"
   "$BIN" --help >/dev/null

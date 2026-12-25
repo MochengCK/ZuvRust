@@ -137,18 +137,35 @@ fn ansi_enabled() -> bool {
 }
 
 /// `--log=<level>` 打开日志（默认关闭：宿主不该被引擎的内部日志污染 stdout）。
+///
+/// 用 `with_max_level` 而不是 `EnvFilter`：后者的指令语法需要 `env-filter`
+/// 特性，会把 `regex-automata` / `matchers` 一带串进二进制（实测约 0.3 MB）。
+/// 引擎对外的契约只有 `--log=<级别>`（off / error / warn / info / debug / trace），
+/// 认不出来的值回落到 warn —— 与之前 `EnvFilter::try_new` 失败后的回落一致。
 fn init_tracing(args: &[String]) {
     let level = args
         .iter()
         .find_map(|a| a.strip_prefix("--log="))
         .unwrap_or("warn");
-    let filter = tracing_subscriber::EnvFilter::try_new(level)
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
+        .with_max_level(log_level(level))
         .with_ansi(ansi_enabled())
         .with_writer(std::io::stderr)
         .try_init();
+}
+
+/// `--log=<级别>` 的文本 → 级别过滤（不认识的值回落到 warn）。
+fn log_level(text: &str) -> tracing_subscriber::filter::LevelFilter {
+    use tracing_subscriber::filter::LevelFilter;
+    match text.trim().to_ascii_lowercase().as_str() {
+        "off" => LevelFilter::OFF,
+        "error" => LevelFilter::ERROR,
+        "warn" => LevelFilter::WARN,
+        "info" => LevelFilter::INFO,
+        "debug" => LevelFilter::DEBUG,
+        "trace" => LevelFilter::TRACE,
+        _ => LevelFilter::WARN,
+    }
 }
 
 fn print_usage() {
@@ -167,9 +184,13 @@ fn print_usage() {
   remux <输出> <输入>          换个容器重新封装（不重编码）
 "#,
     );
+    #[cfg(feature = "net")]
     text.push_str(
         r#"  download <地址> [--out=路径]  下载（HTTP / HLS / DASH；磁力由下载引擎负责）
-  play  <输入> [--seek=秒]      播放数据源（边下边播时给宿主喂采样）
+"#,
+    );
+    text.push_str(
+        r#"  play  <输入> [--seek=秒]      播放数据源（边下边播时给宿主喂采样）
   serve --stdio                常驻 JSON-RPC 2.0 服务（供 SDK / 宿主集成，见 API.md）
 "#,
     );
@@ -209,4 +230,23 @@ fn print_usage() {
     text.push_str(&crate::modules::compiled_modules().join(", "));
     text.push('\n');
     println!("{text}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracing_subscriber::filter::LevelFilter;
+
+    #[test]
+    fn log_level_parses_plain_levels_and_falls_back_to_warn() {
+        assert_eq!(log_level("off"), LevelFilter::OFF);
+        assert_eq!(log_level("ERROR"), LevelFilter::ERROR);
+        assert_eq!(log_level("warn"), LevelFilter::WARN);
+        assert_eq!(log_level(" info "), LevelFilter::INFO);
+        assert_eq!(log_level("debug"), LevelFilter::DEBUG);
+        assert_eq!(log_level("trace"), LevelFilter::TRACE);
+        // 以前 EnvFilter 解析失败也会回落到 warn；不认识的值必须同样安全。
+        assert_eq!(log_level("not-a-level"), LevelFilter::WARN);
+        assert_eq!(log_level("zuvrust=debug"), LevelFilter::WARN);
+    }
 }

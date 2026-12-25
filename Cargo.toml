@@ -50,7 +50,10 @@ getrandom = "0.3"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 # 日志
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# 只用来把日志打到 stderr（fmt + ansi）。刻意**不**开 `env-filter`：它的指令
+# 语法要拖进 regex-automata / matchers 一串依赖（实测约 0.3 MB），而引擎对外
+# 的日志契约只有 `--log=<级别>` —— 手写一个五臂匹配就够（见 me-cli main.rs）。
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi"] }
 
 # 内部 crate
 me-core = { path = "crates/me-core" }
@@ -59,6 +62,8 @@ me-container = { path = "crates/me-container" }
 me-mux = { path = "crates/me-mux", default-features = false }
 me-net = { path = "crates/me-net" }
 me-bt = { path = "crates/me-bt" }
-me-stream = { path = "crates/me-stream" }
+# 和 me-mux 同一套路：默认不替调用方打开特性，由各自的 feature 决定
+# （me-cli 的 `net`、me-capi 显式打开），这样 CLI 裁剪版不会被动带上网络栈。
+me-stream = { path = "crates/me-stream", default-features = false }
 me-decode = { path = "crates/me-decode", default-features = false }
 me-cli = { path = "crates/me-cli" }

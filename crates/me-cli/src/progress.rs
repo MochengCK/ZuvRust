@@ -34,6 +34,8 @@ impl Progress {
         self.enabled && self.last.elapsed() >= MIN_INTERVAL
     }
 
+    /// 节流后上报（只有 `download` 的大块拷贝用它；`net` 裁剪版里没有调用点）。
+    #[cfg(feature = "net")]
     pub fn maybe_report(&mut self, data: &serde_json::Value) {
         if self.due() {
             self.report(data);

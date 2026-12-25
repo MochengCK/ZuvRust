@@ -29,7 +29,16 @@ pub fn dispatch(args: &[String]) -> Result<u8> {
         "remux" => cmd_remux(rest),
         #[cfg(not(feature = "mux"))]
         "remux" => Err(crate::modules::disabled("音视频合并", "mux", "remux")),
+        // 网络下载（HTTP / HLS / DASH）由 `net` 特性带上（me-stream/net → me-net）；
+        // 桌面端只读本地文件，产物不带它，这条命令明确报"没编这个模块"。
+        #[cfg(feature = "net")]
         "download" => cmd_download(rest),
+        #[cfg(not(feature = "net"))]
+        "download" => Err(crate::modules::disabled(
+            "网络流（HTTP / HLS / DASH）",
+            "net",
+            "download",
+        )),
         "play" => cmd_play(rest),
         #[cfg(any(feature = "mux", feature = "video"))]
         "stream" => cmd_stream(rest),
@@ -96,11 +105,19 @@ pub(crate) fn version_value() -> serde_json::Value {
     {
         features.extend(["remux", "mux", "concat"]);
     }
-    features.extend(["download", "play", "growing-file"]);
+    // `download` 与 protocols 一样只在编了 `net` 特性时才存在：裁剪版如实不报，
+    // 宿主才不会把 URL 交给一个没有网络栈的二进制（那只会得到用法错误）。
+    #[cfg(feature = "net")]
+    features.push("download");
+    features.extend(["play", "growing-file"]);
     #[cfg(feature = "audio")]
     features.push("decode-audio");
     #[cfg(feature = "video")]
     features.push("decode-video");
+    #[cfg(feature = "net")]
+    let protocols = ["http", "hls", "dash"];
+    #[cfg(not(feature = "net"))]
+    let protocols: [&str; 0] = [];
 
     serde_json::json!({
         "name": me_core::ENGINE_NAME,
@@ -112,7 +129,7 @@ pub(crate) fn version_value() -> serde_json::Value {
         // `ogg` 是真正的容器（页序列，`.opus` 就是它装 Opus）；
         // `matroska` 是 EBML 家族（`.mkv` / `.webm` / `.mka`）。
         "containers": ["mpeg-ts", "iso-bmff", "matroska", "ogg", "flac", "adts", "mpeg-audio"],
-        "protocols": ["http", "hls", "dash"],
+        "protocols": protocols,
         // `concat` = mux 能把同角色的多个输入（分片/分段）按顺序接成一条连续时间轴
         "features": features,
         // 边下边播的契约：媒体引擎读"下载引擎正在写的文件"，并上报播放头。
@@ -347,6 +364,7 @@ fn mux_files(args: &[String], output: &str, inputs: &[&str], subtitle: Option<&s
 /// `download <地址> [--out=路径]`：把 HTTP / HLS / DASH 拉到本地。
 ///
 /// **磁力会被明确拒绝**：BT 下载由下载引擎（XferRust）负责，媒体引擎只播放。
+#[cfg(feature = "net")]
 fn cmd_download(args: &[String]) -> Result<u8> {
     let pos = positional(args);
     let Some(input) = pos.first() else {
@@ -562,6 +580,7 @@ fn cmd_stream(args: &[String]) -> Result<u8> {
 }
 
 /// 把一个字节源整段写进文件（带进度）。
+#[cfg(feature = "net")]
 fn copy_to_file(
     src: &Arc<dyn ReadAt>,
     path: &str,
@@ -598,6 +617,7 @@ fn copy_to_file(
 }
 
 /// 默认输出文件名：从地址里取最后一段（去掉查询串），没有就用 `download.bin`。
+#[cfg(feature = "net")]
 fn default_out_name(input: &str) -> String {
     let no_query = input.split(['?', '#']).next().unwrap_or(input);
     let last = no_query.rsplit('/').next().unwrap_or("");
@@ -610,6 +630,7 @@ fn default_out_name(input: &str) -> String {
 }
 
 /// 给输出名加后缀（DASH 分轨下载用）：`a.mp4` + `video` → `a.video.mp4`。
+#[cfg(feature = "net")]
 fn with_suffix(path: &str, suffix: &str) -> String {
     match path.rsplit_once('.') {
         Some((stem, ext)) => format!("{stem}.{suffix}.{ext}"),
@@ -739,6 +760,7 @@ mod tests {
         assert_eq!(exit_code_of(&MediaError::NeedMore { need: 10, have: 0 }), exit_code::TRANSIENT);
     }
 
+    #[cfg(feature = "net")]
     #[test]
     fn default_out_name_strips_query_and_handles_weird_inputs() {
         assert_eq!(default_out_name("https://a.com/v/x.mp4?token=1"), "x.mp4");
@@ -746,9 +768,25 @@ mod tests {
         assert_eq!(default_out_name("magnet:?xt=urn:btih:x"), "download.bin");
     }
 
+    #[cfg(feature = "net")]
     #[test]
     fn with_suffix_inserts_before_the_extension() {
         assert_eq!(with_suffix("a.mp4", "video"), "a.video.mp4");
         assert_eq!(with_suffix("a", "audio"), "a.audio");
+    }
+
+    /// 裁剪版（没编 `net`）不能静默去走网络：`download` 要明确报"没编这个模块"，
+    /// `probe` 一个 URL 也要报用法错误（退出码 2，重试无用），而不是假装网络不可达。
+    #[cfg(not(feature = "net"))]
+    #[test]
+    fn missing_net_module_is_a_usage_error() {
+        let e = dispatch(&s(&["download", "https://example.com/a.mp4"])).unwrap_err();
+        assert_eq!(exit_code_of(&e), exit_code::USAGE);
+        assert!(e.to_string().contains("--features net"), "{e}");
+        for url in ["https://example.com/a.m3u8", "https://example.com/a.mpd", "http://a/b.ts"] {
+            let e = dispatch(&s(&["probe", url])).unwrap_err();
+            assert_eq!(exit_code_of(&e), exit_code::USAGE, "{url}");
+            assert!(e.to_string().contains("net"), "{e}");
+        }
     }
 }
