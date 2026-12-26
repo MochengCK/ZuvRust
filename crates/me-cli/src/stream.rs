@@ -211,7 +211,13 @@ fn stream_fmp4(input: &str, opts: StreamOptions) -> Result<u8> {
     // ── 产物直写 stdout ──
     // 用 `Stdout`（行缓冲）而不是自己开 fd：每次分片落盘后会显式 flush，
     // 所以缓冲不会让数据滞留；而 stdout 是 `Send` 的，正好满足 `Sink` 的要求。
-    let mut muxer = Mp4Muxer::with_writer(Box::new(std::io::stdout()));
+    // stdout 默认是行缓冲：二进制里出现 0x0A 就会触发一次小写入，40MB 的长视频
+    // 会被切成几千次 write → 宿主侧收到的二进制帧数量翻倍、IPC/系统调用开销上升。
+    // 用 256KB 缓冲聚合同一分片内的写入，仍按分片 `flush_output()`（不改变出流时机）。
+    let mut muxer = Mp4Muxer::with_writer(Box::new(std::io::BufWriter::with_capacity(
+        256 * 1024,
+        std::io::stdout(),
+    )));
     muxer.set_fragment_duration_us((opts.fragment_ms.max(20) as i64) * 1000);
     // 时间轴从 0 起（真实起点已写进元信息）
     muxer.set_timeline_base_us(0);

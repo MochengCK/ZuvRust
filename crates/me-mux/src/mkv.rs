@@ -112,6 +112,23 @@ fn vint(value: Option<u64>) -> Vec<u8> {
 }
 
 /// 最小长度的无符号整数（EBML 的 `uint`：省前导零字节，至少 1 字节）。
+/// `vint` 编码后的字节数（不分配）。
+fn vint_len(value: Option<u64>) -> usize {
+    let Some(v) = value else {
+        return 8;
+    };
+    let mut n = 1usize;
+    while n < 8 && v >= (1u64 << (7 * n)) - 1 {
+        n += 1;
+    }
+    n
+}
+
+/// 一个 EBML 元素（ID + 长度 + 体）的总字节数，与 `el(id, body)` 逐字节一致。
+fn el_len(id: u32, body_len: usize) -> usize {
+    id_bytes(id).len() + vint_len(Some(body_len as u64)) + body_len
+}
+
 fn uint_bytes(v: u64) -> Vec<u8> {
     if v == 0 {
         return vec![0];
@@ -557,7 +574,12 @@ impl MkvMuxer {
         Ok(())
     }
 
-    /// 把攒着的采样写成一个 `Cluster`（长度确定：先在内存里组好）。
+    /// 把攒着的采样写成一个 `Cluster`。
+    ///
+    /// Cluster 是定长 EBML 元素，需要先知道整个簇的字节数，但**不需要把整簇
+    /// 拼进一块连续内存**：先只算长度并校验时间戳，再按「ID + 长度 + 块头 +
+    /// 采样数据」分段直写目标。之前 `el(ID_CLUSTER, &body)` 的拼装会把本簇所有
+    /// 采样数据额外复制 2~3 份（4K 高码率下 2 秒簇约 11MB → 峰值多出 30MB+）。
     fn flush_cluster(&mut self) -> Result<()> {
         if !self.header_written {
             return Ok(());
@@ -569,7 +591,6 @@ impl MkvMuxer {
         }
         // 簇基准（毫秒，向下取整；负值夹到 0 —— 时间轴已归零，负的只可能是重排余量）
         let cluster_ts_ms = self.cluster_start_us.div_euclid(1000).max(0);
-        let mut body = el_uint(ID_CLUSTER_TS, cluster_ts_ms as u64);
 
         // 块按 (dts, 轨道) 归并：**必须保持解码顺序**（轨内按 dts，跨轨按时间
         // 交错）。不能按 pts 排 —— 带 B 帧的 H.264/H.265 里 pts 在解码顺序上会
@@ -583,40 +604,69 @@ impl MkvMuxer {
         }
         order.sort_by_key(|&(dts, ti, si)| (dts, ti, si));
 
-        for (_dts_us, ti, si) in order {
+        // 第一遍：校验簇内相对时间戳并算出 Cluster body 的总字节数（不写盘）。
+        let ts_el = el_uint(ID_CLUSTER_TS, cluster_ts_ms as u64);
+        let mut body_len = ts_el.len();
+        for &(_dts_us, ti, si) in &order {
             let t = &self.tracks[ti];
             let s = &t.samples[si];
             let pts_us = s.pts_us;
             let rel_ms = pts_us.div_euclid(1000) - cluster_ts_ms;
             // 超出 i16 就**报错**，不能靠 `as i16` 截断：那会把时间戳静默变成
             // 一个看似合法的大负数，产物能生成但播放器一跳到这段就错位。
-            // 切簇判据已经把跨度压到 cluster_us（2 秒）以内，走到这里说明调用方
-            // 送进来的时间轴本身有问题（比如两条轨的时基差了一个数量级）。
             if !(-32_768..=32_767).contains(&rel_ms) {
                 return Err(MediaError::Container(format!(
                     "簇内相对时间戳 {rel_ms} ms 超出 i16（簇基准 {cluster_ts_ms} ms，样本 {pts_us} us）：\
                      时间轴异常，拒绝产出坏文件"
                 )));
             }
+            let blk_len = vint_len(Some(t.track.id as u64)) + 2 + 1 + s.data.len();
+            if t.track.kind == MediaKind::Subtitle {
+                let dur_len = uint_bytes(s.duration_ms.max(1) as u64).len();
+                let group_len = el_len(ID_BLOCK, blk_len) + el_len(ID_BLOCK_DURATION, dur_len);
+                body_len += el_len(ID_BLOCK_GROUP, group_len);
+            } else {
+                body_len += el_len(ID_SIMPLE_BLOCK, blk_len);
+            }
+        }
+
+        // 第二遍：按同一顺序分段写出（采样数据零拷贝直写，只有几字节的块头走小缓冲）。
+        self.sink.write_all(&id_bytes(ID_CLUSTER))?;
+        self.sink.write_all(&vint(Some(body_len as u64)))?;
+        self.sink.write_all(&ts_el)?;
+        for &(_dts_us, ti, si) in &order {
+            let t = &self.tracks[ti];
+            let s = &t.samples[si];
+            let rel_ms = s.pts_us.div_euclid(1000) - cluster_ts_ms;
             let mut blk = vint(Some(t.track.id as u64));
             blk.extend_from_slice(&(rel_ms as i16).to_be_bytes());
             if t.track.kind == MediaKind::Subtitle {
                 // 字幕走 BlockGroup + BlockDuration：SimpleBlock 没有时长，播放器只能
                 // 把一条字幕一直挂到下一句出现（弹幕会糊满屏幕）。
                 blk.push(0x00);
-                blk.extend_from_slice(&s.data);
-                let mut group = el(ID_BLOCK, &blk);
-                group.extend_from_slice(&el_uint(ID_BLOCK_DURATION, s.duration_ms.max(1) as u64));
-                body.extend_from_slice(&el(ID_BLOCK_GROUP, &group));
+                let blk_len = blk.len() + s.data.len();
+                let dur = uint_bytes(s.duration_ms.max(1) as u64);
+                let group_len = el_len(ID_BLOCK, blk_len) + el_len(ID_BLOCK_DURATION, dur.len());
+                self.sink.write_all(&id_bytes(ID_BLOCK_GROUP))?;
+                self.sink.write_all(&vint(Some(group_len as u64)))?;
+                self.sink.write_all(&id_bytes(ID_BLOCK))?;
+                self.sink.write_all(&vint(Some(blk_len as u64)))?;
+                self.sink.write_all(&blk)?;
+                self.sink.write_all(&s.data)?;
+                self.sink.write_all(&id_bytes(ID_BLOCK_DURATION))?;
+                self.sink.write_all(&vint(Some(dur.len() as u64)))?;
+                self.sink.write_all(&dur)?;
             } else {
                 // 关键帧位：视频如实写、音频恒为关键帧（见模块抬头第 6 条）
                 let key = s.keyframe || t.track.kind == MediaKind::Audio;
                 blk.push(if key { 0x80 } else { 0x00 });
-                blk.extend_from_slice(&s.data);
-                body.extend_from_slice(&el(ID_SIMPLE_BLOCK, &blk));
+                let blk_len = blk.len() + s.data.len();
+                self.sink.write_all(&id_bytes(ID_SIMPLE_BLOCK))?;
+                self.sink.write_all(&vint(Some(blk_len as u64)))?;
+                self.sink.write_all(&blk)?;
+                self.sink.write_all(&s.data)?;
             }
         }
-        self.sink.write_all(&el(ID_CLUSTER, &body))?;
 
         for t in &mut self.tracks {
             t.samples.clear();

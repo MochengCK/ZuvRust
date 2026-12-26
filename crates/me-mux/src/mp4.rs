@@ -879,15 +879,11 @@ impl Mp4Muxer {
             "data_offset 定长，重建后 moof 长度不该变"
         );
 
-        let mut mdat = ByteWriter::with_capacity(1024);
-        let mdat_at = box_open(&mut mdat, b"mdat");
-        for t in &self.tracks {
-            for s in &t.samples {
-                mdat.bytes(&s.data);
-            }
-        }
-        box_close(&mut mdat, mdat_at);
-        let mdat = mdat.into_vec();
+        // mdat 头固定 8 字节（u32 size + "mdat"），载荷长度 = 各轨采样长度之和。
+        // 不再把整个分片的采样再拼进一块 mdat Vec（4K 高码率下分片本身就有十几 MB，
+        // 那份拷贝会让峰值内存直接翻倍）：长度已确定 ⇒ 先写头，再逐条直写采样数据。
+        let payload_len: i64 = sizes.iter().sum();
+        let mdat_len = 8 + payload_len;
 
         // ── `sidx`（SegmentIndexBox，§8.16.3）：**每个分片一个**，紧贴在 `moof` 前 ──
         //
@@ -926,7 +922,7 @@ impl Mp4Muxer {
             earliest_pts,
             (end_pts - earliest_pts).max(0),
             starts_with_sap,
-            moof_len + mdat.len() as i64,
+            moof_len + mdat_len,
         );
 
         // 分片一写完就落盘：**内存占用只与一个分片有关，与产物总大小无关**。
@@ -934,7 +930,15 @@ impl Mp4Muxer {
         // 所以不需要"先占位再回填"，也就不需要把产物攒在内存里。
         self.sink.write_all(&idx.into_vec())?;
         self.sink.write_all(&moof)?;
-        self.sink.write_all(&mdat)?;
+        let mut mdat_head = [0u8; 8];
+        mdat_head[..4].copy_from_slice(&(mdat_len as u32).to_be_bytes());
+        mdat_head[4..].copy_from_slice(b"mdat");
+        self.sink.write_all(&mdat_head)?;
+        for t in &self.tracks {
+            for s in &t.samples {
+                self.sink.write_all(&s.data)?;
+            }
+        }
 
         // 清空各轨缓冲，准备下一个分片（`frag_start_dts` 也要清：下一片的 tfdt
         // 由它自己的第一条采样决定）
