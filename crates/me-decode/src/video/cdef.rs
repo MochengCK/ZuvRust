@@ -233,7 +233,7 @@ pub fn apply(
                                 c += cdef_size4;
                                 continue;
                             }
-                            if super::simd::avx2_available() {
+                            if super::simd::avx2_available() && !frame.planes[0].is_u8() {
                                 cdef_group_fast(
                                     frame, sink, seq, grid, fh, r, c, idx as usize,
                                     cdef_groups,
@@ -848,10 +848,14 @@ fn cdef_direction(curr: &CurrFrame, r: i32, c: i32) -> (usize, i32) {
     let y0 = (r << MI_SIZE_LOG2) as usize;
     let sh = u32::from(bit_depth - 8);
     // AVX2 版把 partial 全程留在寄存器里（见 `simd::cdef_direction_avx2` 的推导）。
-    // CDEF 只吃 u16 平面（u8 存储的 CDEF 已回退）⇒ u8 时走标量。
     #[cfg(target_arch = "x86_64")]
-    if !flags::no_cdef_dir_simd() && super::simd::avx2_available() && !plane.is_u8() {
+    if !flags::no_cdef_dir_simd() && super::simd::avx2_available() {
         // SAFETY: 已判 AVX2；8×8 块都在平面内（`PLANE_PAD` 覆盖右/下边距）。
+        if plane.is_u8() {
+            return unsafe {
+                super::simd::cdef_direction_avx2_u8(plane.px8(), plane.stride, x0, y0, sh)
+            };
+        }
         return unsafe {
             super::simd::cdef_direction_avx2(plane.px16(), plane.stride, x0, y0, sh)
         };
@@ -999,7 +1003,8 @@ fn cdef_filter(
     let sec_taps = &CDEF_SEC_TAPS[tap_sel];
 
     let plane_ref = &curr.planes[plane as usize];
-    let data = plane_ref.px16();
+    let is_u8 = plane_ref.is_u8();
+    let data: &[u16] = if is_u8 { &[] } else { plane_ref.px16() };
     let stride = plane_ref.stride;
     let sink = &sinks[plane as usize];
 
@@ -1082,8 +1087,9 @@ fn cdef_filter(
     let shift = if super::flags::no_cdef_shift() { 0 } else { 2 };
     let x_eff = if x0 < shift { x0 + shift } else { x0 };
     let y_eff = if y0 < shift { y0 + shift } else { y0 };
-    let cap_rows = (data.len() / stride) as i32;
-    let simd = super::simd::avx2_available()
+    let cap_rows = (plane_ref.sample_count() / stride) as i32;
+    let simd = !is_u8
+        && super::simd::avx2_available()
         && (interior || !super::flags::no_cdef_edge())
         && x_eff + 9 < stride as i32
         && y_eff + h as i32 + 1 < cap_rows
@@ -1105,7 +1111,11 @@ fn cdef_filter(
                 let x = x0 as usize + j;
                 let off = row + x;
                 let mask = if masked { cmask[j] & rm } else { all_bits };
-                let cur = i32::from(data[off]);
+                let cur = if is_u8 {
+                    i32::from(plane_ref.get(x, y))
+                } else {
+                    i32::from(data[off])
+                };
                 let mut max = cur;
                 let mut min = cur;
                 let mut sum = 0i32;
@@ -1113,7 +1123,14 @@ fn cdef_filter(
                     if mask & (1 << c) != 0 {
                         // SAFETY(逻辑)：掩码已经保证这个候选落在帧的 4×4 网格内，
                         // 平面缓冲（stride = w + 72）覆盖这些地址。
-                        let p = i32::from(data[(off as isize + offs[c]) as usize]);
+                        let p = if is_u8 {
+                            i32::from(plane_ref.get(
+                                (x as isize + dxs[c] as isize) as usize,
+                                (y as isize + dys[c] as isize) as usize,
+                            ))
+                        } else {
+                            i32::from(data[(off as isize + offs[c]) as usize])
+                        };
                         cdef_acc(
                             p, cur, thr[c], adj[c] as i32, taps[c], &mut sum, &mut max, &mut min,
                         );
@@ -1125,6 +1142,35 @@ fn cdef_filter(
             }
         }
     };
+
+    // u8 平面：内点块直接走原生 u8 SIMD 内核（亮度 8×8 / 色度 4×4），
+    // 边缘块留给下面的标量掩码路径。
+    if is_u8 && interior && super::simd::avx2_available() {
+        let (dptr, dstride, dy0, dy1) = sink.direct_u8();
+        debug_assert!(
+            y0 as usize >= dy0 && (y0 as usize + h) <= dy1,
+            "CDEF 的 u8 SIMD 路径要写出自己那段行了"
+        );
+        unsafe {
+            if w == 8 {
+                super::simd::cdef_pair16_u8(
+                    plane_ref.px8(), stride as isize, x0 as isize, y0 as isize, h, w,
+                    &offs, &taps, pri_str, pri_adj as u32, sec_str, sec_adj as u32, dptr, dstride,
+                );
+            } else if w == 4 && h % 4 == 0 {
+                for yy in (0..h).step_by(4) {
+                    super::simd::cdef_quad8_u8(
+                        plane_ref.px8(), stride as isize, x0 as isize, (y0 + yy as i32) as isize,
+                        &offs, &taps, pri_str, pri_adj as u32, sec_str, sec_adj as u32, dptr, dstride,
+                    );
+                }
+            } else {
+                filter_pixels(0, w, 0, h, false);
+                return;
+            }
+        }
+        return;
+    }
 
     if simd {
         // **就地写目标平面**：内核按 `(y0+r)*dst_stride + x0` 直接写 `CdefFrame`，

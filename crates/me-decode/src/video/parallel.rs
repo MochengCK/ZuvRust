@@ -39,12 +39,19 @@ pub(crate) fn worker_count() -> usize {
     })
 }
 
+/// 输出平面的样本宽度（8bit 走 `ME_PLANE_U8` 时是 u8，重建期是 u16）。
+#[derive(Clone, Copy)]
+enum SinkPtr {
+    U8(*mut u8),
+    U16(*mut u16),
+}
+
 /// **只写自己那段行**的输出缓冲句柄。
 ///
 /// 由调用方保证：不同 worker 的 `[y0, y1)` 不重叠，且所有写入的 `y` 落在
 /// `[y0, y1)` 之内，写出的 `x` 落在 `[0, w)` 之内。
 pub(crate) struct RowsSink {
-    ptr: *mut u16,
+    ptr: SinkPtr,
     stride: usize,
     cap_rows: usize,
     y0: usize,
@@ -79,7 +86,31 @@ impl RowsSink {
         let cap_rows = len / stride.max(1);
         debug_assert!(y1 <= cap_rows && y0 <= y1, "RowsSink 的行区间不合法");
         Self {
-            ptr: base,
+            ptr: SinkPtr::U16(base),
+            stride,
+            cap_rows,
+            y0,
+            y1,
+            bit_depth,
+        }
+    }
+
+    /// [`Self::from_base`] 的 u8 平面版（`ME_PLANE_U8`）。
+    ///
+    /// # Safety
+    /// 同 [`Self::from_base`]，只是缓冲元素是 u8。
+    pub(crate) unsafe fn from_base_u8(
+        base: *mut u8,
+        len: usize,
+        stride: usize,
+        y0: usize,
+        y1: usize,
+        bit_depth: u8,
+    ) -> Self {
+        let cap_rows = len / stride.max(1);
+        debug_assert!(y1 <= cap_rows && y0 <= y1, "RowsSink 的行区间不合法");
+        Self {
+            ptr: SinkPtr::U8(base),
             stride,
             cap_rows,
             y0,
@@ -96,7 +127,11 @@ impl RowsSink {
         let max = (1i32 << self.bit_depth) - 1;
         // SAFETY: 见 `from_base` 的不变量。
         unsafe {
-            *self.ptr.add(y * self.stride + x) = v.clamp(0, max) as u16;
+            let i = y * self.stride + x;
+            match self.ptr {
+                SinkPtr::U8(p) => *p.add(i) = v.clamp(0, max) as u8,
+                SinkPtr::U16(p) => *p.add(i) = v.clamp(0, max) as u16,
+            }
         }
     }
 
@@ -111,32 +146,46 @@ impl RowsSink {
         let max = (1i32 << self.bit_depth) - 1;
         // SAFETY: 见 `from_base` 的不变量。
         unsafe {
-            let base = self.ptr.add(y * self.stride + x);
-            for (i, v) in vals.iter().enumerate() {
-                *base.add(i) = (*v).clamp(0, max) as u16;
+            let i0 = y * self.stride + x;
+            match self.ptr {
+                SinkPtr::U8(p) => {
+                    let base = p.add(i0);
+                    for (i, v) in vals.iter().enumerate() {
+                        *base.add(i) = (*v).clamp(0, max) as u8;
+                    }
+                }
+                SinkPtr::U16(p) => {
+                    let base = p.add(i0);
+                    for (i, v) in vals.iter().enumerate() {
+                        *base.add(i) = (*v).clamp(0, max) as u16;
+                    }
+                }
             }
         }
     }
     /// **直接写的 `(基址, 步长, 允许行区间)`**（CDEF 的 SIMD 内核按**绝对行号**直接落盘用）。
-    ///
-    /// 存在的理由：CDEF 原来是"内核写 `scratch` → 再 `set_row_i16` 拷进平面"，
-    /// 白付一次**暂存写 + 暂存读**。1080p 一帧 3 平面 × 32400 块 × 8 行 ⇒ 78 万次
-    /// 16 字节的往返。内核本来就按 `(y0+r)*stride + x0` 算地址，直接给它基址即可。
     ///
     /// # Safety
     /// 调用方必须保证所有写入落在 `[y0, y1)` 行内、`x` 在 `[0, stride)` 内
     /// （debug 构建下 `direct` 的使用点会断言）。
     #[inline]
     pub(crate) fn direct(&self) -> (*mut u16, isize, usize, usize) {
-        (self.ptr, self.stride as isize, self.y0, self.y1)
+        match self.ptr {
+            SinkPtr::U16(p) => (p, self.stride as isize, self.y0, self.y1),
+            SinkPtr::U8(_) => panic!("direct() 只能用于 u16 平面；u8 请用 direct_u8()"),
+        }
     }
 
-    /// 同 [`Self::set_row`]，但样本是 **i16**（[`super::simd::cdef_pair16`] 的 16 通道
-    /// 内核产出：两行 × 8 列一次算完）。
-    ///
-    /// ⚠️ **不做逐样本钳位** —— 内核已经过 `Clip3(mn, mx, ·)`，而 `mn`/`mx` 都是合法
-    /// 样本 ⇒ 值必在 `[0, 2^bd)` 内（debug 构建里有断言兜着）。整行一次 `memcpy`，
-    /// 而不是"取/比较/截断/存"四步的循环：CDEF 每帧要写 ~78 万行 × 8 个样本。
+    /// [`Self::direct`] 的 u8 平面版。
+    #[inline]
+    pub(crate) fn direct_u8(&self) -> (*mut u8, isize, usize, usize) {
+        match self.ptr {
+            SinkPtr::U8(p) => (p, self.stride as isize, self.y0, self.y1),
+            SinkPtr::U16(_) => panic!("direct_u8() 只能用于 u8 平面"),
+        }
+    }
+
+    /// 同 [`Self::set_row`]，但样本是 **i16**（CDEF/LR 内核产出）。
     #[inline]
     pub(crate) fn set_row_i16(&self, x: usize, y: usize, vals: &[i16]) {
         debug_assert!(y >= self.y0 && y < self.y1, "RowsSink 写到别人那段行了");
@@ -148,8 +197,19 @@ impl RowsSink {
         // SAFETY: 见 `from_base` 的不变量；`i16` 与 `u16` 是同一块内存的两种读法
         //（值是 0..2^bd，最高位恒为 0）。
         unsafe {
-            let base = self.ptr.add(y * self.stride + x) as *mut i16;
-            std::ptr::copy_nonoverlapping(vals.as_ptr(), base, vals.len());
+            let i0 = y * self.stride + x;
+            match self.ptr {
+                SinkPtr::U16(p) => {
+                    let base = p.add(i0) as *mut i16;
+                    std::ptr::copy_nonoverlapping(vals.as_ptr(), base, vals.len());
+                }
+                SinkPtr::U8(p) => {
+                    let base = p.add(i0);
+                    for (i, v) in vals.iter().enumerate() {
+                        *base.add(i) = *v as u8;
+                    }
+                }
+            }
         }
     }
 }
@@ -170,14 +230,29 @@ pub(crate) fn split_frame_rows(
         let stride = plane.stride;
         let cap_rows = plane.sample_count() / stride; // 含底部的 border padding
         let bd = plane.bit_depth;
-        let base = plane.px16_mut().as_mut_ptr();
         let len = plane.sample_count();
         let mut cursor = 0usize;
         for (k, r) in ranges.iter().enumerate() {
             let end = r[p].min(cap_rows).max(cursor);
             // SAFETY: 各 worker 的行区间由 `cursor` 接力得到，两两不重叠；
             // `base`/`len` 是**整块**平面缓冲（`set` 用绝对行号，必须给基址）。
-            out[k].push(unsafe { RowsSink::from_base(base, len, stride, cursor, end, bd) });
+            let sink = if plane.is_u8() {
+                unsafe {
+                    RowsSink::from_base_u8(
+                        plane.px8_mut().as_mut_ptr(),
+                        len,
+                        stride,
+                        cursor,
+                        end,
+                        bd,
+                    )
+                }
+            } else {
+                unsafe {
+                    RowsSink::from_base(plane.px16_mut().as_mut_ptr(), len, stride, cursor, end, bd)
+                }
+            };
+            out[k].push(sink);
             cursor = end;
         }
     }
@@ -192,7 +267,7 @@ mod tests {
     /// `split_frame_rows` 给的写句柄必须"各管自己那段行、合起来覆盖整帧"。
     #[test]
     fn split_frame_rows_covers_every_row_exactly_once() {
-        let mut planes = vec![Plane::new(8, 4, 8), Plane::new(4, 2, 8)];
+        let mut planes = vec![Plane::new_u16(8, 4, 8), Plane::new_u16(4, 2, 8)];
         // 两个 worker：luma 行 [0,3) / [3,4)；色度行 [0,1) / [1,2)
         let ranges = vec![vec![3usize, 1usize], vec![4usize, 2usize]];
         let sinks = split_frame_rows(&mut planes, &ranges);
@@ -214,7 +289,7 @@ mod tests {
     /// 写值仍然照位深钳位（并行只是换了写路径，语义不能变）。
     #[test]
     fn rows_sink_clamps_to_bit_depth() {
-        let mut planes = vec![Plane::new(4, 2, 8)];
+        let mut planes = vec![Plane::new_u16(4, 2, 8)];
         let ranges = vec![vec![2usize]];
         let sinks = split_frame_rows(&mut planes, &ranges);
         sinks[0][0].set(1, 0, 300);

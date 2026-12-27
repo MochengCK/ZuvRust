@@ -418,12 +418,13 @@ fn block_warp_scalar(
                 && iy4 - 7 >= 0
                 && iy4 + 7 <= i64::from(last_y);
             if interior {
-                let data = ref_plane.px16();
                 let stride = ref_plane.stride;
                 let base_row = (iy4 - 7) as usize * stride;
                 let base_col = (ix4 - 7) as usize;
+                let data8: Option<&[u8]> = if ref_plane.is_u8() { Some(ref_plane.px8()) } else { None };
+                let data16: &[u16] = if ref_plane.is_u8() { &[] } else { ref_plane.px16() };
                 for i1 in -7i64..8 {
-                    let row = &data[base_row + (i1 + 7) as usize * stride + base_col..];
+                    let row_start = base_row + (i1 + 7) as usize * stride + base_col;
                     for i2 in -4i64..4 {
                         let sx = sx4 + i64::from(alpha) * i2 + i64::from(beta) * i1;
                         let offs =
@@ -433,7 +434,12 @@ fn block_warp_scalar(
                         let start = (i2 + 4) as usize;
                         let mut s = 0i64;
                         for (i3, tap) in f.iter().enumerate() {
-                            s += i64::from(*tap) * i64::from(row[start + i3]);
+                            let v = if let Some(d8) = data8 {
+                                i32::from(d8[row_start + start + i3])
+                            } else {
+                                i32::from(data16[row_start + start + i3])
+                            };
+                            s += i64::from(*tap) * i64::from(v);
                         }
                         intermediate[(i1 + 7) as usize][(i2 + 4) as usize] =
                             round2_i64_to_i32_with(&r2, s, inter_round0);

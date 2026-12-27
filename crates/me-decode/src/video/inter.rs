@@ -332,7 +332,9 @@ pub fn compute_prediction(
         // 602 次/8 帧、64×64 有 2649 次，**这是 MC 外层最大的一笔白工**
         // （1636 次调用/帧、每次最多上万周期）。
         let mut some_use_intra = false;
-        if (bsize as usize) < super::partition::BLOCK_8X8 {
+        // 子 8×8 的判据是**宽度或高度小于 8**，不是枚举值小于 `BLOCK_8X8`：
+        // `BLOCK_4X16` / `BLOCK_16X4` 的枚举号排在 `BLOCK_8X8` 之后，同样是子 8×8。
+        if block_width(bsize) < 8 || block_height(bsize) < 8 {
             'intra_scan: for rr in 0..(num4x4_h << sub_y) {
                 for cc in 0..(num4x4_w << sub_x) {
                     let gi = grid.idx(cand_row + rr, cand_col + cc);
@@ -354,7 +356,6 @@ pub fn compute_prediction(
                 "帧间预测的块尺寸非法：{pred_w}×{pred_h}"
             )));
         }
-
         // `interintra`：先把**帧内那一半**整块预测进 CurrFrame（规范 compute_prediction
         // 在 inter 之前的那一段）。下面的 `predict_inter` 再把它与帧间预测按掩码混合。
         // 顺序不能反 —— 混合时读的就是这里写下的帧内像素。
@@ -583,11 +584,44 @@ fn store_integer_pred(
     let last_y = src_plane.h as i64 - 1;
     let sstride = src_plane.stride;
     let dstride = dst.stride;
-    let src = src_plane.px16();
     let out_base = y as usize * dstride + x as usize;
     let wu = w as usize;
     let hu = h as usize;
     let dst_px = dst.px16_mut();
+    if src_plane.is_u8() {
+        let src8 = src_plane.px8();
+        if x0 >= 0
+            && x0 + w as i64 <= last_x + 1
+            && y0 >= 0
+            && y0 + h as i64 <= last_y + 1
+            && super::simd::avx2_available()
+            && !flags::no_rect_copy()
+        {
+            // SAFETY: 已判 AVX2；源窗口在源平面内，目标窗口在帧平面内。
+            unsafe {
+                super::simd::copy_rect_u8_to_u16(
+                    dst_px.as_mut_ptr().add(out_base),
+                    dstride,
+                    src8.as_ptr().add(y0 as usize * sstride + x0 as usize),
+                    sstride,
+                    wu,
+                    hu,
+                );
+            }
+            return;
+        }
+        for i in 0..hu {
+            let sy = (y0 + i as i64).clamp(0, last_y) as usize;
+            let srow = &src8[sy * sstride..];
+            let o = out_base + i * dstride;
+            for c in 0..wu {
+                let sx = (x0 + c as i64).clamp(0, last_x) as usize;
+                dst_px[o + c] = u16::from(srow[sx]);
+            }
+        }
+        return;
+    }
+    let src = src_plane.px16();
     if x0 >= 0 && x0 + w as i64 <= last_x + 1 {
         // 2026-10-24：**整块一次 AVX2 矩形拷贝**（行循环在核心里）。逐行
         // `copy_row_u16` 在 64 宽时会退化成 libc `memcpy`，每行 128 字节也要付一次
@@ -681,6 +715,9 @@ fn predict_inter(
     {
         let mut src: [(*const u16, usize, usize, usize); 2] =
             [(std::ptr::null(), 0, 0, 0); 2];
+        let mut src8: [(*const u8, usize, usize, usize); 2] =
+            [(std::ptr::null(), 0, 0, 0); 2];
+        let mut src_is_u8: [bool; 2] = [false, false];
         let mut direct = true;
         for list in 0..2 {
             let ref_frame_type = grid.ref_frames[gi][list];
@@ -699,10 +736,11 @@ fn predict_inter(
                 }
             };
             let ref_plane = &ref_frame.planes[plane as usize];
-            if use_warp != 0 || ref_plane.is_u8() {
+            if use_warp != 0 {
                 direct = false;
                 break;
             }
+            src_is_u8[list] = ref_plane.is_u8();
             let mv = grid.mvs[gi][list];
             let (start_x, start_y, step_x, step_y) = mv_scale(
                 ref_frame, fh, plane, x, y, mv, sub_x_of(plane, seq), sub_y_of(plane, seq),
@@ -725,7 +763,14 @@ fn predict_inter(
                 direct = false;
                 break;
             }
-            src[list] = (ref_plane.px16().as_ptr(), ref_plane.stride, x0 as usize, y0 as usize);
+            if ref_plane.is_u8() {
+                src8[list] = (ref_plane.px8().as_ptr(), ref_plane.stride, x0 as usize, y0 as usize);
+            } else {
+                src[list] = (ref_plane.px16().as_ptr(), ref_plane.stride, x0 as usize, y0 as usize);
+            }
+        }
+        if direct && src_is_u8[0] != src_is_u8[1] {
+            direct = false;
         }
         if direct {
             if plane == 0 && flags::mc_stats() {
@@ -736,11 +781,19 @@ fn predict_inter(
             // SAFETY: 已判 AVX2；两路窗口都按 `ref_plane.w/h` 判过内点；
             // 目标块落在当前平面（含 PLANE_PAD 的填充区）内。
             unsafe {
-                super::simd::comp_avg_rows(
-                    src[0].0, src[0].1, src[0].2, src[0].3,
-                    src[1].0, src[1].1, src[1].2, src[1].3,
-                    dptr, dstride, x as usize, y as usize, w as usize, h as usize,
-                );
+                if src_is_u8[0] {
+                    super::simd::comp_avg_rows_u8(
+                        src8[0].0, src8[0].1, src8[0].2, src8[0].3,
+                        src8[1].0, src8[1].1, src8[1].2, src8[1].3,
+                        dptr, dstride, x as usize, y as usize, w as usize, h as usize,
+                    );
+                } else {
+                    super::simd::comp_avg_rows(
+                        src[0].0, src[0].1, src[0].2, src[0].3,
+                        src[1].0, src[1].1, src[1].2, src[1].3,
+                        dptr, dstride, x as usize, y as usize, w as usize, h as usize,
+                    );
+                }
             }
             return Ok(());
         }
@@ -765,6 +818,7 @@ fn predict_inter(
         let interp_h = h as usize + 7;
         let mut start = [(0i64, 0i64); 2];
         let mut ok = true;
+        let mut first_u8 = false;
         for list in 0..2 {
             let ref_frame_type = grid.ref_frames[gi][list];
             let ref_idx = ref_slot(fh, ref_frame_type)?;
@@ -782,7 +836,13 @@ fn predict_inter(
                 }
             };
             let rp = &rf.planes[plane as usize];
-            if use_warp != 0 || rp.is_u8() {
+            if use_warp != 0 {
+                ok = false;
+                break;
+            }
+            if list == 0 {
+                first_u8 = rp.is_u8();
+            } else if rp.is_u8() != first_u8 {
                 ok = false;
                 break;
             }
@@ -823,10 +883,17 @@ fn predict_inter(
                 let out: &mut [i16] = if list == 0 { &mut *ia } else { &mut *ib };
                 // SAFETY: 已判 AVX2；`out` 有 `interp_h * wu` 项，行下标由内核钳位。
                 unsafe {
-                    super::simd::mc_horiz_rows_8bpc(
-                        rp.px16(), rp.stride, y0, last_y, interp_h, x0 as isize, wu, fx,
-                        inter_round0, interior_x, last_x, out,
-                    );
+                    if rp.is_u8() {
+                        super::simd::mc_horiz_rows_8bpc_u8(
+                            rp.px8(), rp.stride, y0, last_y, interp_h, x0 as isize, wu, fx,
+                            inter_round0, interior_x, last_x, out,
+                        );
+                    } else {
+                        super::simd::mc_horiz_rows_8bpc(
+                            rp.px16(), rp.stride, y0, last_y, interp_h, x0 as isize, wu, fx,
+                            inter_round0, interior_x, last_x, out,
+                        );
+                    }
                 }
             }
             if ok2 {
@@ -2097,7 +2164,9 @@ fn block_inter_prediction(
         let (last_x, last_y) = bounds.unwrap_or((plane_data.w as i64 - 1, plane_data.h as i64 - 1));
     let clip = |v: i64, hi: i64| -> i64 { v.clamp(0, hi) };
     let stride = plane_data.stride;
-    let data = plane_data.px16();
+    let is_u8 = plane_data.is_u8();
+    let data8: &[u8] = if is_u8 { plane_data.px8() } else { &[] };
+    let data: &[u16] = if is_u8 { &[] } else { plane_data.px16() };
     let wu = w as usize;
     if out_plane.is_none() {
         debug_assert_eq!(dst.len(), wu * h as usize, "帧间预测的输出缓冲长度不对");
@@ -2143,24 +2212,39 @@ fn block_inter_prediction(
                 // （每一行都在 `data` 内）、`dst` 恰好 `h * wu` 项。
                 debug_assert!((h as usize) <= MAX_SB_SIZE, "整数相位快路径的块高超出最大块");
                 unsafe {
-                    simd::mc_shift_rows(
-                        data,
-                        stride,
-                        y0,
-                        last_y,
-                        h as usize,
-                        x0 as isize,
-                        post_round,
-                        wu,
-                        dst.as_mut_ptr(),
-                    )
+                    if is_u8 {
+                        simd::mc_shift_rows_u8(
+                            data8,
+                            stride,
+                            y0,
+                            last_y,
+                            h as usize,
+                            x0 as isize,
+                            post_round,
+                            wu,
+                            dst.as_mut_ptr(),
+                        )
+                    } else {
+                        simd::mc_shift_rows(
+                            data,
+                            stride,
+                            y0,
+                            last_y,
+                            h as usize,
+                            x0 as isize,
+                            post_round,
+                            wu,
+                            dst.as_mut_ptr(),
+                        )
+                    }
                 }
             } else {
                 0
             };
             for r in 0..h as usize {
                 let sy = clip(y0 + r as i64, last_y) as usize;
-                let row = &data[sy * stride..];
+                let row: &[u16] = if is_u8 { &[] } else { &data[sy * stride..] };
+                let row8: &[u8] = if is_u8 { &data8[sy * stride..] } else { &[] };
                 let out = &mut dst[r * wu..r * wu + wu];
                 let mut c = c_end;
                 while c < wu {
@@ -2170,7 +2254,8 @@ fn block_inter_prediction(
                     // （8bit 非复合 3/11、8bit 复合 3/7、12bit 5/9 与 5/7）——
                     // 复合时纵向输出是 `16·src`（后面混合时再除回来）。
                     // 必须照原公式走两趟取整，才与一般路径逐位一致。
-                    let h1 = round2_i32(128 * row[sx] as i32, inter_round0);
+                    let v = if is_u8 { i32::from(row8[sx]) } else { i32::from(row[sx]) };
+                    let h1 = round2_i32(128 * v, inter_round0);
                     out[c] = round2_i32(128 * h1, inter_round1);
                     c += 1;
                 }
@@ -2203,20 +2288,37 @@ fn block_inter_prediction(
             // SAFETY: 已判 AVX2；行下标由内核钳到 `last_y`、`intermediate`
             // 至少有 `interp_h * wu` 项（`need` 就是按它算的）。
             unsafe {
-                simd::mc_horiz_rows_8bpc(
-                    data,
-                    stride,
-                    y0,
-                    last_y,
-                    interp_h,
-                    x0 as isize,
-                    wu,
-                    fx,
-                    inter_round0,
-                    interior_x,
-                    last_x,
-                    intermediate,
-                )
+                if is_u8 {
+                    simd::mc_horiz_rows_8bpc_u8(
+                        data8,
+                        stride,
+                        y0,
+                        last_y,
+                        interp_h,
+                        x0 as isize,
+                        wu,
+                        fx,
+                        inter_round0,
+                        interior_x,
+                        last_x,
+                        intermediate,
+                    )
+                } else {
+                    simd::mc_horiz_rows_8bpc(
+                        data,
+                        stride,
+                        y0,
+                        last_y,
+                        interp_h,
+                        x0 as isize,
+                        wu,
+                        fx,
+                        inter_round0,
+                        interior_x,
+                        last_x,
+                        intermediate,
+                    )
+                }
             };
             if let Some(po) = out_plane {
                 // 直写平面：与 `mc_vertical_pass` 的算术逐位相同，只是把结果钳位、
@@ -2262,10 +2364,11 @@ fn block_inter_prediction(
         // "取整后值域只有 ±4.5e3（12bit ±30712）"，10/12bit 的样本本身就要 i32 累加。
         for r in 0..interp_h {
             let sy = clip(y0 + r as i64 - 3, last_y) as usize;
-            let row = &data[sy * stride..];
+            let row: &[u16] = if is_u8 { &[] } else { &data[sy * stride..] };
+            let row8: &[u8] = if is_u8 { &data8[sy * stride..] } else { &[] };
             let out = &mut intermediate[r * wu..r * wu + wu];
             let mut c = 0usize;
-            if simd && c + 8 <= wu && interior_x {
+            if simd && !is_u8 && c + 8 <= wu && interior_x {
                 // i32 通道的 8 输出版（10/12bit 也走这条）
                 while c + simd::LANES <= wu {
                     // SAFETY: 已判 AVX2；`interior_x` 保证 `[x0+c-3, x0+c+11]` 在帧内
@@ -2286,7 +2389,8 @@ fn block_inter_prediction(
                 let mut s = 0i32;
                 for t in 0..8usize {
                     let sx = clip(bc + t as i64 - 3, last_x) as usize;
-                    s += fx[t] as i32 * row[sx] as i32;
+                    let v = if is_u8 { i32::from(row8[sx]) } else { i32::from(row[sx]) };
+                    s += fx[t] as i32 * v;
                 }
                 // i16 收窄：值域见 [`PredScratch`] 的说明（最坏 12bit 也只有 30712）
                 out[c] = round2_i32(s, inter_round0) as i16;
@@ -2315,7 +2419,8 @@ fn block_inter_prediction(
     let intermediate = scratch_of_i16(mc_scratch, need);
     for r in 0..interp_h {
         let sy = clip((start_y >> SCALE_SUBPEL_BITS) + r as i64 - 3, last_y) as usize;
-        let row = &data[sy * stride..];
+        let row: &[u16] = if is_u8 { &[] } else { &data[sy * stride..] };
+        let row8: &[u8] = if is_u8 { &data8[sy * stride..] } else { &[] };
         for c in 0..wu {
             let p = start_x + step_x * c as i64;
             let phase = ((p >> 6) & SUBPEL_MASK as i64) as usize;
@@ -2324,7 +2429,8 @@ fn block_inter_prediction(
             let mut s = 0i32;
             for t in 0..8usize {
                 let sx = clip(bc + t as i64 - 3, last_x) as usize;
-                s += f[t] as i32 * row[sx] as i32;
+                let v = if is_u8 { i32::from(row8[sx]) } else { i32::from(row[sx]) };
+                s += f[t] as i32 * v;
             }
             intermediate[r * wu + c] = round2_i32(s, inter_round0) as i16;
         }
@@ -2609,7 +2715,7 @@ mod tests {
         info.wedge_interintra = false;
         info.interintra_mode = II_DC_PRED;
 
-        let mut plane = Plane::new(8, 8, 8);
+        let mut plane = Plane::new_u16(8, 8, 8);
         for y in 0..8 {
             for x in 0..8 {
                 plane.set(x, y, 100); // 帧内那一半（`compute_prediction` 先写下的）
@@ -2642,7 +2748,7 @@ mod tests {
             info.mi_size = crate::video::block::BLOCK_8X16 as u8;
             info.interintra = true;
             info.interintra_mode = mode;
-            let mut plane = Plane::new(lw, lh, 8);
+            let mut plane = Plane::new_u16(lw, lh, 8);
             for y in 0..lh {
                 for x in 0..lw {
                     plane.set(x, y, 0); // 帧内
@@ -2683,7 +2789,7 @@ mod tests {
         let luma: Vec<Vec<i32>> = (0..8).map(|y| (0..8).map(|x| ((y * 8 + x) % 65) as i32).collect()).collect();
         for (sub_x, sub_y) in [(1u8, 0u8), (1, 1)] {
             let (w, h) = (8usize >> sub_x, 8usize >> sub_y);
-            let mut plane = Plane::new(w, h, 8);
+            let mut plane = Plane::new_u16(w, h, 8);
             for y in 0..h {
                 for x in 0..w {
                     plane.set(x, y, 64); // 帧内 64、帧间 0 ⇒ 结果 = Round2(m * 64, 6) = m
@@ -2728,7 +2834,7 @@ mod tests {
     fn bench_mc_block() {
         let w = 256usize;
         let h = 200usize;
-        let mut plane = super::super::intra::Plane::new(w, h, 8);
+        let mut plane = super::super::intra::Plane::new_u16(w, h, 8);
         for (i, v) in plane.px16_mut().iter_mut().enumerate() {
             *v = ((i * 37 + 11) % 256) as u16;
         }

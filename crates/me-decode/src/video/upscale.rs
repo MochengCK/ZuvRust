@@ -148,14 +148,25 @@ pub fn apply(frame: &CurrFrame, fh: &FrameHeader, seq: &SequenceHeader) -> Resul
     let sub_y = seq.color.subsampling_y;
     // 输出帧按**拉宽后**的宽度开（`CurrFrame::new` 对色度用 `(w+1)>>1`，
     // 正是规范的 `Round2(UpscaledWidth, subX)`）。
-    let mut out = CurrFrame::new(
-        fh.upscaled_width as usize,
-        fh.frame_height as usize,
-        sub_x,
-        sub_y,
-        frame.num_planes,
-        seq.color.bit_depth,
-    );
+    let mut out = if frame.planes[0].is_u8() {
+        CurrFrame::new(
+            fh.upscaled_width as usize,
+            fh.frame_height as usize,
+            sub_x,
+            sub_y,
+            frame.num_planes,
+            seq.color.bit_depth,
+        )
+    } else {
+        CurrFrame::new_u16(
+            fh.upscaled_width as usize,
+            fh.frame_height as usize,
+            sub_x,
+            sub_y,
+            frame.num_planes,
+            seq.color.bit_depth,
+        )
+    };
     for p in 0..frame.num_planes {
         let (sx, sy) = if p == 0 { (false, false) } else { (sub_x, sub_y) };
         upscale_plane(
@@ -203,6 +214,32 @@ fn upscale_plane(
     let max_x = src.w as i32 - 1;
     let max_v = (1i32 << bit_depth) - 1;
 
+    if src.is_u8() {
+        debug_assert!(dst.is_u8(), "u8 源的上采样目标也应是 u8");
+        let sp = src.px8();
+        let sstride = src.stride;
+        let dstride = dst.stride;
+        let dp = dst.px8_mut();
+        for y in 0..plane_h {
+            let row = y * sstride;
+            let drow = y * dstride;
+            let mut src_x = -(1 << SCALE_BITS) + initial;
+            for x in 0..up_w as usize {
+                let px = src_x >> SCALE_BITS;
+                let phase = ((src_x & SCALE_MASK) >> EXTRA_BITS) as usize;
+                let filt = &UPSCALE_FILTER[phase];
+                let mut sum = 0i32;
+                for (k, f) in filt.iter().enumerate() {
+                    let s = (px + k as i32 - FILTER_OFFSET).clamp(0, max_x) as usize;
+                    sum += i32::from(sp[row + s]) * *f as i32;
+                }
+                dp[drow + x] = (((sum + (1 << (FILTER_BITS - 1))) >> FILTER_BITS)
+                    .clamp(0, max_v)) as u8;
+                src_x += step_x;
+            }
+        }
+        return;
+    }
     for y in 0..plane_h {
         let row = y * src.stride;
         let drow = y * dst.stride;
@@ -271,7 +308,7 @@ mod tests {
         fh.frame_width = 32;
         fh.upscaled_width = 32;
         fh.frame_height = 16;
-        let f = CurrFrame::new(32, 16, true, true, 3, 8);
+        let f = CurrFrame::new_u16(32, 16, true, true, 3, 8);
         let out = apply(&f, &fh, &sh).unwrap();
         assert_eq!(out.planes[0].w, 32);
         assert_eq!(out.planes[0].px16(), f.planes[0].px16());
@@ -284,7 +321,7 @@ mod tests {
         let sh = seq_420();
         let fh = fh_superres(120, 12); // 120 ⇥ 80 宽
         assert_eq!(fh.frame_width, 80);
-        let mut f = CurrFrame::new(80, 64, true, true, 3, 8);
+        let mut f = CurrFrame::new_u16(80, 64, true, true, 3, 8);
         f.planes[0].px16_mut().iter_mut().for_each(|v| *v = 77);
         f.planes[1].px16_mut().iter_mut().for_each(|v| *v = 200);
         f.planes[2].px16_mut().iter_mut().for_each(|v| *v = 31);

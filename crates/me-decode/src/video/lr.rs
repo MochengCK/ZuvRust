@@ -713,6 +713,14 @@ pub fn apply(
         }
         return Ok(out);
     }
+    // `ME_PLANE_U8`：LR 内核目前只吃 u16 平面，先整帧扩宽跑完再收窄。
+    // 这里只做 8bit 的 u8 桥接；10/12bit 本来就是 u16，不会进这一支。
+    if up_curr.planes[0].is_u8() {
+        let curr16 = up_curr.to_u16_copy();
+        let cdef16 = up_cdef.as_ref().map(|c| c.to_u16_copy());
+        let out16 = apply(curr16, cdef16, fh, seq, lr)?;
+        return Ok(out16.to_u8_copy());
+    }
     // 需要真滤波：两份源都得可读 ⇒ 从所有权降级成借用（`out` 是第三份）。
     // 没做 CDEF 时 `CdefFrame ≡ CurrFrame`，直接借用同一份（规范语义允许）。
     // 两份源都要保留（LR 的滤波抽头同时读 `CurrFrame` 与 `CdefFrame`）；
@@ -738,7 +746,7 @@ pub fn apply(
             r.planes[0].bit_depth,
         )
     };
-    let mut out = CurrFrame::new(fw, fh_px, fsx, fsy, fnp, fbd);
+    let mut out = CurrFrame::new_u16(fw, fh_px, fsx, fsy, fnp, fbd);
     let upscaled_width = fw as i32;
     let frame_height = fh_px as i32;
     let num_planes = fnp;

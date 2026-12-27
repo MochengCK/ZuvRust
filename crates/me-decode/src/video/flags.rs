@@ -114,10 +114,6 @@ bool_flag! {
     warp_signed = "AV1_WARP_SIGNED";
     /// `ME_NO_SIMD=1`：禁用 SIMD 内核（强制走标量 —— 用来对拍"开/不开 SIMD 输出是否逐字节一致"）。
     no_simd = "ME_NO_SIMD";
-    /// `ME_PLANE_U8=1`：8bit 帧的 `Plane` 用 `u8` 存储（dav1d 同款；10/12bit 恒为 `u16`）。
-    /// **默认关** —— u8 路径正在逐内核迁移（见 `内部优化记录` 第九节），
-    /// 迁移完成前保持 u16 是"已知逐像素一致"的那条路。
-    plane_u8 = "ME_PLANE_U8";
     /// `ME_NO_VT32=1`（**诊断**）：反变换禁用 8 路 i32 通道，强制回到 4 路 i64。
     /// 两条路**逐字节相同**（值域分析 + 全组合对拍钉住），这个开关用来做同二进制 A/B。
     no_vt32 = "ME_NO_VT32";
@@ -431,4 +427,17 @@ mod tests {
 pub(crate) fn trace_pool() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("AV1_TRACE_POOL").is_ok_and(|v| v != "0"))
+}
+
+
+/// 8bit 帧的 `Plane` 用 `u8` 存储（dav1d 同款；10/12bit 恒为 `u16`）。
+///
+/// 默认开启；设置 `ME_PLANE_U8=0` 可退回 u16 存储（只用于对拍诊断）。
+#[inline]
+pub(crate) fn plane_u8() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| match std::env::var("ME_PLANE_U8") {
+        Ok(v) => v != "0" && !v.eq_ignore_ascii_case("false"),
+        Err(_) => true,
+    })
 }

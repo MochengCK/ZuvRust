@@ -580,6 +580,179 @@ mod x86 {
         }
     }
 
+    /// **横向趟的整块版（u8 源）**：语义与 [`mc_horiz_rows_8bpc`] 逐位相同，只是
+    /// 参考平面是 u8 存储，逐 8/16 个样本用 `vpmovzxbw` 扩宽成 i16 再乘加。
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn mc_horiz_rows_8bpc_u8(
+        data: &[u8],
+        stride: usize,
+        y0: i64,
+        last_y: i64,
+        h: usize,
+        base: isize,
+        wu: usize,
+        coef: &[i16; 8],
+        round: u32,
+        interior_x: bool,
+        last_x: i64,
+        out: &mut [i16],
+    ) {
+        let dp = data.as_ptr();
+        let op = out.as_mut_ptr();
+        let cv: [__m256i; 8] = std::array::from_fn(|t| _mm256_set1_epi16(coef[t]));
+        let mul = _mm256_set1_epi16(super::horiz_round_mul(round));
+        let add = _mm256_set1_epi16(super::horiz_round_add(round));
+        let mul128 = _mm_set1_epi16(super::horiz_round_mul(round));
+        let add128 = _mm_set1_epi16(super::horiz_round_add(round));
+        let mut scratch = [0u16; 136];
+        for r in 0..h {
+            let sy = (y0 + r as i64 - 3).clamp(0, last_y) as usize;
+            let row = dp.add(sy * stride);
+            let out_row = op.add(r * wu);
+            let mut c = 0usize;
+            if interior_x {
+                while c + 16 <= wu {
+                    let p = row.offset(base + c as isize - 3);
+                    let mut acc = _mm256_set1_epi16(super::HORIZ16_BIAS);
+                    for (t, cvv) in cv.iter().enumerate() {
+                        let s8 = _mm_loadu_si128(p.add(t) as *const __m128i);
+                        let s = _mm256_cvtepu8_epi16(s8);
+                        acc = _mm256_add_epi16(acc, _mm256_mullo_epi16(s, *cvv));
+                    }
+                    _mm256_storeu_si256(
+                        out_row.add(c) as *mut __m256i,
+                        _mm256_add_epi16(_mm256_mulhrs_epi16(acc, mul), add),
+                    );
+                    c += 16;
+                }
+                while c + 8 <= wu {
+                    let p = row.offset(base + c as isize - 3);
+                    let mut acc = _mm_set1_epi16(super::HORIZ16_BIAS);
+                    for (t, k) in coef.iter().enumerate() {
+                        let s8 = _mm_loadl_epi64(p.add(t) as *const __m128i);
+                        let s = _mm_cvtepu8_epi16(s8);
+                        acc = _mm_add_epi16(acc, _mm_mullo_epi16(s, _mm_set1_epi16(*k)));
+                    }
+                    let v = _mm_add_epi16(_mm_mulhrs_epi16(acc, mul128), add128);
+                    _mm_storeu_si128(out_row.add(c) as *mut __m128i, v);
+                    c += 8;
+                }
+                while c < wu {
+                    let bc = base + c as isize - 3;
+                    let mut s = 0i32;
+                    for (t, k) in coef.iter().enumerate() {
+                        s += *k as i32 * i32::from(*row.offset(bc + t as isize));
+                    }
+                    *out_row.add(c) = rnd_scalar(s, round) as i16;
+                    c += 1;
+                }
+                continue;
+            }
+            if crate::video::flags::no_horiz_edge_simd() {
+                while c < wu {
+                    let bc = base + c as isize;
+                    let mut s = 0i32;
+                    for (t, k) in coef.iter().enumerate() {
+                        let sx = (bc + t as isize - 3).clamp(0, last_x as isize) as usize;
+                        s += *k as i32 * i32::from(*row.add(sx));
+                    }
+                    *out_row.add(c) = rnd_scalar(s, round) as i16;
+                    c += 1;
+                }
+                continue;
+            }
+            let n = wu + 6;
+            debug_assert!(n <= 136, "边界块的钳位窗口超出栈缓冲");
+            for i in 0..n {
+                let sx = (base + i as isize - 3).clamp(0, last_x as isize) as usize;
+                scratch[i] = u16::from(*row.add(sx));
+            }
+            let sc = scratch.as_ptr();
+            while c + 16 <= wu {
+                let p = sc.add(c);
+                let mut acc = _mm256_set1_epi16(super::HORIZ16_BIAS);
+                for (t, cvv) in cv.iter().enumerate() {
+                    let s = _mm256_loadu_si256(p.add(t) as *const __m256i);
+                    acc = _mm256_add_epi16(acc, _mm256_mullo_epi16(s, *cvv));
+                }
+                _mm256_storeu_si256(
+                    out_row.add(c) as *mut __m256i,
+                    _mm256_add_epi16(_mm256_mulhrs_epi16(acc, mul), add),
+                );
+                c += 16;
+            }
+            while c + 8 <= wu {
+                mc_horiz8_8bpc(sc, (c + 3) as isize, coef, round, out_row.add(c));
+                c += 8;
+            }
+            while c < wu {
+                let mut s = 0i32;
+                for (t, k) in coef.iter().enumerate() {
+                    s += *k as i32 * i32::from(*sc.add(c + t));
+                }
+                *out_row.add(c) = rnd_scalar(s, round) as i16;
+                c += 1;
+            }
+        }
+    }
+
+    /// **整数相位快路径（u8 源）**：语义与 [`mc_shift_rows`] 相同，载入用 u8 + 零扩展。
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn mc_shift_rows_u8(
+        data: &[u8],
+        stride: usize,
+        y0: i64,
+        last_y: i64,
+        h: usize,
+        base: isize,
+        post_round: u32,
+        n: usize,
+        out: *mut i32,
+    ) -> usize {
+        let dp = data.as_ptr();
+        let mut c = 0usize;
+        for r in 0..h {
+            let sy = (y0 + r as i64).clamp(0, last_y) as usize;
+            let row = dp.add(sy * stride);
+            let o = out.add(r * n);
+            let mut k = 0usize;
+            while k + 8 <= n {
+                let s8 = _mm_loadl_epi64(row.offset(base + k as isize) as *const __m128i);
+                let s16 = _mm_cvtepu8_epi16(s8);
+                let s32 = _mm256_cvtepu16_epi32(s16);
+                let v = match post_round {
+                    0 => s32,
+                    1 => _mm256_slli_epi32::<1>(s32),
+                    2 => _mm256_slli_epi32::<2>(s32),
+                    3 => _mm256_slli_epi32::<3>(s32),
+                    4 => _mm256_slli_epi32::<4>(s32),
+                    _ => s32,
+                };
+                _mm256_storeu_si256(o.add(k) as *mut __m256i, v);
+                k += 8;
+            }
+            if k + 4 <= n {
+                let b = (row.offset(base + k as isize) as *const u32).read_unaligned();
+                let s16 = _mm_cvtepu8_epi16(_mm_cvtsi32_si128(b as i32));
+                let s32 = _mm_cvtepu16_epi32(s16);
+                let v = match post_round {
+                    0 => s32,
+                    1 => _mm_slli_epi32::<1>(s32),
+                    2 => _mm_slli_epi32::<2>(s32),
+                    3 => _mm_slli_epi32::<3>(s32),
+                    4 => _mm_slli_epi32::<4>(s32),
+                    _ => s32,
+                };
+                _mm_storeu_si128(o.add(k) as *mut __m128i, v);
+                k += 4;
+            }
+            c = k;
+        }
+        c
+    }
+
     /// **纵向趟的整块版**：`h` 行 × `wu` 列一次做完（`pmaddwd` 两两配对，
     /// 见 [`mc_vert8`]）。语义与逐行版逐位相同。
     ///
@@ -1143,6 +1316,50 @@ mod x86 {
             }
             while c < w {
                 let s = *pa.add(c) as u32 + *pb.add(c) as u32;
+                *pd.add(c) = ((s + 1) >> 1) as u16;
+                c += 1;
+            }
+        }
+    }
+
+    /// [`comp_avg_rows`] 的 **u8 源 → u16 目标**版（复合 AVERAGE 双整像素直写）。
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn comp_avg_rows_u8(
+        a: *const u8,
+        a_stride: usize,
+        ax: usize,
+        ay: usize,
+        b: *const u8,
+        b_stride: usize,
+        bx: usize,
+        by: usize,
+        dst: *mut u16,
+        dst_stride: usize,
+        dx: usize,
+        dy: usize,
+        w: usize,
+        h: usize,
+    ) {
+        for r in 0..h {
+            let pa = a.add((ay + r) * a_stride + ax);
+            let pb = b.add((by + r) * b_stride + bx);
+            let pd = dst.add((dy + r) * dst_stride + dx);
+            let mut c = 0usize;
+            while c + 16 <= w {
+                let va = _mm256_cvtepu8_epi16(_mm_loadu_si128(pa.add(c) as *const __m128i));
+                let vb = _mm256_cvtepu8_epi16(_mm_loadu_si128(pb.add(c) as *const __m128i));
+                _mm256_storeu_si256(pd.add(c) as *mut __m256i, _mm256_avg_epu16(va, vb));
+                c += 16;
+            }
+            while c + 8 <= w {
+                let va = _mm_cvtepu8_epi16(_mm_loadl_epi64(pa.add(c) as *const __m128i));
+                let vb = _mm_cvtepu8_epi16(_mm_loadl_epi64(pb.add(c) as *const __m128i));
+                _mm_storeu_si128(pd.add(c) as *mut __m128i, _mm_avg_epu16(va, vb));
+                c += 8;
+            }
+            while c < w {
+                let s = u32::from(*pa.add(c)) + u32::from(*pb.add(c));
                 *pd.add(c) = ((s + 1) >> 1) as u16;
                 c += 1;
             }
@@ -2573,6 +2790,435 @@ mod x86 {
         (out[0], out[1])
     }
 
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn cdef_direction_avx2_u8(
+        data: &[u8],
+        stride: usize,
+        x0: usize,
+        y0: usize,
+        sh: u32,
+    ) -> (usize, i32) {
+        use std::arch::x86_64::*;
+
+        // 一行 8 个 i16 的"搬到 [base, base+8)"掩码（`pshufb`，0x80 = 清零）。
+        const fn shift_lo(base: usize) -> [u8; 16] {
+            let mut m = [0x80u8; 16];
+            let mut l = base;
+            while l < 8 {
+                m[2 * l] = ((l - base) * 2) as u8;
+                m[2 * l + 1] = ((l - base) * 2 + 1) as u8;
+                l += 1;
+            }
+            m
+        }
+        const fn shift_hi(base: usize) -> [u8; 16] {
+            let mut m = [0x80u8; 16];
+            let mut l = 0;
+            while l < base {
+                m[2 * l] = ((8 - base + l) * 2) as u8;
+                m[2 * l + 1] = ((8 - base + l) * 2 + 1) as u8;
+                l += 1;
+            }
+            m
+        }
+        const SHIFT_LO: [[u8; 16]; 8] = [
+            shift_lo(0), shift_lo(1), shift_lo(2), shift_lo(3),
+            shift_lo(4), shift_lo(5), shift_lo(6), shift_lo(7),
+        ];
+        const SHIFT_HI: [[u8; 16]; 8] = [
+            shift_hi(0), shift_hi(1), shift_hi(2), shift_hi(3),
+            shift_hi(4), shift_hi(5), shift_hi(6), shift_hi(7),
+        ];
+        // 反转 8 个 i16（方向 4 的镜像行）。
+        const REV8: [u8; 16] = [14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1];
+        // 反转 4 个 i16 并把高 4 格清零（方向 3 的 ry）。
+        const REV4Z: [u8; 16] = [6, 7, 4, 5, 2, 3, 0, 1, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80];
+        // `hi` 的重排：偶方向取 (p8..p14) 的对称项、奇方向取 (p8,p9,p10)。
+        const RH_EVEN: [u8; 16] = [12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1, 0x80, 0x80];
+        const RH_ODD: [u8; 16] = [4, 5, 2, 3, 0, 1, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80];
+
+        #[inline(always)]
+        unsafe fn add_row(
+            v: __m128i,
+            base: usize,
+            lo: &mut __m128i,
+            hi: &mut __m128i,
+            shift_lo: &[[u8; 16]; 8],
+            shift_hi: &[[u8; 16]; 8],
+        ) {
+            let ml = _mm_loadu_si128(shift_lo[base].as_ptr() as *const __m128i);
+            let mh = _mm_loadu_si128(shift_hi[base].as_ptr() as *const __m128i);
+            *lo = _mm_add_epi16(*lo, _mm_shuffle_epi8(v, ml));
+            *hi = _mm_add_epi16(*hi, _mm_shuffle_epi8(v, mh));
+        }
+
+        // `Σ (lo[k]² + rh[k]²)·w[k]`（8 个 lane 一次 pmaddwd）。
+        #[inline(always)]
+        unsafe fn pair_cost(lo: __m128i, rh: __m128i, w: __m256i) -> i32 {
+            let il = _mm_unpacklo_epi16(lo, rh);
+            let ih = _mm_unpackhi_epi16(lo, rh);
+            let v = _mm256_set_m128i(ih, il);
+            let sq = _mm256_madd_epi16(v, v);
+            let m = _mm256_mullo_epi32(sq, w);
+            let hi = _mm256_extracti128_si256::<1>(m);
+            let sum = _mm_add_epi32(_mm256_castsi256_si128(m), hi);
+            let sum = _mm_hadd_epi32(sum, sum);
+            let sum = _mm_hadd_epi32(sum, sum);
+            _mm_cvtsi128_si32(sum)
+        }
+
+        let c128 = _mm_set1_epi16(128);
+        let zero = _mm_setzero_si128();
+        // 8 行 i16（`s = (sample >> sh) - 128`）。放栈上有两个好处：
+        // 每个方向按需重载（L1 命中）、寄存器压力不随方向数增长。
+        let mut rows = [[0i16; 8]; 8];
+        for i in 0..8usize {
+            let p = data.as_ptr().add((y0 + i) * stride + x0);
+            let v = _mm_cvtepu8_epi16(_mm_loadl_epi64(p as *const __m128i));
+            let v = match sh {
+                0 => v,
+                2 => _mm_srli_epi16::<2>(v),
+                _ => _mm_srli_epi16::<4>(v),
+            };
+            let v = _mm_sub_epi16(v, c128);
+            _mm_storeu_si128(rows[i].as_mut_ptr() as *mut __m128i, v);
+        }
+        let row = |i: usize| -> __m128i {
+            _mm_loadu_si128(rows[i].as_ptr() as *const __m128i)
+        };
+
+        // ── 六个"折线"方向：各累加 2 个 XMM ────────────────────────────
+        let (mut lo0, mut hi0) = (zero, zero);
+        let (mut lo4, mut hi4) = (zero, zero);
+        let (mut lo1, mut hi1) = (zero, zero);
+        let (mut lo3, mut hi3) = (zero, zero);
+        let (mut lo5, mut hi5) = (zero, zero);
+        let (mut lo7, mut hi7) = (zero, zero);
+        let rev8 = _mm_loadu_si128(REV8.as_ptr() as *const __m128i);
+        let rev4z = _mm_loadu_si128(REV4Z.as_ptr() as *const __m128i);
+        for i in 0..8usize {
+            let r = row(i);
+            // 0：`p0[i+j] += s[i][j]`
+            add_row(r, i, &mut lo0, &mut hi0, &SHIFT_LO, &SHIFT_HI);
+            // 4：镜像行 `p4[i+j] += s[i][7-j]`
+            add_row(_mm_shuffle_epi8(r, rev8), i, &mut lo4, &mut hi4, &SHIFT_LO, &SHIFT_HI);
+            // 1 / 3：`y[t] = s[2t]+s[2t+1]`（`phaddw`）
+            let y = _mm_hadd_epi16(r, zero);
+            add_row(y, i, &mut lo1, &mut hi1, &SHIFT_LO, &SHIFT_HI);
+            add_row(_mm_shuffle_epi8(y, rev4z), i, &mut lo3, &mut hi3, &SHIFT_LO, &SHIFT_HI);
+            // 5：`p5[3 - i/2 + j] += s[i][j]`
+            add_row(r, 3 - i / 2, &mut lo5, &mut hi5, &SHIFT_LO, &SHIFT_HI);
+            // 7：`p7[i/2 + j] += s[i][j]`
+            add_row(r, i / 2, &mut lo7, &mut hi7, &SHIFT_LO, &SHIFT_HI);
+        }
+        // 6：列和（8 个 i16 lane）。
+        let mut cols = zero;
+        for i in 0..8usize {
+            cols = _mm_add_epi16(cols, row(i));
+        }
+        // 2：行和（标量平方和 × Div[8]）。
+        let ones = _mm_set1_epi16(1);
+        let mut cost2 = 0i32;
+        for i in 0..8usize {
+            let s = _mm_madd_epi16(row(i), ones);
+            let s = _mm_hadd_epi32(s, s);
+            let s = _mm_hadd_epi32(s, s);
+            let t = _mm_cvtsi128_si32(s);
+            cost2 += t * t * 105;
+        }
+
+        let rh_even = _mm_loadu_si128(RH_EVEN.as_ptr() as *const __m128i);
+        let rh_odd = _mm_loadu_si128(RH_ODD.as_ptr() as *const __m128i);
+        let w_even = _mm256_setr_epi32(840, 420, 280, 210, 168, 140, 120, 105);
+        let w_odd = _mm256_setr_epi32(420, 210, 140, 105, 105, 105, 105, 105);
+
+        let cost0 = pair_cost(lo0, _mm_shuffle_epi8(hi0, rh_even), w_even);
+        let cost4 = pair_cost(lo4, _mm_shuffle_epi8(hi4, rh_even), w_even);
+        let cost1 = pair_cost(lo1, _mm_shuffle_epi8(hi1, rh_odd), w_odd);
+        let cost3 = pair_cost(lo3, _mm_shuffle_epi8(hi3, rh_odd), w_odd);
+        let cost5 = pair_cost(lo5, _mm_shuffle_epi8(hi5, rh_odd), w_odd);
+        let cost7 = pair_cost(lo7, _mm_shuffle_epi8(hi7, rh_odd), w_odd);
+        let sq = _mm_madd_epi16(cols, cols);
+        let m = _mm_mullo_epi32(sq, _mm_set1_epi32(105));
+        let m = _mm_hadd_epi32(m, m);
+        let m = _mm_hadd_epi32(m, m);
+        let cost6 = _mm_cvtsi128_si32(m);
+
+        let costs = [cost0, cost1, cost2, cost3, cost4, cost5, cost6, cost7];
+        let mut best_cost = 0i32;
+        let mut y_dir = 0usize;
+        for (i, &c) in costs.iter().enumerate() {
+            if c > best_cost {
+                best_cost = c;
+                y_dir = i;
+            }
+        }
+        (y_dir, (best_cost - costs[(y_dir + 4) & 7]) >> 10)
+    }
+
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn cdef_direction_avx2_x2_u8(
+        data: &[u8],
+        stride: usize,
+        x0a: usize,
+        y0a: usize,
+        x0b: usize,
+        y0b: usize,
+        sh: u32,
+    ) -> ((usize, i32), (usize, i32)) {
+        use std::arch::x86_64::*;
+
+        const fn shift_lo(base: usize) -> [u8; 16] {
+            let mut m = [0x80u8; 16];
+            let mut l = base;
+            while l < 8 {
+                m[2 * l] = ((l - base) * 2) as u8;
+                m[2 * l + 1] = ((l - base) * 2 + 1) as u8;
+                l += 1;
+            }
+            m
+        }
+        const fn shift_hi(base: usize) -> [u8; 16] {
+            let mut m = [0x80u8; 16];
+            let mut l = 0;
+            while l < base {
+                m[2 * l] = ((8 - base + l) * 2) as u8;
+                m[2 * l + 1] = ((8 - base + l) * 2 + 1) as u8;
+                l += 1;
+            }
+            m
+        }
+        const SHIFT_LO: [[u8; 16]; 8] = [
+            shift_lo(0), shift_lo(1), shift_lo(2), shift_lo(3),
+            shift_lo(4), shift_lo(5), shift_lo(6), shift_lo(7),
+        ];
+        const SHIFT_HI: [[u8; 16]; 8] = [
+            shift_hi(0), shift_hi(1), shift_hi(2), shift_hi(3),
+            shift_hi(4), shift_hi(5), shift_hi(6), shift_hi(7),
+        ];
+        const REV8: [u8; 16] = [14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1];
+        const REV4Z: [u8; 16] = [6, 7, 4, 5, 2, 3, 0, 1, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80];
+        const RH_EVEN: [u8; 16] = [12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1, 0x80, 0x80];
+        const RH_ODD: [u8; 16] = [4, 5, 2, 3, 0, 1, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80];
+
+        // 掩码广播到两个 128 位半区（`vpshufb` 按半区独立）
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn bcast(m: &[u8; 16]) -> __m256i {
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(m.as_ptr() as *const __m128i))
+        }
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn add_row(
+            v: __m256i,
+            base: usize,
+            lo: &mut __m256i,
+            hi: &mut __m256i,
+            clo: &[[u8; 16]; 8],
+            chi: &[[u8; 16]; 8],
+        ) {
+            *lo = _mm256_add_epi16(*lo, _mm256_shuffle_epi8(v, bcast(&clo[base])));
+            *hi = _mm256_add_epi16(*hi, _mm256_shuffle_epi8(v, bcast(&chi[base])));
+        }
+        /// 每半区各自的 `Σ (lo[k]² + rh[k]²)·w[k]`
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn pair_cost2(lo: __m256i, rh: __m256i, wlo: __m256i, whi: __m256i) -> [i32; 2] {
+            let il = _mm256_unpacklo_epi16(lo, rh);
+            let ih = _mm256_unpackhi_epi16(lo, rh);
+            let sl = _mm256_madd_epi16(il, il);
+            let sh2 = _mm256_madd_epi16(ih, ih);
+            let m = _mm256_add_epi32(
+                _mm256_mullo_epi32(sl, wlo),
+                _mm256_mullo_epi32(sh2, whi),
+            );
+            let m = _mm256_hadd_epi32(m, m);
+            let m = _mm256_hadd_epi32(m, m);
+            [
+                _mm_cvtsi128_si32(_mm256_castsi256_si128(m)),
+                _mm_cvtsi128_si32(_mm256_extracti128_si256::<1>(m)),
+            ]
+        }
+
+        let c128 = _mm256_set1_epi16(128);
+        let zero = _mm256_setzero_si256();
+        let mut rows = [[0i16; 16]; 8];
+        for i in 0..8usize {
+            let pa = data.as_ptr().add((y0a + i) * stride + x0a);
+            let pb = data.as_ptr().add((y0b + i) * stride + x0b);
+            let v = _mm256_set_m128i(
+                _mm_cvtepu8_epi16(_mm_loadl_epi64(pb as *const __m128i)),
+                _mm_cvtepu8_epi16(_mm_loadl_epi64(pa as *const __m128i)),
+            );
+            let v = match sh {
+                0 => v,
+                2 => _mm256_srli_epi16::<2>(v),
+                _ => _mm256_srli_epi16::<4>(v),
+            };
+            let v = _mm256_sub_epi16(v, c128);
+            _mm256_storeu_si256(rows[i].as_mut_ptr() as *mut __m256i, v);
+        }
+        let row = |i: usize| -> __m256i {
+            _mm256_loadu_si256(rows[i].as_ptr() as *const __m256i)
+        };
+
+        let (mut lo0, mut hi0) = (zero, zero);
+        let (mut lo4, mut hi4) = (zero, zero);
+        let (mut lo1, mut hi1) = (zero, zero);
+        let (mut lo3, mut hi3) = (zero, zero);
+        let (mut lo5, mut hi5) = (zero, zero);
+        let (mut lo7, mut hi7) = (zero, zero);
+        let rev8 = bcast(&REV8);
+        let rev4z = bcast(&REV4Z);
+        for i in 0..8usize {
+            let r = row(i);
+            add_row(r, i, &mut lo0, &mut hi0, &SHIFT_LO, &SHIFT_HI);
+            add_row(
+                _mm256_shuffle_epi8(r, rev8),
+                i,
+                &mut lo4,
+                &mut hi4,
+                &SHIFT_LO,
+                &SHIFT_HI,
+            );
+            let y = _mm256_hadd_epi16(r, zero);
+            add_row(y, i, &mut lo1, &mut hi1, &SHIFT_LO, &SHIFT_HI);
+            add_row(
+                _mm256_shuffle_epi8(y, rev4z),
+                i,
+                &mut lo3,
+                &mut hi3,
+                &SHIFT_LO,
+                &SHIFT_HI,
+            );
+            add_row(r, 3 - i / 2, &mut lo5, &mut hi5, &SHIFT_LO, &SHIFT_HI);
+            add_row(r, i / 2, &mut lo7, &mut hi7, &SHIFT_LO, &SHIFT_HI);
+        }
+        let mut cols = zero;
+        for i in 0..8usize {
+            cols = _mm256_add_epi16(cols, row(i));
+        }
+        let ones = _mm256_set1_epi16(1);
+        let mut cost2 = [0i32; 2];
+        for i in 0..8usize {
+            let s = _mm256_madd_epi16(row(i), ones);
+            let s = _mm256_hadd_epi32(s, s);
+            let s = _mm256_hadd_epi32(s, s);
+            let a = _mm_cvtsi128_si32(_mm256_castsi256_si128(s));
+            let b = _mm_cvtsi128_si32(_mm256_extracti128_si256::<1>(s));
+            cost2[0] += a * a * 105;
+            cost2[1] += b * b * 105;
+        }
+
+        let rh_even = bcast(&RH_EVEN);
+        let rh_odd = bcast(&RH_ODD);
+        let w_lo = _mm256_setr_epi32(840, 420, 280, 210, 840, 420, 280, 210);
+        let w_hi = _mm256_setr_epi32(168, 140, 120, 105, 168, 140, 120, 105);
+        let w_lo_odd = _mm256_setr_epi32(420, 210, 140, 105, 420, 210, 140, 105);
+        let w_hi_odd = _mm256_setr_epi32(105, 105, 105, 105, 105, 105, 105, 105);
+
+        let c0 = pair_cost2(lo0, _mm256_shuffle_epi8(hi0, rh_even), w_lo, w_hi);
+        let c4 = pair_cost2(lo4, _mm256_shuffle_epi8(hi4, rh_even), w_lo, w_hi);
+        let c1 = pair_cost2(lo1, _mm256_shuffle_epi8(hi1, rh_odd), w_lo_odd, w_hi_odd);
+        let c3 = pair_cost2(lo3, _mm256_shuffle_epi8(hi3, rh_odd), w_lo_odd, w_hi_odd);
+        let c5 = pair_cost2(lo5, _mm256_shuffle_epi8(hi5, rh_odd), w_lo_odd, w_hi_odd);
+        let c7 = pair_cost2(lo7, _mm256_shuffle_epi8(hi7, rh_odd), w_lo_odd, w_hi_odd);
+        let sq = _mm256_madd_epi16(cols, cols);
+        let m = _mm256_mullo_epi32(sq, _mm256_set1_epi32(105));
+        let m = _mm256_hadd_epi32(m, m);
+        let m = _mm256_hadd_epi32(m, m);
+        let c6 = [
+            _mm_cvtsi128_si32(_mm256_castsi256_si128(m)),
+            _mm_cvtsi128_si32(_mm256_extracti128_si256::<1>(m)),
+        ];
+
+        let mut out = [(0usize, 0i32); 2];
+        for half in 0..2 {
+            let costs = [
+                c0[half], c1[half], cost2[half], c3[half], c4[half], c5[half], c6[half], c7[half],
+            ];
+            let mut best_cost = 0i32;
+            let mut y_dir = 0usize;
+            for (i, &c) in costs.iter().enumerate() {
+                if c > best_cost {
+                    best_cost = c;
+                    y_dir = i;
+                }
+            }
+            out[half] = (y_dir, (best_cost - costs[(y_dir + 4) & 7]) >> 10);
+        }
+        (out[0], out[1])
+    }
+
+    /// [`cdef_pair16`] 的 **u8 源/目标版**（亮度 8×8，`ME_PLANE_U8`）。
+    ///
+    /// 算术与 u16 版逐条相同；候选加载是 `loadl_epi64 + cvtepu8_epi16`，
+    /// 写回是 `packus` 后的 8 字节。
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn cdef_pair16_u8(
+        data: &[u8], stride: isize, x0: isize, y0: isize, h: usize, wu: usize,
+        offs: &[isize; super::CDEF_CANDS], taps: &[i32; super::CDEF_CANDS],
+        pri_thr: i32, pri_adj: u32, sec_thr: i32, sec_adj: u32,
+        dst: *mut u8, dst_stride: isize,
+    ) {
+        debug_assert_eq!(wu, 8, "u8 亮度内核只处理 8 宽");
+        let base = data.as_ptr();
+        let zero = _mm256_setzero_si256();
+        let one = _mm256_set1_epi16(1);
+        let eight = _mm256_set1_epi16(8);
+        let pri_t = _mm256_set1_epi16(pri_thr as i16);
+        let sec_t = _mm256_set1_epi16(sec_thr as i16);
+        let pri_s = _mm_cvtsi32_si128(pri_adj as i32);
+        let sec_s = _mm_cvtsi32_si128(sec_adj as i32);
+        let tap_v: [__m256i; super::CDEF_CANDS] =
+            std::array::from_fn(|c| _mm256_set1_epi16(taps[c] as i16));
+        let mut r = 0usize;
+        while r < h {
+            let r1 = if r + 1 < h { r + 1 } else { r };
+            let off0 = (y0 + r as isize) * stride + x0;
+            let off1 = (y0 + r1 as isize) * stride + x0;
+            let cur = _mm256_set_m128i(
+                _mm_cvtepu8_epi16(_mm_loadl_epi64(base.offset(off1) as *const __m128i)),
+                _mm_cvtepu8_epi16(_mm_loadl_epi64(base.offset(off0) as *const __m128i)),
+            );
+            let mut acc = zero;
+            let mut mx = cur;
+            let mut mn = cur;
+            for c in 0..super::CDEF_CANDS {
+                let (thr, sh) = if c < 4 { (pri_t, pri_s) } else { (sec_t, sec_s) };
+                let cand = _mm256_set_m128i(
+                    _mm_cvtepu8_epi16(_mm_loadl_epi64(base.offset(off1 + offs[c]) as *const __m128i)),
+                    _mm_cvtepu8_epi16(_mm_loadl_epi64(base.offset(off0 + offs[c]) as *const __m128i)),
+                );
+                let diff = _mm256_sub_epi16(cand, cur);
+                let mag = _mm256_abs_epi16(diff);
+                let t = _mm256_sub_epi16(thr, _mm256_sra_epi16(mag, sh));
+                let t = _mm256_max_epi16(_mm256_min_epi16(t, mag), zero);
+                let val = _mm256_sign_epi16(t, diff);
+                acc = _mm256_add_epi16(acc, _mm256_mullo_epi16(val, tap_v[c]));
+                mx = _mm256_max_epi16(mx, cand);
+                mn = _mm256_min_epi16(mn, cand);
+            }
+            let adjust = _mm256_and_si256(_mm256_cmpgt_epi16(zero, acc), one);
+            let v = _mm256_add_epi16(
+                cur,
+                _mm256_srai_epi16::<4>(_mm256_add_epi16(_mm256_sub_epi16(eight, adjust), acc)),
+            );
+            let v = _mm256_min_epi16(_mm256_max_epi16(v, mn), mx);
+            let lo = _mm256_castsi256_si128(v);
+            let lo8 = _mm_packus_epi16(lo, lo);
+            _mm_storel_epi64(dst.offset((y0 + r as isize) * dst_stride + x0) as *mut __m128i, lo8);
+            if r + 1 < h {
+                let hi = _mm256_extracti128_si256::<1>(v);
+                let hi8 = _mm_packus_epi16(hi, hi);
+                _mm_storel_epi64(dst.offset((y0 + r1 as isize) * dst_stride + x0) as *mut __m128i, hi8);
+            }
+            r += 2;
+        }
+    }
+
     /// **CDEF**（§7.15.3）一次滤完**四行 × 四列**（16 个 i16 通道，**全部用满**）。
     ///
     /// ## 为什么色度要单独一条（2026-10-05 第三十五轮）
@@ -2735,6 +3381,67 @@ mod x86 {
         )
     }
 
+    /// [`cdef_quad8`] 的 **u8 源/目标版**（色度 4×4，`ME_PLANE_U8`）。
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn cdef_quad8_u8(
+        data: &[u8], stride: isize, x0: isize, y0: isize,
+        offs: &[isize; super::CDEF_CANDS], taps: &[i32; super::CDEF_CANDS],
+        pri_thr: i32, pri_adj: u32, sec_thr: i32, sec_adj: u32,
+        dst: *mut u8, dst_stride: isize,
+    ) {
+        debug_assert!(super::CDEF_CANDS == 12, "本内核按 12 个候选写死");
+        let base = data.as_ptr();
+        let zero = _mm256_setzero_si256();
+        let one = _mm256_set1_epi16(1);
+        let eight = _mm256_set1_epi16(8);
+        let pri_t = _mm256_set1_epi16(pri_thr as i16);
+        let sec_t = _mm256_set1_epi16(sec_thr as i16);
+        let pri_s = _mm_cvtsi32_si128(pri_adj as i32);
+        let sec_s = _mm_cvtsi32_si128(sec_adj as i32);
+        let tap_v: [__m256i; super::CDEF_CANDS] =
+            std::array::from_fn(|c| _mm256_set1_epi16(taps[c] as i16));
+        let gather = |lin: isize| -> __m256i {
+            let o = x0 + y0 * stride + lin;
+            let g = |off: isize| -> i64 {
+                let q = base.offset(o + off);
+                let b = (q as *const u32).read_unaligned();
+                _mm_cvtsi128_si64(_mm_cvtepu8_epi16(_mm_cvtsi32_si128(b as i32)))
+            };
+            _mm256_set_epi64x(g(3 * stride), g(2 * stride), g(stride), g(0))
+        };
+        let cur = gather(0);
+        let mut acc = zero;
+        let mut mx = cur;
+        let mut mn = cur;
+        for c in 0..super::CDEF_CANDS {
+            let (thr, sh) = if c < 4 { (pri_t, pri_s) } else { (sec_t, sec_s) };
+            let cand = gather(offs[c]);
+            let diff = _mm256_sub_epi16(cand, cur);
+            let mag = _mm256_abs_epi16(diff);
+            let t = _mm256_sub_epi16(thr, _mm256_sra_epi16(mag, sh));
+            let t = _mm256_max_epi16(_mm256_min_epi16(t, mag), zero);
+            let val = _mm256_sign_epi16(t, diff);
+            acc = _mm256_add_epi16(acc, _mm256_mullo_epi16(val, tap_v[c]));
+            mx = _mm256_max_epi16(mx, cand);
+            mn = _mm256_min_epi16(mn, cand);
+        }
+        let adjust = _mm256_and_si256(_mm256_cmpgt_epi16(zero, acc), one);
+        let v = _mm256_add_epi16(
+            cur,
+            _mm256_srai_epi16::<4>(_mm256_add_epi16(_mm256_sub_epi16(eight, adjust), acc)),
+        );
+        let v = _mm256_min_epi16(_mm256_max_epi16(v, mn), mx);
+        let lo = _mm256_castsi256_si128(v);
+        let hi = _mm256_extracti128_si256::<1>(v);
+        let q = [lo, _mm_unpackhi_epi64(lo, lo), hi, _mm_unpackhi_epi64(hi, hi)];
+        for (j, qq) in q.iter().enumerate() {
+            let b = _mm_packus_epi16(*qq, *qq);
+            let p = dst.offset((y0 + j as isize) * dst_stride + x0) as *mut u32;
+            p.write_unaligned(_mm_cvtsi128_si32(b) as u32);
+        }
+    }
+
     /// 纵向 8 抽头，一次算 **16 个输出**（i16 中间量，`pmaddwd` 两两配对）。
     ///
     /// 每个输出 `j`：`Σ_t coef[t] · inter[(base_row + t)·stride + col + j]`。
@@ -2837,6 +3544,118 @@ mod x86 {
         let lo = _mm_set1_epi32(-(1 << (bit_depth - 1)));
         let hi = _mm_set1_epi32((1 << (bit_depth - 1)) - 1);
         _mm_min_epi32(_mm_max_epi32(v, lo), hi)
+    }
+
+    /// 4 行 × 8 个 u8（列 `x0..x0+8`）→ 8 个列向量（每向量 4 个 i32 通道 = 4 行）。
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn dbl_load4x8_u8(base: *const u8, stride: isize, x0: isize) -> [__m128i; 8] {
+        let r0 = _mm_loadl_epi64(base.offset(x0) as *const __m128i);
+        let r1 = _mm_loadl_epi64(base.offset(x0 + stride) as *const __m128i);
+        let r2 = _mm_loadl_epi64(base.offset(x0 + 2 * stride) as *const __m128i);
+        let r3 = _mm_loadl_epi64(base.offset(x0 + 3 * stride) as *const __m128i);
+        let a01 = _mm_unpacklo_epi8(r0, r1);
+        let a23 = _mm_unpacklo_epi8(r2, r3);
+        let b0 = _mm_unpacklo_epi16(a01, a23);
+        let b1 = _mm_unpackhi_epi16(a01, a23);
+        let mut out = [_mm_setzero_si128(); 8];
+        out[0] = _mm_cvtepu8_epi32(b0);
+        out[1] = _mm_cvtepu8_epi32(_mm_srli_si128::<4>(b0));
+        out[2] = _mm_cvtepu8_epi32(_mm_srli_si128::<8>(b0));
+        out[3] = _mm_cvtepu8_epi32(_mm_srli_si128::<12>(b0));
+        out[4] = _mm_cvtepu8_epi32(b1);
+        out[5] = _mm_cvtepu8_epi32(_mm_srli_si128::<4>(b1));
+        out[6] = _mm_cvtepu8_epi32(_mm_srli_si128::<8>(b1));
+        out[7] = _mm_cvtepu8_epi32(_mm_srli_si128::<12>(b1));
+        out
+    }
+
+    /// 4 行 × 4 个 u8 → 4 个列向量（每向量 4 个 i32 通道 = 4 行）。
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn dbl_load4x4_u8(base: *const u8, stride: isize, x0: isize) -> [__m128i; 4] {
+        let r0 = _mm_cvtsi32_si128((base.offset(x0) as *const i32).read_unaligned());
+        let r1 = _mm_cvtsi32_si128((base.offset(x0 + stride) as *const i32).read_unaligned());
+        let r2 = _mm_cvtsi32_si128((base.offset(x0 + 2 * stride) as *const i32).read_unaligned());
+        let r3 = _mm_cvtsi32_si128((base.offset(x0 + 3 * stride) as *const i32).read_unaligned());
+        let a01 = _mm_unpacklo_epi8(r0, r1);
+        let a23 = _mm_unpacklo_epi8(r2, r3);
+        let b = _mm_unpacklo_epi16(a01, a23);
+        [
+            _mm_cvtepu8_epi32(b),
+            _mm_cvtepu8_epi32(_mm_srli_si128::<4>(b)),
+            _mm_cvtepu8_epi32(_mm_srli_si128::<8>(b)),
+            _mm_cvtepu8_epi32(_mm_srli_si128::<12>(b)),
+        ]
+    }
+
+    /// 写回（横边，u8）：4 行连续列 → 每行 4 字节。
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn dbl_store_h4_u8(
+        data: *mut u8,
+        stride: isize,
+        x: isize,
+        y: isize,
+        f: &[__m128i],
+        n: usize,
+    ) {
+        let yn = y - n as isize;
+        let mut i = 0usize;
+        while i < 2 * n {
+            let p = _mm_packus_epi32(f[i], f[i + 1]);
+            let b = _mm_packus_epi16(p, p);
+            let row = data.offset((yn + i as isize) * stride + x) as *mut u8;
+            (row as *mut u32).write_unaligned(_mm_cvtsi128_si32(b) as u32);
+            let row2 = data.offset((yn + i as isize + 1) * stride + x) as *mut u8;
+            (row2 as *mut u32).write_unaligned(_mm_extract_epi32::<1>(b) as u32);
+            i += 2;
+        }
+    }
+
+    /// 写回（竖边，u8）：列通道 → 4 行；每行连续写回。
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn dbl_store_v4_u8(
+        data: *mut u8,
+        stride: isize,
+        x: isize,
+        y: isize,
+        f: &[__m128i],
+        n: usize,
+    ) {
+        let cols = 2 * n;
+        let base = x - n as isize;
+        let row_mask = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        let pair_mask = _mm_setr_epi8(0, 4, 1, 5, 2, 6, 3, 7, 0, 0, 0, 0, 0, 0, 0, 0);
+        let mut j = 0usize;
+        while j + 4 <= cols {
+            let b0 = _mm_packus_epi32(f[j], f[j + 1]);
+            let b1 = _mm_packus_epi32(f[j + 2], f[j + 3]);
+            let p = _mm_packus_epi16(b0, b1);
+            let rows = _mm_shuffle_epi8(p, row_mask);
+            let row = data.offset(y * stride + base + j as isize);
+            (row as *mut u32).write_unaligned(_mm_cvtsi128_si32(rows) as u32);
+            (row.offset(stride) as *mut u32)
+                .write_unaligned(_mm_extract_epi32::<1>(rows) as u32);
+            (row.offset(2 * stride) as *mut u32)
+                .write_unaligned(_mm_extract_epi32::<2>(rows) as u32);
+            (row.offset(3 * stride) as *mut u32)
+                .write_unaligned(_mm_extract_epi32::<3>(rows) as u32);
+            j += 4;
+        }
+        if j < cols {
+            let b = _mm_packus_epi32(f[j], f[j + 1]);
+            let p = _mm_packus_epi16(b, b);
+            let rows = _mm_shuffle_epi8(p, pair_mask);
+            let row = data.offset(y * stride + base + j as isize);
+            (row as *mut u16).write_unaligned(_mm_extract_epi16::<0>(rows) as u16);
+            (row.offset(stride) as *mut u16).write_unaligned(_mm_extract_epi16::<1>(rows) as u16);
+            (row.offset(2 * stride) as *mut u16)
+                .write_unaligned(_mm_extract_epi16::<2>(rows) as u16);
+            (row.offset(3 * stride) as *mut u16)
+                .write_unaligned(_mm_extract_epi16::<3>(rows) as u16);
+        }
     }
 
     /// 4 行 × 8 个 u16（列 `x0..x0+8`）→ 4 个「双列」向量，每向量 = 2 列 × 4 行。
@@ -3338,6 +4157,257 @@ mod x86 {
             _mm_storeu_si128(
                 row.offset(stride) as *mut __m128i,
                 _mm256_extracti128_si256::<1>(p),
+            );
+            i += 2;
+        }
+    }
+
+    /// 4 路去块的「掩码 + 滤波器 + 融合」核心：与 [`dbl8_core`] 同构，通道数 4。
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dbl4_core(
+        v: &[__m128i; 16],
+        plane: u8,
+        filter_size: i32,
+        bd_shift: i32,
+        bit_depth: i32,
+        limit: i32,
+        blimit: i32,
+        thresh: i32,
+    ) -> Option<([__m128i; 12], usize)> {
+        let zero = _mm_setzero_si128();
+        let (p1, p0, q0, q1) = (v[vi(-2)], v[vi(-1)], v[vi(0)], v[vi(1)]);
+        let thresh_v = _mm_set1_epi32(thresh << bd_shift);
+        let hev = _mm_or_si128(
+            _mm_cmpgt_epi32(dbl_adiff(p1, p0), thresh_v),
+            _mm_cmpgt_epi32(dbl_adiff(q1, q0), thresh_v),
+        );
+        let limit_v = _mm_set1_epi32(limit << bd_shift);
+        let blimit_v = _mm_set1_epi32(blimit << bd_shift);
+        let mut m = _mm_or_si128(
+            _mm_cmpgt_epi32(dbl_adiff(p1, p0), limit_v),
+            _mm_cmpgt_epi32(dbl_adiff(q1, q0), limit_v),
+        );
+        let t = _mm_add_epi32(
+            _mm_slli_epi32::<1>(dbl_adiff(p0, q0)),
+            _mm_srai_epi32::<1>(dbl_adiff(p1, q1)),
+        );
+        m = _mm_or_si128(m, _mm_cmpgt_epi32(t, blimit_v));
+        if filter_size != 4 {
+            let (p2, q2) = (v[vi(-3)], v[vi(2)]);
+            m = _mm_or_si128(m, _mm_cmpgt_epi32(dbl_adiff(p2, p1), limit_v));
+            m = _mm_or_si128(m, _mm_cmpgt_epi32(dbl_adiff(q2, q1), limit_v));
+            if plane == 0 {
+                let (p3, q3) = (v[vi(-4)], v[vi(3)]);
+                m = _mm_or_si128(m, _mm_cmpgt_epi32(dbl_adiff(p3, p2), limit_v));
+                m = _mm_or_si128(m, _mm_cmpgt_epi32(dbl_adiff(q3, q2), limit_v));
+            }
+        }
+        let pass_mask = _mm_cmpeq_epi32(m, zero);
+        if _mm_movemask_epi8(pass_mask) == 0 {
+            return None;
+        }
+        let mut flat = zero;
+        let mut flat2 = zero;
+        if filter_size >= 8 {
+            let th = _mm_set1_epi32(1 << bd_shift);
+            let (p2, q2) = (v[vi(-3)], v[vi(2)]);
+            flat = _mm_or_si128(
+                _mm_cmpgt_epi32(dbl_adiff(p1, p0), th),
+                _mm_cmpgt_epi32(dbl_adiff(q1, q0), th),
+            );
+            flat = _mm_or_si128(flat, _mm_cmpgt_epi32(dbl_adiff(p2, p0), th));
+            flat = _mm_or_si128(flat, _mm_cmpgt_epi32(dbl_adiff(q2, q0), th));
+            if plane == 0 {
+                let (p3, q3) = (v[vi(-4)], v[vi(3)]);
+                flat = _mm_or_si128(flat, _mm_cmpgt_epi32(dbl_adiff(p3, p0), th));
+                flat = _mm_or_si128(flat, _mm_cmpgt_epi32(dbl_adiff(q3, q0), th));
+            }
+        }
+        if filter_size >= 16 {
+            let th = _mm_set1_epi32(1 << bd_shift);
+            for k in [-7i32, -6, -5] {
+                flat2 = _mm_or_si128(flat2, _mm_cmpgt_epi32(dbl_adiff(v[vi(k)], p0), th));
+            }
+            for k in [4i32, 5, 6] {
+                flat2 = _mm_or_si128(flat2, _mm_cmpgt_epi32(dbl_adiff(v[vi(k)], q0), th));
+            }
+        }
+        let flat_mask = _mm_cmpeq_epi32(flat, zero);
+        let flat2_mask = _mm_cmpeq_epi32(flat2, zero);
+        let wide_lane = if filter_size >= 8 { flat_mask } else { zero };
+        let wide16_lane = if filter_size >= 16 {
+            _mm_and_si128(flat_mask, flat2_mask)
+        } else {
+            zero
+        };
+        let wide8_lane = _mm_andnot_si128(wide16_lane, wide_lane);
+        let narrow_lane = _mm_andnot_si128(wide_lane, pass_mask);
+        let w8_lane = _mm_and_si128(wide8_lane, pass_mask);
+        let w16_lane = _mm_and_si128(wide16_lane, pass_mask);
+        let n = if filter_size == 4 {
+            2usize
+        } else if filter_size >= 16 {
+            6
+        } else if plane == 0 {
+            3
+        } else {
+            2
+        };
+        let need_narrow = _mm_movemask_epi8(narrow_lane) != 0;
+        let need_w8 = _mm_movemask_epi8(w8_lane) != 0;
+        let need_w16 = _mm_movemask_epi8(w16_lane) != 0;
+        let nv = if need_narrow {
+            dbl_narrow(v, hev, bit_depth)
+        } else {
+            [zero; 4]
+        };
+        let nw8 = if plane == 0 { 3i32 } else { 2 };
+        let w8 = if need_w8 {
+            if plane == 0 {
+                dbl_wide::<3, 0, 3>(v)
+            } else {
+                dbl_wide::<2, 1, 3>(v)
+            }
+        } else {
+            [zero; 12]
+        };
+        let w16 = if need_w16 {
+            dbl_wide::<6, 1, 4>(v)
+        } else {
+            [zero; 12]
+        };
+        let mut out = [zero; 12];
+        for (i, k) in (-(n as i32)..n as i32).enumerate() {
+            out[i] = v[vi(k)];
+        }
+        if need_narrow {
+            for k in -2i32..2 {
+                let i = (k + n as i32) as usize;
+                out[i] = _mm_blendv_epi8(out[i], nv[(k + 2) as usize], narrow_lane);
+            }
+        }
+        if need_w8 {
+            for k in -nw8..nw8 {
+                let i = (k + n as i32) as usize;
+                out[i] = _mm_blendv_epi8(out[i], w8[(k + nw8) as usize], w8_lane);
+            }
+        }
+        if need_w16 {
+            for k in -6i32..6 {
+                let i = (k + n as i32) as usize;
+                out[i] = _mm_blendv_epi8(out[i], w16[(k + 6) as usize], w16_lane);
+            }
+        }
+        Some((out, n))
+    }
+
+    /// **去块的一条边（u8 平面）**：与 [`deblock_edge4`] 逐位相同，直接读写 u8 缓冲。
+    ///
+    /// # Safety
+    /// 与 [`deblock_edge4`] 相同的窗口条件；`data` 指向 u8 平面。
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn deblock_edge4_u8(
+        data: *mut u8,
+        stride: isize,
+        bit_depth: u8,
+        xp: i32,
+        yp: i32,
+        dx: i32,
+        dy: i32,
+        plane: u8,
+        filter_size: i32,
+        need: i32,
+        limit: i32,
+        blimit: i32,
+        thresh: i32,
+    ) {
+        let (x, y) = (xp as isize, yp as isize);
+        let bd_shift = i32::from(bit_depth) - 8;
+        let bit_depth = i32::from(bit_depth);
+        let mut v = [_mm_setzero_si128(); 16];
+        if dy == 1 {
+            for k in -need..need {
+                let row = data.offset((y + k as isize) * stride + x) as *const i32;
+                let raw = row.read_unaligned();
+                v[vi(k)] = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(raw));
+            }
+        } else {
+            let rows = data.offset(y * stride);
+            if need >= 7 {
+                let a = dbl_load4x8_u8(rows, stride, x - 8);
+                let b = dbl_load4x8_u8(rows, stride, x);
+                for i in 0..8 {
+                    v[i] = a[i];
+                    v[i + 8] = b[i];
+                }
+            } else if need == 2 {
+                let b = dbl_load4x4_u8(rows, stride, x - 2);
+                v[6..10].copy_from_slice(&b);
+            } else {
+                let b = dbl_load4x8_u8(rows, stride, x - 4);
+                v[4..12].copy_from_slice(&b);
+            }
+        }
+        let Some((out, n)) = dbl4_core(
+            &v, plane, filter_size, bd_shift, bit_depth, limit, blimit, thresh,
+        ) else {
+            return;
+        };
+        if dx == 1 {
+            dbl_store_v4_u8(data, stride, x, y, &out, n);
+        } else {
+            dbl_store_h4_u8(data, stride, x, y, &out, n);
+        }
+    }
+
+    /// **横边 8 列去块（u8 平面）**：与 [`deblock_edge8_h`] 逐位相同。
+    ///
+    /// # Safety
+    /// 与 [`deblock_edge8_h`] 相同的窗口条件；`data` 指向 u8 平面。
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn deblock_edge8_h_u8(
+        data: *mut u8,
+        stride: isize,
+        bit_depth: u8,
+        xp: i32,
+        yp: i32,
+        plane: u8,
+        filter_size: i32,
+        need: i32,
+        limit: i32,
+        blimit: i32,
+        thresh: i32,
+    ) {
+        let (x, y) = (xp as isize, yp as isize);
+        let bd_shift = i32::from(bit_depth) - 8;
+        let bit_depth = i32::from(bit_depth);
+        let mut v = [_mm256_setzero_si256(); 16];
+        for k in -need..need {
+            let row = data.offset((y + k as isize) * stride + x);
+            let raw = _mm_loadl_epi64(row as *const __m128i);
+            v[vi(k)] = _mm256_cvtepu8_epi32(raw);
+        }
+        let Some((out, n)) = dbl8_core(
+            &v, plane, filter_size, bd_shift, bit_depth, limit, blimit, thresh,
+        ) else {
+            return;
+        };
+        let yn = y - n as isize;
+        let mut i = 0usize;
+        while i < 2 * n {
+            let p = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(out[i], out[i + 1]));
+            let lo = _mm256_castsi256_si128(p);
+            let hi = _mm256_extracti128_si256::<1>(p);
+            let bytes = _mm_packus_epi16(lo, hi);
+            let row = data.offset((yn + i as isize) * stride + x);
+            _mm_storel_epi64(row as *mut __m128i, bytes);
+            _mm_storel_epi64(
+                row.offset(stride) as *mut __m128i,
+                _mm_srli_si128::<8>(bytes),
             );
             i += 2;
         }
@@ -4945,6 +6015,106 @@ unsafe fn vt_adst_output_permute<const I32: bool>(v: &mut [__m256i], n: u32) {
         }
     }
 
+    /// 整块 u16 → u8 收窄（`packus` 饱和：调用方保证样本 ≤ 255）。
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn narrow_u16_to_u8(dst: *mut u8, src: *const u16, n: usize) {
+        use std::arch::x86_64::*;
+        let mut i = 0usize;
+        while i + 32 <= n {
+            let a = _mm256_loadu_si256(src.add(i) as *const __m256i);
+            let b = _mm256_loadu_si256(src.add(i + 16) as *const __m256i);
+            let p = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(a, b));
+            _mm256_storeu_si256(dst.add(i) as *mut __m256i, p);
+            i += 32;
+        }
+        while i + 16 <= n {
+            let a = _mm256_loadu_si256(src.add(i) as *const __m256i);
+            let lo = _mm256_castsi256_si128(a);
+            let hi = _mm256_extracti128_si256::<1>(a);
+            let p = _mm_packus_epi16(lo, hi);
+            _mm_storeu_si128(dst.add(i) as *mut __m128i, p);
+            i += 16;
+        }
+        while i + 8 <= n {
+            let a = _mm_loadu_si128(src.add(i) as *const __m128i);
+            let p = _mm_packus_epi16(a, a);
+            _mm_storel_epi64(dst.add(i) as *mut __m128i, p);
+            i += 8;
+        }
+        while i < n {
+            *dst.add(i) = (*src.add(i)).min(255) as u8;
+            i += 1;
+        }
+    }
+
+    /// 整块 u8 → u16 扩宽。
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn widen_u8_to_u16(dst: *mut u16, src: *const u8, n: usize) {
+        use std::arch::x86_64::*;
+        let mut i = 0usize;
+        while i + 32 <= n {
+            let a = _mm256_cvtepu8_epi16(_mm_loadu_si128(src.add(i) as *const __m128i));
+            let b = _mm256_cvtepu8_epi16(_mm_loadu_si128(src.add(i + 16) as *const __m128i));
+            _mm256_storeu_si256(dst.add(i) as *mut __m256i, a);
+            _mm256_storeu_si256(dst.add(i + 16) as *mut __m256i, b);
+            i += 32;
+        }
+        while i + 16 <= n {
+            let a = _mm256_cvtepu8_epi16(_mm_loadu_si128(src.add(i) as *const __m128i));
+            _mm256_storeu_si256(dst.add(i) as *mut __m256i, a);
+            i += 16;
+        }
+        while i + 8 <= n {
+            let a = _mm_cvtepu8_epi16(_mm_loadl_epi64(src.add(i) as *const __m128i));
+            _mm_storeu_si128(dst.add(i) as *mut __m128i, a);
+            i += 8;
+        }
+        while i < n {
+            *dst.add(i) = u16::from(*src.add(i));
+            i += 1;
+        }
+    }
+
+    /// [`copy_rect_u16`] 的 **u8 源 → u16 目标**版（参考帧 u8、重建帧 u16）。
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn copy_rect_u8_to_u16(
+        dst: *mut u16,
+        dstride: usize,
+        src: *const u8,
+        sstride: usize,
+        w: usize,
+        h: usize,
+    ) {
+        use std::arch::x86_64::*;
+        for i in 0..h {
+            let s = src.add(i * sstride);
+            let d = dst.add(i * dstride);
+            let mut c = 0usize;
+            while c + 32 <= w {
+                let a = _mm256_cvtepu8_epi16(_mm_loadu_si128(s.add(c) as *const __m128i));
+                let b = _mm256_cvtepu8_epi16(_mm_loadu_si128(s.add(c + 16) as *const __m128i));
+                _mm256_storeu_si256(d.add(c) as *mut __m256i, a);
+                _mm256_storeu_si256(d.add(c + 16) as *mut __m256i, b);
+                c += 32;
+            }
+            while c + 16 <= w {
+                let a = _mm256_cvtepu8_epi16(_mm_loadu_si128(s.add(c) as *const __m128i));
+                _mm256_storeu_si256(d.add(c) as *mut __m256i, a);
+                c += 16;
+            }
+            while c + 8 <= w {
+                let a = _mm_cvtepu8_epi16(_mm_loadl_epi64(s.add(c) as *const __m128i));
+                _mm_storeu_si128(d.add(c) as *mut __m128i, a);
+                c += 8;
+            }
+            while c < w {
+                *d.add(c) = u16::from(*s.add(c));
+                c += 1;
+            }
+        }
+    }
+
     /// 往 u16 平面加**一个常量残差**：`dst = Clip1(dst + c)`（DC-only 快路径用）。
     ///
     /// DC-only 的 2-D 反变换是恒定平面（有单测钉住），所以整块只要一次
@@ -5101,19 +6271,23 @@ unsafe fn vt_adst_output_permute<const I32: bool>(v: &mut [__m256i], n: u32) {
 #[allow(unused_imports)]
 pub(crate) use x86::{
     diffwtd_mask8,
-    cdef_direction_avx2, cdef_pair16, cdef_pair16x4, cdef_quad8, cdef_quad8_uv,
-    deblock_edge4, inv_txfm_cols, inv_txfm_cols_i32, inv_txfm_rows,
+    cdef_direction_avx2, cdef_pair16, cdef_pair16_u8, cdef_pair16x4, cdef_quad8,
+    cdef_quad8_u8, cdef_quad8_uv,
+    deblock_edge4, deblock_edge4_u8, deblock_edge8_h_u8,
+    cdef_direction_avx2_u8, cdef_direction_avx2_x2_u8,
+    inv_txfm_cols, inv_txfm_cols_i32, inv_txfm_rows,
     inv_txfm_rows_i32,
     blend_avg8, blend_dist8, blend_masked8, blend_masked_u16in8, mc_delta8, mc_horiz8,
-    mc_horiz16_8bpc, mc_horiz16_u8, mc_horiz_rows_8bpc, mc_shift8, mc_shift_row,
-    mc_shift_rows, mc_vert8,
+    mc_horiz16_8bpc, mc_horiz16_u8, mc_horiz_rows_8bpc, mc_horiz_rows_8bpc_u8,
+    mc_shift8, mc_shift_row, mc_shift_rows, mc_shift_rows_u8, mc_vert8,
     mc_vert_rows_8bpc, mc_vert_rows_u16, comp_avg_rows, mc_vert2_avg_u16, add_residual_u16,
     deblock_edge8_h, add_residual_u16_rev, dequantize_8,
     sgr_ab_8, sgr_a2_vec, sgr_cols_update8, sgr_final_8, sgr_final_8_pat, sgr_prefix8,
     store_row_clamped,
     wiener_horiz_rows,
     wiener_vert_row,
-    intra_smooth_row, cdef_direction_avx2_x2, copy_rect_u16, add_const_plane, sgr_proj_row8,
+    intra_smooth_row, cdef_direction_avx2_x2, copy_rect_u16, copy_rect_u8_to_u16,
+    narrow_u16_to_u8, widen_u8_to_u16, comp_avg_rows_u8, add_const_plane, sgr_proj_row8,
     narrow_u16_u8_rows,
 };
 
@@ -5569,6 +6743,48 @@ pub(crate) unsafe fn inv_txfm_cols_i32(
 // ⚠️ 新增桩时必须逐个确认调用点确实带那道门：桩是**空实现**，一旦被真的调用，
 // 结果是"画面悄悄错一点点"，比编译不过危险得多。
 
+/// 非 x86_64：见 [`mc_horiz_rows_8bpc_u8`]。
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn mc_horiz_rows_8bpc_u8(
+    _data: &[u8], _stride: usize, _y0: i64, _last_y: i64, _h: usize, _base: isize,
+    _wu: usize, _coef: &[i16; 8], _round: u32, _interior_x: bool, _last_x: i64,
+    _out: &mut [i16],
+) {
+}
+
+/// 非 x86_64：见 [`mc_shift_rows_u8`]。
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn mc_shift_rows_u8(
+    _data: &[u8], _stride: usize, _y0: i64, _last_y: i64, _h: usize, _base: isize,
+    _post_round: u32, _n: usize, _out: *mut i32,
+) -> usize {
+    0
+}
+
+/// 非 x86_64：见 [`cdef_quad8_u8`]（`avx2_available()` 恒假 ⇒ 永不执行）。
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn cdef_quad8_u8(
+    _data: &[u8], _stride: isize, _x0: isize, _y0: isize,
+    _offs: &[isize; CDEF_CANDS], _taps: &[i32; CDEF_CANDS],
+    _pri_thr: i32, _pri_adj: u32, _sec_thr: i32, _sec_adj: u32,
+    _dst: *mut u8, _dst_stride: isize,
+) {
+}
+
+/// 非 x86_64：见 [`cdef_pair16_u8`]（`avx2_available()` 恒假 ⇒ 永不执行）。
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn cdef_pair16_u8(
+    _data: &[u8], _stride: isize, _x0: isize, _y0: isize, _h: usize, _wu: usize,
+    _offs: &[isize; CDEF_CANDS], _taps: &[i32; CDEF_CANDS],
+    _pri_thr: i32, _pri_adj: u32, _sec_thr: i32, _sec_adj: u32,
+    _dst: *mut u8, _dst_stride: isize,
+) {
+}
+
 /// 非 x86_64 的去块桩（`avx2_available()` 恒假 ⇒ `deblock` 走标量 `filter_edge`）。
 #[cfg(not(target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
@@ -5619,6 +6835,42 @@ pub(crate) unsafe fn add_const_plane(
 ) {
 }
 
+/// 非 x86_64：见 [`cdef_direction_avx2_u8`]。
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn cdef_direction_avx2_u8(
+    _data: &[u8], _stride: usize, _x0: usize, _y0: usize, _sh: u32,
+) -> (usize, i32) {
+    (0, 0)
+}
+
+/// 非 x86_64：见 [`cdef_direction_avx2_x2_u8`]。
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn cdef_direction_avx2_x2_u8(
+    _data: &[u8], _stride: usize, _x0a: usize, _y0a: usize, _x0b: usize, _y0b: usize, _sh: u32,
+) -> ((usize, i32), (usize, i32)) {
+    ((0, 0), (0, 0))
+}
+
+/// 非 x86_64：见 [`deblock_edge4_u8`]。
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn deblock_edge4_u8(
+    _data: *mut u8, _stride: isize, _bit_depth: u8, _xp: i32, _yp: i32, _dx: i32, _dy: i32,
+    _plane: u8, _filter_size: i32, _need: i32, _limit: i32, _blimit: i32, _thresh: i32,
+) {
+}
+
+/// 非 x86_64：见 [`deblock_edge8_h_u8`]。
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn deblock_edge8_h_u8(
+    _data: *mut u8, _stride: isize, _bit_depth: u8, _xp: i32, _yp: i32, _plane: u8,
+    _filter_size: i32, _need: i32, _limit: i32, _blimit: i32, _thresh: i32,
+) {
+}
+
 /// 非 x86_64 的矩形拷贝桩（`avx2_available()` 恒假 ⇒ 调用方走逐行）。
 #[cfg(not(target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
@@ -5629,6 +6881,32 @@ pub(crate) unsafe fn copy_rect_u16(
     _sstride: usize,
     _w: usize,
     _h: usize,
+) {
+}
+
+/// 非 x86_64：见 [`comp_avg_rows_u8`]。
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn comp_avg_rows_u8(
+    _a: *const u8, _a_stride: usize, _ax: usize, _ay: usize,
+    _b: *const u8, _b_stride: usize, _bx: usize, _by: usize,
+    _dst: *mut u16, _dst_stride: usize, _dx: usize, _dy: usize, _w: usize, _h: usize,
+) {
+}
+
+/// 非 x86_64：见 [`narrow_u16_to_u8`]。
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) unsafe fn narrow_u16_to_u8(_dst: *mut u8, _src: *const u16, _n: usize) {}
+
+/// 非 x86_64：见 [`widen_u8_to_u16`]。
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) unsafe fn widen_u8_to_u16(_dst: *mut u16, _src: *const u8, _n: usize) {}
+
+/// 非 x86_64：见 [`copy_rect_u8_to_u16`]。
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn copy_rect_u8_to_u16(
+    _dst: *mut u16, _dstride: usize, _src: *const u8, _sstride: usize, _w: usize, _h: usize,
 ) {
 }
 

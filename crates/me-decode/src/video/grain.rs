@@ -856,7 +856,7 @@ mod tests {
 
     #[test]
     fn no_points_leaves_frame_untouched() {
-        let mut f = CurrFrame::new(64, 48, true, true, 3, 8);
+        let mut f = CurrFrame::new_u16(64, 48, true, true, 3, 8);
         for y in 0..48 {
             for x in 0..64 {
                 f.planes[0].set(x, y, 100);
@@ -879,7 +879,7 @@ mod tests {
     #[test]
     fn restricted_range_is_respected() {
         // 全 0 的亮度 + 只作用于亮度、clip 到受限范围 ⇒ 输出必须落在 [16, 235]
-        let mut f = CurrFrame::new(64, 48, true, true, 3, 8);
+        let mut f = CurrFrame::new_u16(64, 48, true, true, 3, 8);
         let params = FilmGrainParams {
             clip_to_restricted_range: true,
             ..straight_params()
@@ -895,8 +895,8 @@ mod tests {
 
     #[test]
     fn grain_is_deterministic() {
-        let mut a = CurrFrame::new(64, 48, true, true, 3, 8);
-        let mut b = CurrFrame::new(64, 48, true, true, 3, 8);
+        let mut a = CurrFrame::new_u16(64, 48, true, true, 3, 8);
+        let mut b = CurrFrame::new_u16(64, 48, true, true, 3, 8);
         for y in 0..48 {
             for x in 0..64 {
                 a.planes[0].set(x, y, 100);

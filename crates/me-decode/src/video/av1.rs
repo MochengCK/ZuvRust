@@ -459,7 +459,7 @@ impl Av1Decoder {
             pf.tiles.len(),
             pf.tiles.iter().map(|t| t.data.len()).sum::<usize>(),
         ));
-        let mut frame = CurrFrame::new(
+        let mut frame = CurrFrame::new_u16(
             pf.fh.frame_width as usize,
             pf.fh.frame_height as usize,
             seq.color.subsampling_x,
@@ -696,7 +696,7 @@ impl Av1Decoder {
         })?;
         let num_planes = if seq.color.mono_chrome { 1usize } else { 3 };
         let pts_us = self.sample_pts_us;
-        let mut frame = CurrFrame::new(
+        let mut frame = CurrFrame::new_u16(
             pf.fh.frame_width as usize,
             pf.fh.frame_height as usize,
             seq.color.subsampling_x,

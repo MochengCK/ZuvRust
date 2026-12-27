@@ -42,6 +42,13 @@ pub fn decode_frame_wrapup(
     if let Some(d) = &dump_dir {
         super::lr::lr_dump(&frame, d, "predb", dump_n);
     }
+    // 8bit 的 `ME_PLANE_U8`：重建仍在 u16 帧上做（预测/残差内核不迁），进滤镜链前
+    // 整帧收窄一次；之后的去块 / CDEF / 上采样 / LR / 参考帧全部用 u8 平面。
+    let mut frame = if flags::plane_u8() && frame.planes[0].bit_depth <= 8 && !frame.planes[0].is_u8() {
+        frame.to_u8_copy()
+    } else {
+        frame
+    };
     let phase_t = flags::phase_timing();
     let t_lf = std::time::Instant::now();
     // §7.14 去块（原地修改 CurrFrame）
