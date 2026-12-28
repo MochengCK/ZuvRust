@@ -155,8 +155,11 @@ fi
 echo "── ② 用训练流采集 profile（${#STREAMS[@]} 条）"
 for f in "${STREAMS[@]}"; do
   echo "  训练: $(basename "${f}")"
-  # 固定单线程 + 不限速，确保每次训练都完整解码完整条流；stdout 是帧数据，丢弃即可。
-  ME_THREADS=1 ME_NO_PACE=1 "${INSTR_BIN}" stream "${f}" --video=frames --no-progress >/dev/null
+  # 固定单线程 + 不限速 + 强制软解，确保每次训练都完整解码完整条流；stdout 是帧数据，丢弃即可。
+  # 必须显式关掉硬解（ME_DECODE=software）：PGO 训练目标是自研 AV1 软解热路径，且
+  # macOS arm64 CI runner 上 VideoToolbox 可能起不了 AV1 会话（OSStatus -12906），
+  # 默认 auto 会直接报错导致训练中断。
+  ME_THREADS=1 ME_NO_PACE=1 ME_DECODE=software "${INSTR_BIN}" stream "${f}" --video=frames --no-progress >/dev/null
 done
 
 shopt -s nullglob
