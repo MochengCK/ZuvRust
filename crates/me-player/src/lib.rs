@@ -1712,10 +1712,19 @@ mod tests {
         .unwrap();
         tx.send(RunnerMessage {
             generation: 0,
-            item: RunnerItem::Video(video(100_000)),
+            item: RunnerItem::Video(video(200_000)),
         })
         .unwrap();
-        std::thread::sleep(Duration::from_millis(60)); // 首帧已出
+        // 等首帧真正输出后再暂停：CI 上线程启动 + 预缓冲可能超过固定等待时间，
+        // 若在首帧输出前就暂停，会把“首帧还没出来”误判成“暂停期间输出了新帧”。
+        let wait_first = Instant::now();
+        while events.lock().unwrap().is_empty() {
+            assert!(
+                wait_first.elapsed() < Duration::from_secs(5),
+                "首帧应在 5 秒内输出"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
         handle.pause();
         std::thread::sleep(Duration::from_millis(120)); // 暂停期间第二帧不能出
         let count_paused = events.lock().unwrap().len();
@@ -1725,7 +1734,10 @@ mod tests {
         t.join().unwrap().unwrap();
         let ev = events.lock().unwrap();
         assert_eq!(ev.len(), 2);
-        assert!(ev[1].2 >= 160, "恢复后第二帧应至少等待原来的 60ms 剩余时间：{ev:?}");
+        let gap_ms = ev[1].2.saturating_sub(ev[0].2);
+        // 原间隔 200ms 加上暂停冻结的约 120ms；若暂停后时钟被重置或未冻结，
+        // 间隔只会接近 200ms 或更短。
+        assert!(gap_ms >= 260, "恢复后第二帧应保留原有剩余时间并叠加暂停时长：{ev:?}");
     }
 
     #[test]
