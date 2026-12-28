@@ -66,4 +66,5 @@ me-bt = { path = "crates/me-bt" }
 # （me-cli 的 `net`、me-capi 显式打开），这样 CLI 裁剪版不会被动带上网络栈。
 me-stream = { path = "crates/me-stream", default-features = false }
 me-decode = { path = "crates/me-decode", default-features = false }
+me-player = { path = "crates/me-player", default-features = false }
 me-cli = { path = "crates/me-cli" }

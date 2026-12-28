@@ -1,0 +1,18 @@
+[package]
+name = "me-player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "播放调度层：解码、音画同步、预缓冲、暂停/恢复与 seek"
+
+[features]
+default = ["audio", "video"]
+audio = ["me-decode/audio"]
+video = ["me-decode/video"]
+
+[dependencies]
+me-core = { workspace = true }
+me-stream = { workspace = true }
+me-mux = { workspace = true }
+me-decode = { workspace = true, default-features = false }
+tracing = { workspace = true }

@@ -60,6 +60,12 @@ pub struct StreamOptions {
     /// 前端页面）完全一样 —— 前端读元信息里的 `mime`（`video/x-nv12`）就知道
     /// 该用帧渲染器，传输层一行都不用改。
     pub video_frames: bool,
+    /// 从 stdin 读取控制指令（pause/resume/seek/stop，JSON 行）。
+    pub control_stdin: bool,
+    /// 缓冲不足时的策略：`Some(ms)` = 允许丢弃迟到超过 ms 的视频帧保实时；
+    /// `None` = 等待（默认，不丢帧）。
+    #[allow(dead_code)]
+    pub drop_late_ms: Option<u64>,
     /// **出音频**：把音频轨解成 PCM（S16LE）与画面同一条流里发出去。
     ///
     /// 与 `video_frames` 一起用：前端拿到的是"带类型标签的包流"（见 `KIND_*`），
@@ -654,75 +660,228 @@ pub const KIND_VIDEO: u32 = 0;
 #[cfg(all(feature = "video", feature = "audio"))]
 pub const KIND_AUDIO: u32 = 1;
 
+/// `stream --video=frames` 的 stdout 输出端：把引擎调度好的帧/音频包按 MEV1 写出。
+#[cfg(feature = "video")]
+struct StdoutSink;
+
+#[cfg(feature = "video")]
+impl StdoutSink {
+    fn write_packet(
+        &mut self,
+        kind: u32,
+        a: u32,
+        b: u32,
+        pts_us: i64,
+        payload: &[u8],
+    ) -> Result<bool> {
+        let mut head = [0u8; FRAME_HEADER_BYTES];
+        head[0..4].copy_from_slice(FRAME_MAGIC);
+        head[4..8].copy_from_slice(&kind.to_le_bytes());
+        head[8..12].copy_from_slice(&a.to_le_bytes());
+        head[12..16].copy_from_slice(&b.to_le_bytes());
+        head[16..24].copy_from_slice(&pts_us.to_le_bytes());
+        head[24..28].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        let mut lock = std::io::stdout().lock();
+        if lock.write_all(&head).is_err() || lock.write_all(payload).is_err() {
+            return Ok(false);
+        }
+        let _ = lock.flush();
+        Ok(true)
+    }
+}
+
+#[cfg(feature = "video")]
+impl me_player::PlaybackSink for StdoutSink {
+    fn video(&mut self, frame: me_decode::VideoFrame) -> Result<bool> {
+        self.write_packet(
+            KIND_VIDEO,
+            frame.width,
+            frame.height,
+            frame.pts_us,
+            &frame.nv12,
+        )
+    }
+
+    #[cfg(feature = "audio")]
+    fn audio(&mut self, chunk: me_decode::audio::PcmChunk) -> Result<bool> {
+        let pcm = to_s16le(&chunk.samples, chunk.bits_per_sample);
+        self.write_packet(
+            KIND_AUDIO,
+            chunk.sample_rate,
+            chunk.channels as u32,
+            chunk.pts_us,
+            &pcm,
+        )
+    }
+
+    fn warning(&mut self, message: &str) {
+        eprintln!(
+            "{}",
+            crate::json::error_line(&MediaError::Unsupported(message.to_string()))
+        );
+    }
+}
+
+#[cfg(feature = "video")]
+fn report_frames_playhead(handle: &me_player::PlaybackHandle, state: &str) {
+    let stats = handle.stats();
+    let line = json::progress_line(
+        "playhead",
+        serde_json::json!({
+            "state": state,
+            "packets": stats.video_frames,
+            "playheadUs": stats.playhead_us,
+            "sourceOffset": stats.source_offset,
+            "bufferedPackets": stats.buffered_packets,
+            "outputBytes": stats.audio_chunks,
+            "videoFrames": stats.video_frames,
+            "audioChunks": stats.audio_chunks,
+            "droppedVideoFrames": stats.dropped_video_frames,
+        }),
+    );
+    let stderr = std::io::stderr();
+    let mut lock = stderr.lock();
+    let _ = writeln!(lock, "{line}");
+    let _ = lock.flush();
+}
+
+#[cfg(feature = "video")]
+fn spawn_progress_reporter(
+    handle: me_player::PlaybackHandle,
+    enabled: bool,
+) -> Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)> {
+    if !enabled {
+        return None;
+    }
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let join = std::thread::Builder::new()
+        .name("zuvrust-playhead".into())
+        .spawn(move || {
+            let mut last_key: Option<(u64, u64, i64, u64, u64)> = None;
+            let mut last_state = "";
+            loop {
+                if stop_rx.try_recv().is_ok() {
+                    break;
+                }
+                let stats = handle.stats();
+                let state = if stats.buffering {
+                    "buffering"
+                } else if stats.paused {
+                    "paused"
+                } else {
+                    "playing"
+                };
+                let key = (
+                    stats.video_frames + stats.audio_chunks,
+                    stats.seeks,
+                    stats.playhead_us,
+                    stats.source_offset,
+                    stats.video_frames,
+                );
+                if last_key != Some(key) || last_state != state {
+                    report_frames_playhead(&handle, state);
+                    last_key = Some(key);
+                    last_state = state;
+                }
+                match stop_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        })
+        .ok()?;
+    Some((stop_tx, join))
+}
+
+/// 控制通道（`--control-stdin`）：stdin 每行一条 JSON 指令，例如：
+/// `{"cmd":"pause"}` / `{"cmd":"resume"}` / `{"cmd":"seek","seconds":12.5}` /
+/// `{"cmd":"stop"}`。`serve --stdio` 用这条通道把 stream/pause 等 RPC 转给子进程。
+#[cfg(feature = "video")]
+fn spawn_control_reader(handle: me_player::PlaybackHandle) {
+    use std::io::BufRead;
+    let _ = std::thread::Builder::new()
+        .name("zuvrust-playback-ctrl".into())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines() {
+                let Ok(line) = line else { break };
+                let text = line.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+                    continue;
+                };
+                let cmd = value
+                    .get("cmd")
+                    .or_else(|| value.get("method"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match cmd {
+                    "pause" => handle.pause(),
+                    "resume" => handle.resume(),
+                    "stop" => {
+                        handle.stop();
+                        break;
+                    }
+                    "seek" => {
+                        let us = value
+                            .get("us")
+                            .and_then(|v| v.as_i64())
+                            .or_else(|| value.get("seekUs").and_then(|v| v.as_i64()))
+                            .or_else(|| {
+                                value
+                                    .get("seconds")
+                                    .or_else(|| value.get("seek"))
+                                    .and_then(|v| v.as_f64())
+                                    .map(|s| (s * 1_000_000.0) as i64)
+                            });
+                        if let Some(us) = us {
+                            handle.seek_us(us);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+}
+
 #[cfg(feature = "video")]
 fn frames_to_stdout(input: &str, opts: StreamOptions) -> Result<u8> {
     let client = me_stream::default_client()?;
     let opened = me_stream::open_input(&client, input, &opts.open)?;
     let (src, dash_note) = crate::source::pick_source(opened)?;
-    // ⚠️ 缓冲窗口给到 **6 秒**（原来 1 秒）：见下面"音频优先"的长注释 ——
-    // 宿主最多愿意把音频预读到播放头前 4 秒（`MAX_AUDIO_AHEAD_SEC`），
-    // 引擎要能把这段音频"读出来"就得先读到它后面的视频采样。1 秒的窗口
-    // 会让音频最多只能跑到视频解码进度前 ~1 秒，宿主的 4 秒余量永远填不满。
-    // 代价：多缓存 ~6 秒的采样（这条素材 ~0.8 MB）。
+    // ⚠️ 缓冲窗口给到 **6 秒**（原来 1 秒）：宿主最多愿意把音频预读到播放头前 4 秒，
+    // 引擎要先把这段音频读出来，再喂给播放调度器，所以解封装缓冲必须留足余量。
     let cfg = PlayerConfig { max_buffer_us: 6_000_000, max_buffer_packets: 4096 };
-    let mut player = Player::open(src, input, cfg)?;
+    let player = Player::open(src, input, cfg)?;
     let info = player.info();
-    // 视频（可选）：没有视频轨时只发声音 —— "有什么发什么"比"必须有画面"更合用
     let video_track = info.tracks.iter().find(|t| t.kind == MediaKind::Video).cloned();
-    let (mut decoder, video_track_id, video_timebase) = match &video_track {
-        Some(_) => {
-            let (tr, config) = crate::decode::video_track_and_config(&info, input)?;
-            (Some(me_decode::open_video_decoder(tr.codec.clone(), &config)?), tr.id, tr.timebase)
-        }
-        None => (None, 0, me_core::Timebase::new(1_000_000)),
-    };
+    let duration_us = player.duration_us().or(info.duration_us);
 
-    // 音频（可选）：同一条流里发，前端按 kind 分流。
-    // 没编音频模块时 `audio_track` 恒为 None，下面的音频分支整段不参与编译。
-    #[cfg(feature = "audio")]
-    let audio_track = if opts.audio_pcm {
-        info.tracks.iter().find(|t| t.kind == MediaKind::Audio).cloned()
-    } else {
-        None
-    };
-
-    // 音频解码器起不来（编码还没接）**不该带走画面**：降级成"只出画面"，
-    // 并在 meta.note 里说清楚少的是什么 —— 否则开了出帧模式放普通视频会整条流失败。
-    #[cfg(feature = "audio")]
-    let mut audio_note: Option<String> = None;
-    #[cfg(feature = "audio")]
-    let mut audio_decoder = match &audio_track {
-        Some(t) => match me_decode::audio::open_audio_decoder(t.codec.clone(), &t.extradata) {
-            Ok(d) => Some(d),
-            Err(e) => {
-                audio_note = Some(format!("音频（{}）还不能自研解码，这条流只有画面：{e}", t.codec.name()));
-                None
-            }
+    let pace = std::env::var_os("ME_NO_PACE").is_none();
+    let playback_cfg = me_player::PlaybackConfig {
+        prebuffer_us: 350_000,
+        max_buffered_frames: 24,
+        audio_lead_us: 180_000,
+        pace,
+        enable_audio: opts.audio_pcm,
+        start_us: opts.seek_us,
+        underrun: match opts.drop_late_ms {
+            Some(ms) => me_player::UnderrunPolicy::DropLateVideo {
+                max_lag_us: ms.clamp(1, 60_000) as i64 * 1_000,
+            },
+            None => me_player::UnderrunPolicy::Wait,
         },
-        None => None,
     };
-    #[cfg(feature = "audio")]
-    if video_track.is_none() && audio_decoder.is_none() {
-        return Err(MediaError::Container(match &audio_note {
-            Some(n) => format!("{input}: 没有可播的轨道（{n}）"),
-            None => format!("{input}: 这条输入里没有可播的轨道"),
-        }));
-    }
-    #[cfg(not(feature = "audio"))]
-    if video_track.is_none() {
-        return Err(MediaError::Container(format!(
-            "{input}: 这条输入里没有可播的视频轨（当前构建未包含音频解析模块）"
-        )));
-    }
+    let (runner, handle) =
+        me_player::PlaybackRunner::open(player, input, playback_cfg.clone())?;
+    let pinfo = runner.info().clone();
+    let start_us = pinfo.start_us;
 
     let out_tracks: Vec<Track> = video_track.iter().cloned().collect();
     let mime = "video/x-nv12";
-    let duration_us = player.duration_us().or(info.duration_us);
-    let start_us = match opts.seek_us {
-        Some(us) => player.seek_us(us)?,
-        None => 0,
-    };
-    let meta = meta_json(
+    let mut meta = meta_json(
         &info,
         &out_tracks,
         mime,
@@ -732,28 +891,28 @@ fn frames_to_stdout(input: &str, opts: StreamOptions) -> Result<u8> {
         dash_note,
         None,
     );
-    let mut meta = meta;
     if let Some(obj) = meta.as_object_mut() {
         obj.insert(
             "backend".into(),
-            json!(decoder.as_ref().map(|d| d.backend()).unwrap_or("none")),
+            json!(pinfo.video.as_ref().map(|v| v.backend).unwrap_or("none")),
         );
         obj.insert("packetHeaderBytes".into(), json!(FRAME_HEADER_BYTES));
         obj.insert("decodeMode".into(), json!("frames"));
+        obj.insert("paced".into(), json!(pace));
+        obj.insert("prebufferUs".into(), json!(playback_cfg.prebuffer_us));
         if video_track.is_none() {
             obj.insert("note".into(), json!("这条流只有声音（输入没有视频轨）"));
         }
         #[cfg(feature = "audio")]
-        match &audio_decoder {
-            Some(dec) => {
-                let (rate, channels, bits) = dec.stream_info();
+        match &pinfo.audio {
+            Some(a) => {
                 obj.insert(
                     "audio".into(),
                     json!({
                         "codec": "pcm_s16le",
-                        "sourceBitsPerSample": bits,
-                        "sampleRate": rate,
-                        "channels": channels,
+                        "sourceBitsPerSample": a.bits_per_sample,
+                        "sampleRate": a.sample_rate,
+                        "channels": a.channels,
                         "kind": KIND_AUDIO,
                     }),
                 );
@@ -762,7 +921,7 @@ fn frames_to_stdout(input: &str, opts: StreamOptions) -> Result<u8> {
                 }
             }
             None => {
-                let note = match &audio_note {
+                let note = match &pinfo.note {
                     Some(n) => format!("画面由引擎解码（NV12 帧流）；{n}"),
                     None => "画面由引擎解码（NV12 帧流）；这条流没有音频轨道".to_string(),
                 };
@@ -780,221 +939,20 @@ fn frames_to_stdout(input: &str, opts: StreamOptions) -> Result<u8> {
     println!("{}", json::progress_line("stream-meta", meta));
     std::io::stdout().flush()?;
 
-    // 采样形态转换要**按编码**走：H.264/H.265 在引擎里是 Annex-B（转长度前缀），
-    // AV1 是 OBU 流（原样透传）。按 NAL 去拆 OBU 流会拆不出东西 → 采样变空 →
-    // 整条流一帧都不发、进程还退出 0（这条踩过）。
-    let video_codec = video_track
-        .as_ref()
-        .map(|t| t.codec.clone())
-        .unwrap_or(me_core::CodecId::Unknown(0));
-
-    let stderr = std::io::stderr();
-    let mut frames = 0u64;
-    #[cfg(feature = "audio")]
-    let mut audio_chunks = 0u64;
-    #[cfg(not(feature = "audio"))]
-    let audio_chunks = 0u64;
-    // ⚠️ **音频优先**（2026-10-06，修"AV1+AAC 播放时音频跳帧"）：
-    //
-    // 解码是这条循环里最慢的一环（1080p AV1 软解 ~80ms/帧，比 33ms 的实时
-    // 需求慢一倍多）。而采样在文件里是**按时间交织**的：视频采样夹在音频
-    // 采样中间。原来"读一个解一个"，于是音频的出厂速度被视频解码**卡在同一个
-    // 节拍上** —— 宿主那点音频余量（几十毫秒）一眨眼就耗干，听感上就是
-    // 断断续续 / 跳帧。
-    //
-    // 现在把视频采样先攒进 `pending_video`（只读不解），**音频到了立刻解、立刻发**：
-    // 读包本身很便宜，所以音频可以很快跑到"宿主愿意预读的上限"（4 秒），
-    // 之后宿主自带背压（`canReadMore`）会让我们自然慢下来。等攒够上限再解最老的
-    // 视频帧 —— 视频解码慢只影响**画面**的及时性，不再连累声音。
-    //
-    // 上限取"够填满宿主 4 秒音频余量 + 一点抖动余量"：150 帧 ≈ 5 秒视频，
-    // 24 MB 是硬顶（这条素材 5 秒 ≈ 0.6 MB，离顶很远）。
-    //
-    // 没有活跃音频时**不进队列**（照旧"读一个解一个"）—— 纯视频流没有要抢路的
-    // 东西，白攒只会给慢源（边下边播）添无用停顿。
-    const PENDING_VIDEO_MAX_FRAMES: usize = 150;
-    const PENDING_VIDEO_MAX_BYTES: usize = 24 << 20;
-    let mut pending_video: std::collections::VecDeque<(i64, Vec<u8>)> =
-        std::collections::VecDeque::new();
-    let mut pending_bytes = 0usize;
-    #[cfg(feature = "audio")]
-    let stdout = std::io::stdout();
-    loop {
-        let pkt = match player.next_packet() {
-            Ok(Some(p)) => p,
-            Ok(None) => break,
-            // 数据还没到（增长文件的正常路径）：如实报"缓冲中"再重试
-            Err(MediaError::NeedMore { .. }) => {
-                report_playhead(&stderr, opts.progress, &player, frames, 0, "buffering");
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        // 音频包：解成 S16LE 直接发（与画面同一条流，按容器的顺序交错）
-        #[cfg(feature = "audio")]
-        if let (Some(at), Some(dec)) = (&audio_track, audio_decoder.as_mut()) {
-            if pkt.track_id == at.id {
-                let pts_us = at.timebase.ticks_to_us(pkt.pts);
-                let chunks = match dec.decode(&pkt.data, pts_us) {
-                    Ok(v) => v,
-                    // 音频解不了**不能带走画面**（AAC 还没接完就是这种情形）：
-                    // 停用音频、往 stderr 说清原因，画面继续流。
-                    Err(e) => {
-                        eprintln!(
-                            "{}",
-                            crate::json::error_line(&MediaError::Unsupported(format!(
-                                "音频解码失败，已停用音频只出画面：{e}"
-                            )))
-                        );
-                        audio_decoder = None;
-                        continue;
-                    }
-                };
-                for chunk in chunks {
-                    let pcm = to_s16le(&chunk.samples, chunk.bits_per_sample);
-                    let mut head = [0u8; FRAME_HEADER_BYTES];
-                    head[0..4].copy_from_slice(FRAME_MAGIC);
-                    head[4..8].copy_from_slice(&KIND_AUDIO.to_le_bytes());
-                    head[8..12].copy_from_slice(&chunk.sample_rate.to_le_bytes());
-                    head[12..16].copy_from_slice(&(chunk.channels as u32).to_le_bytes());
-                    head[16..24].copy_from_slice(&chunk.pts_us.to_le_bytes());
-                    head[24..28].copy_from_slice(&(pcm.len() as u32).to_le_bytes());
-                    let mut lock = stdout.lock();
-                    if lock.write_all(&head).is_err() || lock.write_all(&pcm).is_err() {
-                        return Ok(crate::exit_code::OK);
-                    }
-                    let _ = lock.flush();
-                    audio_chunks += 1;
-                }
-                continue;
-            }
-        }
-        let Some(vdec) = decoder.as_mut() else {
-            continue;
-        };
-        if pkt.track_id != video_track_id {
-            continue;
-        }
-        let sample = convert::to_decoder_sample(&video_codec, &pkt.data, 4);
-        if sample.is_empty() {
-            continue;
-        }
-        let pts_us = video_timebase.ticks_to_us(pkt.pts);
-        // 音频还在跟的时候，视频先攒着（见上面"音频优先"的长注释）。
-        #[cfg(feature = "audio")]
-        let audio_waiting = audio_track.is_some() && audio_decoder.is_some();
-        #[cfg(not(feature = "audio"))]
-        let audio_waiting = false;
-        if !audio_waiting {
-            // 没有音频要抢路：把攒着的先清掉，再照旧"读一个解一个"
-            while let Some((pts, s)) = pending_video.pop_front() {
-                pending_bytes -= s.len();
-                if !decode_and_emit_video(vdec.as_mut(), &s, pts, &mut frames)? {
-                    return Ok(crate::exit_code::OK);
-                }
-                if frames.is_multiple_of(30) {
-                    report_playhead(&stderr, opts.progress, &player, frames, audio_chunks, "playing");
-                }
-            }
-        }
-        pending_bytes += sample.len();
-        pending_video.push_back((pts_us, sample));
-        while pending_video.len() > PENDING_VIDEO_MAX_FRAMES
-            || pending_bytes > PENDING_VIDEO_MAX_BYTES
-        {
-            let Some((pts, s)) = pending_video.pop_front() else {
-                break;
-            };
-            pending_bytes -= s.len();
-            if !decode_and_emit_video(vdec.as_mut(), &s, pts, &mut frames)? {
-                return Ok(crate::exit_code::OK);
-            }
-            if frames.is_multiple_of(30) {
-                report_playhead(&stderr, opts.progress, &player, frames, audio_chunks, "playing");
-            }
-        }
+    if opts.control_stdin {
+        spawn_control_reader(handle.clone());
     }
-    // 收尾：先把攒着的视频采样解完，再让解码器冲刷内部排队的帧/段
-    if let Some(vdec) = decoder.as_mut() {
-        while let Some((pts, s)) = pending_video.pop_front() {
-            pending_bytes -= s.len();
-            if !decode_and_emit_video(vdec.as_mut(), &s, pts, &mut frames)? {
-                return Ok(crate::exit_code::OK);
-            }
-        }
+    let reporter = spawn_progress_reporter(handle.clone(), opts.progress);
+    let run_res = runner.run(StdoutSink);
+    if let Some((stop_tx, join)) = reporter {
+        let _ = stop_tx.send(());
+        let _ = join.join();
     }
-    for frame in decoder.as_mut().map(|d| d.flush()).transpose()?.unwrap_or_default() {
-        let mut head = [0u8; FRAME_HEADER_BYTES];
-        head[0..4].copy_from_slice(FRAME_MAGIC);
-        head[4..8].copy_from_slice(&KIND_VIDEO.to_le_bytes());
-        head[8..12].copy_from_slice(&frame.width.to_le_bytes());
-        head[12..16].copy_from_slice(&frame.height.to_le_bytes());
-        head[16..24].copy_from_slice(&frame.pts_us.to_le_bytes());
-        head[24..28].copy_from_slice(&(frame.nv12.len() as u32).to_le_bytes());
-        let mut lock = std::io::stdout().lock();
-        if lock.write_all(&head).is_err() || lock.write_all(&frame.nv12).is_err() {
-            return Ok(crate::exit_code::OK);
-        }
-        let _ = lock.flush();
-        frames += 1;
+    run_res?;
+    if opts.progress {
+        report_frames_playhead(&handle, "ended");
     }
-    #[cfg(feature = "audio")]
-    if let Some(dec) = audio_decoder.as_mut() {
-        for chunk in dec.flush()? {
-            let pcm = to_s16le(&chunk.samples, chunk.bits_per_sample);
-            let mut head = [0u8; FRAME_HEADER_BYTES];
-            head[0..4].copy_from_slice(FRAME_MAGIC);
-            head[4..8].copy_from_slice(&KIND_AUDIO.to_le_bytes());
-            head[8..12].copy_from_slice(&chunk.sample_rate.to_le_bytes());
-            head[12..16].copy_from_slice(&(chunk.channels as u32).to_le_bytes());
-            head[16..24].copy_from_slice(&chunk.pts_us.to_le_bytes());
-            head[24..28].copy_from_slice(&(pcm.len() as u32).to_le_bytes());
-            let mut lock = std::io::stdout().lock();
-            if lock.write_all(&head).is_err() || lock.write_all(&pcm).is_err() {
-                return Ok(crate::exit_code::OK);
-            }
-            let _ = lock.flush();
-            audio_chunks += 1;
-        }
-    }
-    report_playhead(&stderr, opts.progress, &player, frames, audio_chunks, "ended");
     Ok(crate::exit_code::OK)
-}
-
-/// 解一个视频采样并把解出的帧写进 stdout；`frames` 是累计计数（调用方按它报播放头）。
-///
-/// 返回 `false` = 对端把管道关了（前端换 seek / 关窗）—— 调用方按**正常收尾**处理
-/// （与 `stream` 的 broken pipe 语义一致），不是错误。
-#[cfg(feature = "video")]
-fn decode_and_emit_video(
-    vdec: &mut dyn me_decode::VideoDecoder,
-    sample: &[u8],
-    pts_us: i64,
-    frames: &mut u64,
-) -> Result<bool> {
-    let decoded = match vdec.decode(sample, pts_us) {
-        Ok(v) => v,
-        Err(e) if is_broken_pipe(&e) => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    for frame in decoded {
-        let mut head = [0u8; FRAME_HEADER_BYTES];
-        head[0..4].copy_from_slice(FRAME_MAGIC);
-        head[4..8].copy_from_slice(&KIND_VIDEO.to_le_bytes());
-        head[8..12].copy_from_slice(&frame.width.to_le_bytes());
-        head[12..16].copy_from_slice(&frame.height.to_le_bytes());
-        head[16..24].copy_from_slice(&frame.pts_us.to_le_bytes());
-        head[24..28].copy_from_slice(&(frame.nv12.len() as u32).to_le_bytes());
-        let mut lock = std::io::stdout().lock();
-        if lock.write_all(&head).is_err() || lock.write_all(&frame.nv12).is_err() {
-            return Ok(false);
-        }
-        let _ = lock.flush();
-        drop(lock);
-        *frames += 1;
-    }
-    Ok(true)
 }
 
 /// 原始位深的交织采样 → S16LE（前端音频输出用）。

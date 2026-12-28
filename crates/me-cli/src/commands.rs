@@ -543,6 +543,8 @@ fn cmd_stream(args: &[String]) -> Result<u8> {
     let mut opts = crate::stream::StreamOptions {
         // `--video=frames`：不出 fMP4，出解码后的 NV12 帧流（前端用帧渲染器上屏）
         video_frames: opt(args, "video").map(|v| v == "frames").unwrap_or(false),
+        control_stdin: has_flag(args, "--control-stdin"),
+        drop_late_ms: opt(args, "drop-late-ms").and_then(|v| v.parse::<u64>().ok()),
         // `--audio=pcm`：把音频也解成 PCM 一起发（引擎解码，前端放）
         audio_pcm: opt(args, "audio").map(|v| v == "pcm").unwrap_or(false),
         seek_us: opt(args, "seek")

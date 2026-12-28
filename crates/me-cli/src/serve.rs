@@ -238,6 +238,16 @@ impl Server {
                         .json(&json!({"jsonrpc":"2.0","id":id,"result":{}}));
                 }
             }
+            "stream/pause" | "stream/resume" | "stream/seek" => {
+                let result = self.stream_control(&method, &params);
+                if let Some(id) = id {
+                    let reply = match result {
+                        Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+                        Err(err) => error_response(&id, &err),
+                    };
+                    let _ = self.writer.json(&reply);
+                }
+            }
             "cancel" => {
                 let found = self.cancel(&params);
                 if let Some(id) = id {
@@ -290,11 +300,82 @@ impl Server {
             "binaryKinds": {"fmp4": BIN_FMP4, "frames": BIN_FRAMES},
             "methods": [
                 "initialize", "version", "ping", "probe", "mux", "remux",
-                "download", "decode", "stream", "cancel", "shutdown"
+                "download", "decode", "stream", "stream/pause", "stream/resume",
+                "stream/seek", "cancel", "shutdown"
             ],
             "notifications": ["progress", "stream/end"],
             "isolation": "one child process per job",
         })
+    }
+
+    /// `stream/pause|resume|seek`：把控制指令经 stdin 转给 frames 流的子进程。
+    ///
+    /// 只有 `mode=frames` 的子进程带 `--control-stdin` 并在 stdin 上监听 JSON 行；
+    /// fMP4 流由宿主直接操作 MSE/管道，不支持这里的三条控制（返回参数错误）。
+    fn stream_control(&self, method: &str, params: &Value) -> std::result::Result<Value, RpcError> {
+        let key = if let Some(key) = params.get("requestId").map(id_key) {
+            Some(key)
+        } else {
+            params
+                .get("streamId")
+                .and_then(Value::as_u64)
+                .and_then(|id| {
+                    self.streams
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&(id as u32))
+                        .cloned()
+                })
+        };
+        let Some(key) = key else {
+            return Err(RpcError::invalid_params("stream not found（streamId/requestId 不存在或流已结束）"));
+        };
+        let job = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| RpcError::invalid_params("stream not found（任务已结束）"))?;
+        let cmd = match method {
+            "stream/pause" => json!({"cmd": "pause"}),
+            "stream/resume" => json!({"cmd": "resume"}),
+            "stream/seek" => {
+                let mut cmd = json!({"cmd": "seek"});
+                if let Some(seconds) = params.get("seek").and_then(Value::as_f64) {
+                    if seconds < 0.0 || !seconds.is_finite() {
+                        return Err(RpcError::invalid_params("`seek` must be a non-negative finite number"));
+                    }
+                    cmd["seconds"] = json!(seconds);
+                } else if let Some(us) = params.get("seekUs").and_then(Value::as_i64) {
+                    if us < 0 {
+                        return Err(RpcError::invalid_params("`seekUs` must be non-negative"));
+                    }
+                    cmd["us"] = json!(us);
+                } else {
+                    return Err(RpcError::invalid_params("`stream/seek` requires `seek` (seconds) or `seekUs`"));
+                }
+                cmd
+            }
+            _ => return Err(RpcError::method_not_found(method)),
+        };
+        // 子进程可能刚退出：写失败按无效参数返回，而不是让服务崩溃。
+        let mut guard = job.child.lock().unwrap_or_else(|e| e.into_inner());
+        let child = guard
+            .as_mut()
+            .ok_or_else(|| RpcError::invalid_params("stream process is not running"))?;
+        let stdin = child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| RpcError::invalid_params("stream does not accept controls (mode=frames only)"))?;
+        let line = serde_json::to_string(&cmd)
+            .map_err(|e| RpcError::internal(format!("encode stream control: {e}")))?;
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| stdin.write_all(b"\n"))
+            .and_then(|_| stdin.flush())
+            .map_err(|e| RpcError::invalid_params(format!("stream control failed: {e}")))?;
+        Ok(json!({"ok": true}))
     }
 
     fn cancel(&self, params: &Value) -> bool {
@@ -463,7 +544,7 @@ fn execute_job(
 
 fn run_oneshot(job: &Arc<Job>, writer: &Arc<FrameWriter>) -> std::result::Result<(), RpcError> {
     let (args, env) = build_args(&job.method, &job.params)?;
-    let mut child = spawn_engine(&args, &env)?;
+    let mut child = spawn_engine(&args, &env, false)?;
     let stdout = child
         .stdout
         .take()
@@ -548,7 +629,7 @@ fn run_stream(
     request_key: &str,
 ) -> std::result::Result<(), RpcError> {
     let (args, kind, env) = build_stream_args(&job.params)?;
-    let mut child = spawn_engine(&args, &env)?;
+    let mut child = spawn_engine(&args, &env, kind == BIN_FRAMES)?;
     let stdout = child
         .stdout
         .take()
@@ -766,12 +847,16 @@ fn log_notification(request_id: &Value, line: &str) -> Value {
 // 子进程
 // ---------------------------------------------------------------------------
 
-fn spawn_engine(args: &[String], env: &[(String, String)]) -> std::result::Result<Child, RpcError> {
+fn spawn_engine(
+    args: &[String],
+    env: &[(String, String)],
+    control_stdin: bool,
+) -> std::result::Result<Child, RpcError> {
     let exe = std::env::current_exe()
         .map_err(|e| RpcError::internal(format!("locate engine binary: {e}")))?;
     let mut cmd = Command::new(exe);
     cmd.args(args)
-        .stdin(Stdio::null())
+        .stdin(if control_stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (key, value) in env {
@@ -915,7 +1000,13 @@ fn build_args(
         "mux" => {
             args.push(need_str(params, "output", "mux")?);
             push_inputs(&mut args, params)?;
-            push_num(&mut args, "fragment-ms", opt_u64(params, "fragmentMs"));
+            if let Some(ms) = opt_u64(params, "dropLateMs") {
+        if ms == 0 || ms > 60_000 {
+            return Err(RpcError::invalid_params("`dropLateMs` must be 1..60000"));
+        }
+        args.push(format!("--drop-late-ms={ms}"));
+    }
+    push_num(&mut args, "fragment-ms", opt_u64(params, "fragmentMs"));
             push_tracks(&mut args, params)?;
             if let Some(subtitle) = opt_str(params, "subtitle") {
                 args.push(format!("--subtitle={subtitle}"));
@@ -925,7 +1016,13 @@ fn build_args(
         "remux" => {
             args.push(need_str(params, "output", "remux")?);
             args.push(need_str(params, "input", "remux")?);
-            push_num(&mut args, "fragment-ms", opt_u64(params, "fragmentMs"));
+            if let Some(ms) = opt_u64(params, "dropLateMs") {
+        if ms == 0 || ms > 60_000 {
+            return Err(RpcError::invalid_params("`dropLateMs` must be 1..60000"));
+        }
+        args.push(format!("--drop-late-ms={ms}"));
+    }
+    push_num(&mut args, "fragment-ms", opt_u64(params, "fragmentMs"));
             // 片段裁剪（秒）：帧级切点，见 mux::ClipRange
             push_secs(&mut args, "clip-start", opt_f64(params, "clipStart"));
             push_secs(&mut args, "clip-end", opt_f64(params, "clipEnd"));
@@ -974,6 +1071,8 @@ fn build_stream_args(
         "fmp4" => BIN_FMP4,
         "frames" => {
             args.push("--video=frames".into());
+            // frames 流支持暂停/恢复/seek：子进程从 stdin 读 JSON 行控制指令。
+            args.push("--control-stdin".into());
             BIN_FRAMES
         }
         _ => return Err(RpcError::invalid_params("`mode` must be fmp4|frames")),
@@ -983,6 +1082,12 @@ fn build_stream_args(
     }
     if let Some(seek) = opt_f64(params, "seek") {
         args.push(format!("--seek={seek}"));
+    }
+    if let Some(ms) = opt_u64(params, "dropLateMs") {
+        if ms == 0 || ms > 60_000 {
+            return Err(RpcError::invalid_params("`dropLateMs` must be 1..60000"));
+        }
+        args.push(format!("--drop-late-ms={ms}"));
     }
     push_num(&mut args, "fragment-ms", opt_u64(params, "fragmentMs"));
     push_num(&mut args, "size", opt_u64(params, "size"));

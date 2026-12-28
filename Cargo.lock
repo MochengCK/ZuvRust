@@ -179,6 +179,7 @@ dependencies = [
  "me-core",
  "me-decode",
  "me-mux",
+ "me-player",
  "me-stream",
  "serde_json",
  "tracing",
@@ -226,6 +227,17 @@ dependencies = [
  "serde",
  "serde_json",
  "ureq",
+]
+
+[[package]]
+name = "me-player"
+version = "0.2.7"
+dependencies = [
+ "me-core",
+ "me-decode",
+ "me-mux",
+ "me-stream",
+ "tracing",
 ]
 
 [[package]]

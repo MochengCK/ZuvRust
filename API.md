@@ -63,6 +63,9 @@ compiled modules and framing constants.
 | `download` | Download HTTP/HLS/DASH. |
 | `decode` | Decode video to frames or audio to WAV. |
 | `stream` | Stream fMP4 bytes or decoded frames. |
+| `stream/pause` | Pause a `frames` stream without dropping buffered data. |
+| `stream/resume` | Resume a paused `frames` stream. |
+| `stream/seek` | Seek a `frames` stream to a timestamp. |
 | `cancel` | Cancel a request or stream. |
 | `shutdown` | Stop the service. |
 
@@ -96,7 +99,8 @@ Result:
   },
   "binaryKinds": {"fmp4": 0, "frames": 1},
   "methods": ["initialize", "version", "ping", "probe", "mux", "remux",
-              "download", "decode", "stream", "cancel", "shutdown"],
+              "download", "decode", "stream", "stream/pause", "stream/resume",
+              "stream/seek", "cancel", "shutdown"],
   "notifications": ["progress", "stream/end"],
   "isolation": "one child process per job"
 }
@@ -219,13 +223,18 @@ sets the decoder thread count. Progress notifications use type
   The result `meta.mime` and `meta.tracks` describe what to feed to a player.
 - `frames`: the engine decodes video to NV12 and optionally audio to PCM.
   Binary chunks have `kind = 1` and contain `MEV1` packets (below). Use
-  `"audioPcm": true` to include audio.
+  `"audioPcm": true` to include audio. The engine paces output in real time
+  (350 ms prebuffer, audio leads the timeline by 180 ms) and keeps a small
+  bounded queue, so a slow consumer throttles decoding instead of growing memory.
+  Set `ME_NO_PACE=1` in the child environment for unpaced arrival-order output.
 
 Optional fields: `mode`, `seek` (seconds), `fragmentMs`, `audioPcm`, `avail`
 (availability bitmap path), `waitTimeoutMs`, `grow`, `size`, `maxHeight`,
 `maxBandwidth`, `decodeMode` (`auto|hardware|software`), `threads` (decoder
-thread count). `decodeMode`/`threads` are applied to the job child process; the
-shared service process itself is unaffected.
+thread count), `dropLateMs` (frames mode: drop video frames late by more than
+this many ms to preserve real time; omit = wait, never drop). `decodeMode`/
+`threads` are applied to the job child process; the shared service process
+itself is unaffected.
 
 The response is sent as soon as the stream is ready:
 
@@ -280,6 +289,27 @@ Audio payload is interleaved S16LE. A chunk may split a packet; clients must
 buffer across binary frames (the SDK does this). If you only need to forward the
 packet stream unchanged, pass `rawFrames: true` to the SDK and it will emit
 `{type:"frames", data}` chunks without parsing.
+
+### `stream/pause`, `stream/resume`, `stream/seek`
+
+These control methods apply to a running `mode = "frames"` stream (fMP4 streams
+reject them with `-32602`). Identify the stream by `streamId` from the `stream`
+response or by the original `requestId`:
+
+```json
+{"jsonrpc":"2.0","id":8,"method":"stream/pause","params":{"streamId":1}}
+{"jsonrpc":"2.0","id":9,"method":"stream/resume","params":{"streamId":1}}
+{"jsonrpc":"2.0","id":10,"method":"stream/seek","params":{"streamId":1,"seek":12.5}}
+```
+
+Each succeeds with `{"ok":true}`. Pause freezes scheduling immediately and
+retains queued frames/audio; resume shifts the playback clock so no frames are
+lost. `stream/seek` accepts `seek` (seconds, non-negative) or `seekUs`
+(microseconds); the engine flushes queued old-generation packets, seeks to the
+nearest keyframe, and resumes paced output from the new timeline position (a
+short prebuffer delay applies). Seeking also works while previously queued
+audio/video is still draining near the end of the stream. The JavaScript SDK
+exposes these as `handle.pause()`, `handle.resume()`, and `handle.seek(seconds)`.
 
 ### `cancel`
 

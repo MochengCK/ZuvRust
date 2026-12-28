@@ -105,6 +105,8 @@ export interface StreamOptions extends RequestOptions {
   decodeMode?: 'auto' | 'hardware' | 'software'
   /** Decoder thread count; omitted/0 = engine default. */
   threads?: number
+  /** Allow dropping video frames late by more than this many ms (frames mode only). Omit = wait. */
+  dropLateMs?: number
 }
 
 export interface MetaEvent {
@@ -166,6 +168,9 @@ export class StreamHandle implements AsyncIterable<StreamEvent> {
   next(): Promise<IteratorResult<StreamEvent>>
   return(): Promise<IteratorResult<StreamEvent>>
   cancel(): Promise<{ cancelled: boolean }>
+  pause(): Promise<{ ok: boolean }>
+  resume(): Promise<{ ok: boolean }>
+  seek(seconds: number): Promise<{ ok: boolean }>
   [Symbol.asyncIterator](): AsyncIterableIterator<StreamEvent>
 }
 

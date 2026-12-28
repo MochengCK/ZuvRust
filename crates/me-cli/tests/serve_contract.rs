@@ -221,6 +221,18 @@ fn serve_exposes_a_framed_json_rpc_api() {
     assert_eq!(init["protocolVersion"], 1);
     assert_eq!(init["framing"]["typeJson"], 0);
     assert_eq!(init["framing"]["typeBinary"], 1);
+    for method in ["stream/pause", "stream/resume", "stream/seek"] {
+        assert!(
+            init["methods"].as_array().unwrap().iter().any(|m| m == method),
+            "initialize 没声明 {method}：{init}"
+        );
+    }
+    let missing_stream = client.call("stream/pause", json!({"streamId": 999999}));
+    let error = missing_stream.get("error").expect("不存在的 streamId 必须报错");
+    assert_eq!(error["code"], -32602);
+    let bad_seek = client.call("stream/seek", json!({"streamId": 1}));
+    let error = bad_seek.get("error").expect("seek 缺参数必须报错");
+    assert_eq!(error["code"], -32602);
     assert!(
         init["engine"]["modules"]
             .as_array()
@@ -320,6 +332,10 @@ fn serve_exposes_a_framed_json_rpc_api() {
     );
     let (bytes, end_ok, progress) = drain_stream(&mut client, stream_id);
     assert!(end_ok, "stream/end 不是 ok");
+    // fMP4 流不接受 frames 流的控制指令；流结束后同样按无效流报 -32602。
+    let pause_fmp4 = client.call("stream/pause", json!({"streamId": stream_id}));
+    let error = pause_fmp4.get("error").expect("fMP4 流的 pause 必须报错");
+    assert_eq!(error["code"], -32602);
     assert!(
         progress.iter().any(|p| p == "playhead"),
         "流式播放必须上报 playhead（客户端据此优先下载）：{progress:?}"

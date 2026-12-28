@@ -190,6 +190,31 @@ export class StreamHandle {
     if (this.requestId == null || this._ended) return Promise.resolve({ cancelled: false })
     return this.client.cancel(this.requestId)
   }
+
+  _control (method, extra = {}) {
+    if (this.streamId == null || this._ended) {
+      return Promise.reject(new ZuvRustError('stream is not active'))
+    }
+    return this.client._request(method, { streamId: this.streamId, ...extra })
+  }
+
+  /** 暂停画面/声音推进（仅 frames 模式）；排队数据保留，不丢帧。 */
+  pause () {
+    return this._control('stream/pause')
+  }
+
+  /** 从暂停处继续播放（仅 frames 模式）。 */
+  resume () {
+    return this._control('stream/resume')
+  }
+
+  /** 跳到 `seconds` 秒处（仅 frames 模式）；返回 `{ok:true}`。 */
+  seek (seconds) {
+    if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) {
+      return Promise.reject(new ZuvRustError('seek seconds must be a non-negative finite number'))
+    }
+    return this._control('stream/seek', { seek: seconds })
+  }
 }
 
 /**

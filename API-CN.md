@@ -55,6 +55,9 @@ type 1  := 二进制流块：
 | `download` | 下载 HTTP/HLS/DASH |
 | `decode` | 视频解码成帧，或音频解码成 WAV |
 | `stream` | 输出 fMP4 字节流或解码帧流 |
+| `stream/pause` | 暂停 `frames` 流（保留排队数据，不丢帧） |
+| `stream/resume` | 继续被暂停的 `frames` 流 |
+| `stream/seek` | 跳转 `frames` 流到指定时间 |
 | `cancel` | 取消请求或流 |
 | `shutdown` | 停止服务 |
 
@@ -85,7 +88,8 @@ type 1  := 二进制流块：
   },
   "binaryKinds": {"fmp4": 0, "frames": 1},
   "methods": ["initialize", "version", "ping", "probe", "mux", "remux",
-              "download", "decode", "stream", "cancel", "shutdown"],
+              "download", "decode", "stream", "stream/pause", "stream/resume",
+              "stream/seek", "cancel", "shutdown"],
   "notifications": ["progress", "stream/end"],
   "isolation": "one child process per job"
 }
@@ -185,12 +189,15 @@ type 1  := 二进制流块：
 - `fmp4`：引擎转封装为分片 MP4。二进制块的 `kind = 0`。结果里的 `meta.mime`
   与 `meta.tracks` 描述该喂给播放器什么。
 - `frames`：引擎把视频解成 NV12，可选把音频解成 PCM。二进制块 `kind = 1`，
-  内容为下面的 `MEV1` 包。加 `"audioPcm": true` 才包含音频。
+  内容为下面的 `MEV1` 包。加 `"audioPcm": true` 才包含音频。引擎默认按实时
+  节奏输出（350ms 预缓冲，音频提前画面 180ms），队列有界，消费端慢时会反压
+  解码而不是让内存上涨。子进程环境设 `ME_NO_PACE=1` 可退回不节流的到达顺序输出。
 
 可选字段：`mode`、`seek`（秒）、`fragmentMs`、`audioPcm`、`avail`（可用性图路径）、
 `waitTimeoutMs`、`grow`、`size`、`maxHeight`、`maxBandwidth`、`decodeMode`
-（`auto|hardware|software`）、`threads`（解码线程数）。`decodeMode`/`threads`
-只作用于该任务的子进程，不影响共享服务进程。
+（`auto|hardware|software`）、`threads`（解码线程数）、`dropLateMs`（frames 模式：
+视频帧迟到超过该毫秒数时丢弃以保实时；省略 = 等待、不丢帧）。`decodeMode`/
+`threads` 只作用于该任务的子进程，不影响共享服务进程。
 
 流就绪后先返回响应：
 
@@ -241,6 +248,24 @@ payload    len 字节
 一个包可能跨多个二进制帧，客户端必须缓冲（官方 SDK 已处理）。如果只想原样
 转发包流，给 SDK 传 `rawFrames: true`，它会直接输出 `{type:"frames", data}`
 块而不解析。
+
+### `stream/pause`、`stream/resume`、`stream/seek`
+
+这组控制方法只作用于运行中的 `mode = "frames"` 流（fMP4 流会返回 `-32602`）。
+用 `stream` 响应里的 `streamId` 或原始 `requestId` 指定流：
+
+```json
+{"jsonrpc":"2.0","id":8,"method":"stream/pause","params":{"streamId":1}}
+{"jsonrpc":"2.0","id":9,"method":"stream/resume","params":{"streamId":1}}
+{"jsonrpc":"2.0","id":10,"method":"stream/seek","params":{"streamId":1,"seek":12.5}}
+```
+
+成功都返回 `{"ok":true}`。暂停会立刻冻结调度并保留已排队的音视频帧；继续时
+平移播放时钟，不丢帧。`stream/seek` 接受 `seek`（秒，非负）或 `seekUs`（微秒）：
+引擎丢弃旧 generation 的排队包，跳到最近关键帧并从新时间轴位置按节流节奏继续
+输出（会有一小段预缓冲延迟）。即使输入已读完、尾部排队还在播放时 seek 也能
+生效。JavaScript SDK 对应 `handle.pause()`、`handle.resume()`、
+`handle.seek(seconds)`。
 
 ### `cancel`
 

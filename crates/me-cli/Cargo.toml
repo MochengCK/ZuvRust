@@ -11,13 +11,14 @@ path = "src/main.rs"
 
 # 应用只需要自己用到的模块：`mux` = 合并/转封装，`audio` / `video` = 解码，
 # `net` = HTTP / HLS / DASH 下载与流式读取（me-stream/net）。
-# 默认全开；桌面端当前只用到 `mux`（播放暂时停用），CI 会按 `--features mux`
-# 出产物 —— 注意这个组合**不含 `net`**：桌面只读本地文件，不该为 ureq +
-# rustls + ring 整条 TLS/HTTP 栈买单。其余组合留给其它应用与本地开发。
+# 默认全开；桌面端默认产物用 `video,mux`（启用视频解码/播放 + 合并/转封装），
+# CI 会按 `--features video,mux` 出产物 —— 注意这个组合**不含 `net`**：桌面只读
+# 本地文件，不该为 ureq + rustls + ring 整条 TLS/HTTP 栈买单；也暂不含 `audio`。
+# 其余组合留给其它应用与本地开发。
 [features]
 default = ["audio", "video", "mux", "net"]
-audio = ["dep:me-decode", "me-decode/audio"]
-video = ["dep:me-decode", "me-decode/video", "dep:me-mux"]
+audio = ["dep:me-decode", "me-decode/audio", "me-player?/audio"]
+video = ["dep:me-decode", "me-decode/video", "dep:me-mux", "dep:me-player", "me-player/video"]
 mux = ["dep:me-mux", "me-mux/mux"]
 net = ["me-stream/net"]
 
@@ -29,6 +30,7 @@ me-container = { workspace = true }
 me-stream = { workspace = true }
 # 音视频解码：两个模块都不开时连 crate 都不编。
 me-decode = { workspace = true, optional = true, default-features = false }
+me-player = { workspace = true, optional = true, default-features = false }
 # `convert` 也供解码路径做 Annex-B ↔ AVCC 转换；只有 `mux` 才带上封装器。
 me-mux = { workspace = true, optional = true }
 serde_json = { workspace = true }
