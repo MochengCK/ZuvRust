@@ -1025,7 +1025,6 @@ pub(crate) static DBG_MC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 pub(crate) static DBG_TXB_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static DBG_MARK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// 取走上一次重建的三段毫秒数并清零（诊断用）。
 pub(crate) fn take_replay_dbg() -> (f64, f64, f64) {
     use std::sync::atomic::Ordering;
     (
@@ -2359,6 +2358,14 @@ impl<'a> BlockCtx<'a> {
             let ifs = info.interp_filter;
             let mvs = info.mv;
             let iim = info.interintra_mode;
+            let sk = info.skip as u8;
+            let sm = info.skip_mode as u8;
+            let tx = info.tx_size;
+            let seg = info.segment_id as i8;
+            let ps = [info.palette_size_y, info.palette_size_uv];
+            let pc = [self.palette_colors_y, self.palette_colors_u];
+            let has_palette = ps != [0, 0];
+            let dlf = self.delta_lfs;
             let keep = flags::no_stamp_skip();
             self.grid.stamp(r, c, bsize, move |g, lo, hi| {
                 fill_span(&mut g.y_modes[lo..hi], y);
@@ -2396,6 +2403,18 @@ impl<'a> BlockCtx<'a> {
                     }
                 }
                 fill_span(&mut g.written[lo..hi], true);
+                fill_span(&mut g.is_inters[lo..hi], is_inter as u8);
+                fill_span(&mut g.skip_modes[lo..hi], sm);
+                fill_span(&mut g.skips[lo..hi], sk);
+                fill_span(&mut g.inter_tx_sizes[lo..hi], tx);
+                if keep || seg != 0 {
+                    fill_span(&mut g.seg_ids[lo..hi], seg);
+                }
+                fill_span(&mut g.palette_sizes[lo..hi], ps);
+                if has_palette {
+                    fill_span(&mut g.palette_colors[lo..hi], pc);
+                }
+                fill_span(&mut g.delta_lfs[lo..hi], dlf);
             });
         }
 
@@ -2483,45 +2502,6 @@ impl<'a> BlockCtx<'a> {
                     frame.mark_decoded(plane, r0 as i64, c0 as i64, (pw >> 2).max(1), (ph >> 2).max(1));
                 }
             }
-        }
-
-        // 规范：`decode_block` 结尾的第二段双重循环
-        {
-            let ii = info.is_inter as u8;
-            let sm = info.skip_mode as u8;
-            let sk = info.skip as u8;
-            let tx = info.tx_size;
-            let seg = info.segment_id as i8;
-            let ps = [info.palette_size_y, info.palette_size_uv];
-            // `PaletteColors` 也要按 4×4 铺开：下一块的 `get_palette_cache` 就是
-            // 从这里取"上/左调色板"的（UV 只存 U 分量，与规范一致）。
-            //
-            // ⚠️ **只在真的是调色板块时才写**（`ps != [0,0]`）：这一格 32 字节，
-            // 1080p 一帧 13 万个 4×4 格 ⇒ 无条件写就是 **4.2 MB/帧**的白写，而
-            // 真素材里调色板块几乎为零。安全性：**所有**读它的地方都在
-            // `get_palette_cache` 里，且各自被 `palette_sizes[邻居][plane] > 0` 挡着
-            //（`palette_sizes` 仍然无条件写，所以那道门是准的）。
-            let pc = [self.palette_colors_y, self.palette_colors_u];
-            let has_palette = ps != [0, 0];
-            // `DeltaLF` 的累积值也要按块铺进网格（§7.14.4 去块强度要逐 4×4 读它）
-            let dlf = self.delta_lfs;
-            // `seg_ids` 是 `fill_set(0)` 铺过的 ⇒ 值等于 0（帧初值）时可以跳
-            // （前提同第一段：每格只归一个叶子块）。
-            let keep = flags::no_stamp_skip();
-            self.grid.stamp(r, c, bsize, move |g, lo, hi| {
-                fill_span(&mut g.is_inters[lo..hi], ii);
-                fill_span(&mut g.skip_modes[lo..hi], sm);
-                fill_span(&mut g.skips[lo..hi], sk);
-                fill_span(&mut g.inter_tx_sizes[lo..hi], tx);
-                if keep || seg != 0 {
-                    fill_span(&mut g.seg_ids[lo..hi], seg);
-                }
-                fill_span(&mut g.palette_sizes[lo..hi], ps);
-                if has_palette {
-                    fill_span(&mut g.palette_colors[lo..hi], pc);
-                }
-                fill_span(&mut g.delta_lfs[lo..hi], dlf);
-            });
         }
 
         // row-mt：本块（调色板）的就地重建结束，回到"只记录"模式

@@ -601,6 +601,7 @@ mod x86 {
         let dp = data.as_ptr();
         let op = out.as_mut_ptr();
         let cv: [__m256i; 8] = std::array::from_fn(|t| _mm256_set1_epi16(coef[t]));
+        let cv128: [__m128i; 8] = std::array::from_fn(|t| _mm_set1_epi16(coef[t]));
         let mul = _mm256_set1_epi16(super::horiz_round_mul(round));
         let add = _mm256_set1_epi16(super::horiz_round_add(round));
         let mul128 = _mm_set1_epi16(super::horiz_round_mul(round));
@@ -629,6 +630,13 @@ mod x86 {
                         _mm_storeu_si128(out_row.add(c) as *mut __m128i, s);
                         c += 8;
                     }
+                    while c + 4 <= wu {
+                        let p = row.offset(base + c as isize);
+                        let b = (p as *const u32).read_unaligned();
+                        let s = _mm_slli_epi16::<4>(_mm_cvtepu8_epi16(_mm_cvtsi32_si128(b as i32)));
+                        _mm_storel_epi64(out_row.add(c) as *mut __m128i, s);
+                        c += 4;
+                    }
                     while c < wu {
                         *out_row.add(c) = i16::from(*row.offset(base + c as isize)) << 4;
                         c += 1;
@@ -652,14 +660,26 @@ mod x86 {
                 while c + 8 <= wu {
                     let p = row.offset(base + c as isize - 3);
                     let mut acc = _mm_set1_epi16(super::HORIZ16_BIAS);
-                    for (t, k) in coef.iter().enumerate() {
+                    for (t, cvv) in cv128.iter().enumerate() {
                         let s8 = _mm_loadl_epi64(p.add(t) as *const __m128i);
                         let s = _mm_cvtepu8_epi16(s8);
-                        acc = _mm_add_epi16(acc, _mm_mullo_epi16(s, _mm_set1_epi16(*k)));
+                        acc = _mm_add_epi16(acc, _mm_mullo_epi16(s, *cvv));
                     }
                     let v = _mm_add_epi16(_mm_mulhrs_epi16(acc, mul128), add128);
                     _mm_storeu_si128(out_row.add(c) as *mut __m128i, v);
                     c += 8;
+                }
+                while c + 4 <= wu {
+                    let p = row.offset(base + c as isize - 3);
+                    let mut acc = _mm_set1_epi16(super::HORIZ16_BIAS);
+                    for (t, cvv) in cv128.iter().enumerate() {
+                        let b = (p.add(t) as *const u32).read_unaligned();
+                        let s = _mm_cvtepu8_epi16(_mm_cvtsi32_si128(b as i32));
+                        acc = _mm_add_epi16(acc, _mm_mullo_epi16(s, *cvv));
+                    }
+                    let v = _mm_add_epi16(_mm_mulhrs_epi16(acc, mul128), add128);
+                    _mm_storel_epi64(out_row.add(c) as *mut __m128i, v);
+                    c += 4;
                 }
                 while c < wu {
                     let bc = base + c as isize - 3;
@@ -708,6 +728,17 @@ mod x86 {
             while c + 8 <= wu {
                 mc_horiz8_8bpc(sc, (c + 3) as isize, coef, round, out_row.add(c));
                 c += 8;
+            }
+            while c + 4 <= wu {
+                let p = sc.add(c);
+                let mut acc = _mm_set1_epi16(super::HORIZ16_BIAS);
+                for (t, cvv) in cv128.iter().enumerate() {
+                    let s = _mm_loadl_epi64(p.add(t) as *const __m128i);
+                    acc = _mm_add_epi16(acc, _mm_mullo_epi16(s, *cvv));
+                }
+                let v = _mm_add_epi16(_mm_mulhrs_epi16(acc, mul128), add128);
+                _mm_storel_epi64(out_row.add(c) as *mut __m128i, v);
+                c += 4;
             }
             while c < wu {
                 let mut s = 0i32;
@@ -793,6 +824,57 @@ mod x86 {
         out: *mut i32,
     ) {
         let ip = inter.as_ptr();
+        if *coef == [0, 0, 0, 128, 0, 0, 0, 0] {
+            // 纵向整像素（δ 滤波器）：只有第 3 行参与，直接取该行做取整即可。
+            for r in 0..h {
+                let src = ip.add((r + 3) * wu);
+                let out_row = out.add(r * wu);
+                let mut c = 0usize;
+                while c + 16 <= wu {
+                    let a = _mm256_cvtepi16_epi32(_mm_loadu_si128(
+                        src.add(c) as *const __m128i,
+                    ));
+                    let b = _mm256_cvtepi16_epi32(_mm_loadu_si128(
+                        src.add(c + 8) as *const __m128i,
+                    ));
+                    _mm256_storeu_si256(
+                        out_row.add(c) as *mut __m256i,
+                        rnd(_mm256_slli_epi32::<7>(a), round),
+                    );
+                    _mm256_storeu_si256(
+                        out_row.add(c + 8) as *mut __m256i,
+                        rnd(_mm256_slli_epi32::<7>(b), round),
+                    );
+                    c += 16;
+                }
+                while c + 8 <= wu {
+                    let a = _mm256_cvtepi16_epi32(_mm_loadu_si128(
+                        src.add(c) as *const __m128i,
+                    ));
+                    _mm256_storeu_si256(
+                        out_row.add(c) as *mut __m256i,
+                        rnd(_mm256_slli_epi32::<7>(a), round),
+                    );
+                    c += 8;
+                }
+                while c + 4 <= wu {
+                    let a = _mm_cvtepi16_epi32(_mm_loadl_epi64(
+                        src.add(c) as *const __m128i,
+                    ));
+                    _mm_storeu_si128(
+                        out_row.add(c) as *mut __m128i,
+                        rnd128(_mm_slli_epi32::<7>(a), round),
+                    );
+                    c += 4;
+                }
+                while c < wu {
+                    *out_row.add(c) =
+                        rnd_scalar(128 * i32::from(*ip.add((r + 3) * wu + c)), round);
+                    c += 1;
+                }
+            }
+            return;
+        }
         let c64 = _mm256_set1_epi32(64);
         let _ = c64;
         let pairs: [__m256i; 4] = std::array::from_fn(|j| {
@@ -920,6 +1002,77 @@ mod x86 {
             _mm256_set1_epi32(((coef[2 * j + 1] as u16 as i32) << 16) | (coef[2 * j] as u16 as i32))
         });
         let clamp = |v: __m256i| _mm256_min_epi32(_mm256_max_epi32(v, zero), vmax);
+        if *coef == [0, 0, 0, 128, 0, 0, 0, 0] {
+            // 纵向整像素（δ 滤波器）：只有第 3 行参与，省掉 8 行 madd。
+            let vmax128 = _mm_set1_epi32(max);
+            let zero128 = _mm_setzero_si128();
+            let clamp128 =
+                |v: __m128i| _mm_min_epi32(_mm_max_epi32(v, zero128), vmax128);
+            for r in 0..h {
+                let src = ip.add((r + 3) * wu);
+                let out_row = dst.offset(r as isize * dst_stride);
+                let mut c = 0usize;
+                while c + 16 <= wu {
+                    let a = clamp(rnd(
+                        _mm256_slli_epi32::<7>(_mm256_cvtepi16_epi32(_mm_loadu_si128(
+                            src.add(c) as *const __m128i,
+                        ))),
+                        round,
+                    ));
+                    let b = clamp(rnd(
+                        _mm256_slli_epi32::<7>(_mm256_cvtepi16_epi32(_mm_loadu_si128(
+                            src.add(c + 8) as *const __m128i,
+                        ))),
+                        round,
+                    ));
+                    let packed = _mm_packus_epi32(
+                        _mm256_castsi256_si128(a),
+                        _mm256_extracti128_si256::<1>(a),
+                    );
+                    let packed_hi = _mm_packus_epi32(
+                        _mm256_castsi256_si128(b),
+                        _mm256_extracti128_si256::<1>(b),
+                    );
+                    _mm_storeu_si128(out_row.add(c) as *mut __m128i, packed);
+                    _mm_storeu_si128(out_row.add(c + 8) as *mut __m128i, packed_hi);
+                    c += 16;
+                }
+                while c + 8 <= wu {
+                    let a = clamp(rnd(
+                        _mm256_slli_epi32::<7>(_mm256_cvtepi16_epi32(_mm_loadu_si128(
+                            src.add(c) as *const __m128i,
+                        ))),
+                        round,
+                    ));
+                    let packed = _mm_packus_epi32(
+                        _mm256_castsi256_si128(a),
+                        _mm256_extracti128_si256::<1>(a),
+                    );
+                    _mm_storeu_si128(out_row.add(c) as *mut __m128i, packed);
+                    c += 8;
+                }
+                while c + 4 <= wu {
+                    let a = clamp128(rnd128(
+                        _mm_slli_epi32::<7>(_mm_cvtepi16_epi32(_mm_loadl_epi64(
+                            src.add(c) as *const __m128i,
+                        ))),
+                        round,
+                    ));
+                    _mm_storel_epi64(
+                        out_row.add(c) as *mut __m128i,
+                        _mm_packus_epi32(a, a),
+                    );
+                    c += 4;
+                }
+                while c < wu {
+                    *out_row.add(c) =
+                        rnd_scalar(128 * i32::from(*ip.add((r + 3) * wu + c)), round)
+                            .clamp(0, max) as u16;
+                    c += 1;
+                }
+            }
+            return;
+        }
         for r in 0..h {
             let base = ip.add(r * wu);
             let out_row = dst.offset(r as isize * dst_stride);
@@ -1039,6 +1192,9 @@ mod x86 {
         let pair = |c: &[i16; 8], j: usize| -> __m256i {
             _mm256_set1_epi32(((c[2 * j + 1] as u16 as i32) << 16) | (c[2 * j] as u16 as i32))
         };
+        let delta_filter: [i16; 8] = [0, 0, 0, 128, 0, 0, 0, 0];
+        let a_delta = *fya == delta_filter;
+        let b_delta = *fyb == delta_filter;
         let pa: [__m256i; 4] = std::array::from_fn(|j| pair(fya, j));
         let pb: [__m256i; 4] = std::array::from_fn(|j| pair(fyb, j));
         let pair128 = |c: &[i16; 8], j: usize| -> __m128i {
@@ -1066,21 +1222,44 @@ mod x86 {
             let out_row = dst.offset(r as isize * dst_stride);
             let mut c = 0usize;
             while c + 16 <= wu {
-                let mut alo = _mm256_setzero_si256();
-                let mut ahi = _mm256_setzero_si256();
-                let mut blo = _mm256_setzero_si256();
-                let mut bhi = _mm256_setzero_si256();
-                for (j, (qa, qb)) in pa.iter().zip(pb.iter()).enumerate() {
-                    let t = 2 * j;
-                    let a0 = _mm256_loadu_si256(ba.add(t * wu + c) as *const __m256i);
-                    let a1 = _mm256_loadu_si256(ba.add((t + 1) * wu + c) as *const __m256i);
-                    alo = _mm256_add_epi32(alo, _mm256_madd_epi16(_mm256_unpacklo_epi16(a0, a1), *qa));
-                    ahi = _mm256_add_epi32(ahi, _mm256_madd_epi16(_mm256_unpackhi_epi16(a0, a1), *qa));
-                    let b0 = _mm256_loadu_si256(bb.add(t * wu + c) as *const __m256i);
-                    let b1 = _mm256_loadu_si256(bb.add((t + 1) * wu + c) as *const __m256i);
-                    blo = _mm256_add_epi32(blo, _mm256_madd_epi16(_mm256_unpacklo_epi16(b0, b1), *qb));
-                    bhi = _mm256_add_epi32(bhi, _mm256_madd_epi16(_mm256_unpackhi_epi16(b0, b1), *qb));
-                }
+                let (alo, ahi) = if a_delta {
+                    let v = _mm256_loadu_si256(ba.add(3 * wu + c) as *const __m256i);
+                    let l128 = _mm256_castsi256_si128(v);
+                    let h128 = _mm256_extracti128_si256::<1>(v);
+                    let l = _mm256_slli_epi32::<7>(_mm256_cvtepi16_epi32(_mm_unpacklo_epi64(l128, h128)));
+                    let h = _mm256_slli_epi32::<7>(_mm256_cvtepi16_epi32(_mm_unpackhi_epi64(l128, h128)));
+                    (l, h)
+                } else {
+                    let mut alo = _mm256_setzero_si256();
+                    let mut ahi = _mm256_setzero_si256();
+                    for (j, qa) in pa.iter().enumerate() {
+                        let t = 2 * j;
+                        let a0 = _mm256_loadu_si256(ba.add(t * wu + c) as *const __m256i);
+                        let a1 = _mm256_loadu_si256(ba.add((t + 1) * wu + c) as *const __m256i);
+                        alo = _mm256_add_epi32(alo, _mm256_madd_epi16(_mm256_unpacklo_epi16(a0, a1), *qa));
+                        ahi = _mm256_add_epi32(ahi, _mm256_madd_epi16(_mm256_unpackhi_epi16(a0, a1), *qa));
+                    }
+                    (alo, ahi)
+                };
+                let (blo, bhi) = if b_delta {
+                    let v = _mm256_loadu_si256(bb.add(3 * wu + c) as *const __m256i);
+                    let l128 = _mm256_castsi256_si128(v);
+                    let h128 = _mm256_extracti128_si256::<1>(v);
+                    let l = _mm256_slli_epi32::<7>(_mm256_cvtepi16_epi32(_mm_unpacklo_epi64(l128, h128)));
+                    let h = _mm256_slli_epi32::<7>(_mm256_cvtepi16_epi32(_mm_unpackhi_epi64(l128, h128)));
+                    (l, h)
+                } else {
+                    let mut blo = _mm256_setzero_si256();
+                    let mut bhi = _mm256_setzero_si256();
+                    for (j, qb) in pb.iter().enumerate() {
+                        let t = 2 * j;
+                        let b0 = _mm256_loadu_si256(bb.add(t * wu + c) as *const __m256i);
+                        let b1 = _mm256_loadu_si256(bb.add((t + 1) * wu + c) as *const __m256i);
+                        blo = _mm256_add_epi32(blo, _mm256_madd_epi16(_mm256_unpacklo_epi16(b0, b1), *qb));
+                        bhi = _mm256_add_epi32(bhi, _mm256_madd_epi16(_mm256_unpackhi_epi16(b0, b1), *qb));
+                    }
+                    (blo, bhi)
+                };
                 let lo = mix(alo, blo);
                 let hi = mix(ahi, bhi);
                 let v0 = _mm256_permute2x128_si256::<0x20>(lo, hi);
@@ -1090,47 +1269,91 @@ mod x86 {
                 c += 16;
             }
             while c + 8 <= wu {
-                let mut alo = _mm_setzero_si128();
-                let mut ahi = _mm_setzero_si128();
-                let mut blo = _mm_setzero_si128();
-                let mut bhi = _mm_setzero_si128();
-                for (j, (qa, qb)) in pa128.iter().zip(pb128.iter()).enumerate() {
-                    let t = 2 * j;
-                    let a0 = _mm_loadu_si128(ba.add(t * wu + c) as *const __m128i);
-                    let a1 = _mm_loadu_si128(ba.add((t + 1) * wu + c) as *const __m128i);
-                    alo = _mm_add_epi32(alo, _mm_madd_epi16(_mm_unpacklo_epi16(a0, a1), *qa));
-                    ahi = _mm_add_epi32(ahi, _mm_madd_epi16(_mm_unpackhi_epi16(a0, a1), *qa));
-                    let b0 = _mm_loadu_si128(bb.add(t * wu + c) as *const __m128i);
-                    let b1 = _mm_loadu_si128(bb.add((t + 1) * wu + c) as *const __m128i);
-                    blo = _mm_add_epi32(blo, _mm_madd_epi16(_mm_unpacklo_epi16(b0, b1), *qb));
-                    bhi = _mm_add_epi32(bhi, _mm_madd_epi16(_mm_unpackhi_epi16(b0, b1), *qb));
-                }
+                let (alo, ahi) = if a_delta {
+                    let v = _mm_loadu_si128(ba.add(3 * wu + c) as *const __m128i);
+                    let l = _mm_slli_epi32::<7>(_mm_cvtepi16_epi32(v));
+                    let h = _mm_slli_epi32::<7>(_mm_cvtepi16_epi32(_mm_srli_si128::<8>(v)));
+                    (l, h)
+                } else {
+                    let mut alo = _mm_setzero_si128();
+                    let mut ahi = _mm_setzero_si128();
+                    for (j, qa) in pa128.iter().enumerate() {
+                        let t = 2 * j;
+                        let a0 = _mm_loadu_si128(ba.add(t * wu + c) as *const __m128i);
+                        let a1 = _mm_loadu_si128(ba.add((t + 1) * wu + c) as *const __m128i);
+                        alo = _mm_add_epi32(alo, _mm_madd_epi16(_mm_unpacklo_epi16(a0, a1), *qa));
+                        ahi = _mm_add_epi32(ahi, _mm_madd_epi16(_mm_unpackhi_epi16(a0, a1), *qa));
+                    }
+                    (alo, ahi)
+                };
+                let (blo, bhi) = if b_delta {
+                    let v = _mm_loadu_si128(bb.add(3 * wu + c) as *const __m128i);
+                    let l = _mm_slli_epi32::<7>(_mm_cvtepi16_epi32(v));
+                    let h = _mm_slli_epi32::<7>(_mm_cvtepi16_epi32(_mm_srli_si128::<8>(v)));
+                    (l, h)
+                } else {
+                    let mut blo = _mm_setzero_si128();
+                    let mut bhi = _mm_setzero_si128();
+                    for (j, qb) in pb128.iter().enumerate() {
+                        let t = 2 * j;
+                        let b0 = _mm_loadu_si128(bb.add(t * wu + c) as *const __m128i);
+                        let b1 = _mm_loadu_si128(bb.add((t + 1) * wu + c) as *const __m128i);
+                        blo = _mm_add_epi32(blo, _mm_madd_epi16(_mm_unpacklo_epi16(b0, b1), *qb));
+                        bhi = _mm_add_epi32(bhi, _mm_madd_epi16(_mm_unpackhi_epi16(b0, b1), *qb));
+                    }
+                    (blo, bhi)
+                };
                 let lo = mix128(alo, blo);
                 let hi = mix128(ahi, bhi);
                 _mm_storeu_si128(out_row.add(c) as *mut __m128i, _mm_packus_epi32(lo, hi));
                 c += 8;
             }
             while c + 4 <= wu {
-                let mut aa = _mm_setzero_si128();
-                let mut ab = _mm_setzero_si128();
-                for (j, (qa, qb)) in pa128.iter().zip(pb128.iter()).enumerate() {
-                    let t = 2 * j;
-                    let a0 = _mm_loadl_epi64(ba.add(t * wu + c) as *const __m128i);
-                    let a1 = _mm_loadl_epi64(ba.add((t + 1) * wu + c) as *const __m128i);
-                    aa = _mm_add_epi32(aa, _mm_madd_epi16(_mm_unpacklo_epi16(a0, a1), *qa));
-                    let b0 = _mm_loadl_epi64(bb.add(t * wu + c) as *const __m128i);
-                    let b1 = _mm_loadl_epi64(bb.add((t + 1) * wu + c) as *const __m128i);
-                    ab = _mm_add_epi32(ab, _mm_madd_epi16(_mm_unpacklo_epi16(b0, b1), *qb));
-                }
+                let aa = if a_delta {
+                    let v = _mm_loadl_epi64(ba.add(3 * wu + c) as *const __m128i);
+                    _mm_slli_epi32::<7>(_mm_cvtepi16_epi32(v))
+                } else {
+                    let mut aa = _mm_setzero_si128();
+                    for (j, qa) in pa128.iter().enumerate() {
+                        let t = 2 * j;
+                        let a0 = _mm_loadl_epi64(ba.add(t * wu + c) as *const __m128i);
+                        let a1 = _mm_loadl_epi64(ba.add((t + 1) * wu + c) as *const __m128i);
+                        aa = _mm_add_epi32(aa, _mm_madd_epi16(_mm_unpacklo_epi16(a0, a1), *qa));
+                    }
+                    aa
+                };
+                let ab = if b_delta {
+                    let v = _mm_loadl_epi64(bb.add(3 * wu + c) as *const __m128i);
+                    _mm_slli_epi32::<7>(_mm_cvtepi16_epi32(v))
+                } else {
+                    let mut ab = _mm_setzero_si128();
+                    for (j, qb) in pb128.iter().enumerate() {
+                        let t = 2 * j;
+                        let b0 = _mm_loadl_epi64(bb.add(t * wu + c) as *const __m128i);
+                        let b1 = _mm_loadl_epi64(bb.add((t + 1) * wu + c) as *const __m128i);
+                        ab = _mm_add_epi32(ab, _mm_madd_epi16(_mm_unpacklo_epi16(b0, b1), *qb));
+                    }
+                    ab
+                };
                 let v = mix128(aa, ab);
                 _mm_storel_epi64(out_row.add(c) as *mut __m128i, _mm_packus_epi32(v, v));
                 c += 4;
             }
             while c < wu {
                 let (mut sa, mut sb) = (0i32, 0i32);
-                for t in 0..8usize {
-                    sa += fya[t] as i32 * i32::from(*ap.add((r + t) * wu + c));
-                    sb += fyb[t] as i32 * i32::from(*bp.add((r + t) * wu + c));
+                if a_delta {
+                    sa = 128 * i32::from(*ap.add((r + 3) * wu + c));
+                } else {
+                    for t in 0..8usize {
+                        sa += fya[t] as i32 * i32::from(*ap.add((r + t) * wu + c));
+                    }
+                }
+                if b_delta {
+                    sb = 128 * i32::from(*bp.add((r + 3) * wu + c));
+                } else {
+                    for t in 0..8usize {
+                        sb += fyb[t] as i32 * i32::from(*bp.add((r + t) * wu + c));
+                    }
                 }
                 let v = (rnd_scalar(sa, round) + rnd_scalar(sb, round) + (1 << (blend_shift - 1)))
                     >> blend_shift;
@@ -6585,6 +6808,484 @@ unsafe fn vt_adst_output_permute<const I32: bool>(v: &mut [__m256i], n: u32) {
     }
 
 
+    /// [`wiener_horiz_rows`] 的 u8 源版本：从 `u8` 平面读 7 抽头，输出同样的 i32 中间量。
+    ///
+    /// # Safety
+    /// 同 [`wiener_horiz_rows`]（各行为 `u8` 平面指针）。
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn wiener_horiz_rows_u8(
+        rows_ptr: &[*const u8],
+        offs: &[usize],
+        nrows: usize,
+        col0: isize,
+        w: usize,
+        coef: &[i32; 7],
+        round: u32,
+        lo: i32,
+        hi: i32,
+        interm: &mut [i32],
+    ) {
+        let cv: [__m256i; 7] = std::array::from_fn(|t| _mm256_set1_epi32(coef[t]));
+        let lo_v = _mm256_set1_epi32(lo);
+        let hi_v = _mm256_set1_epi32(hi);
+        let ip = interm.as_mut_ptr();
+        for r in 0..nrows {
+            let row = (*rows_ptr.get_unchecked(r)).add(*offs.get_unchecked(r));
+            let out_row = ip.add(r * w);
+            let mut c = 0usize;
+            while c < w {
+                let group = if c + 8 <= w { c } else { w - 8 };
+                let p = row.offset(col0 + group as isize);
+                let mut acc = _mm256_setzero_si256();
+                for (t, cvv) in cv.iter().enumerate() {
+                    let s = _mm256_cvtepu8_epi32(_mm_loadl_epi64(p.add(t) as *const __m128i));
+                    acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(s, *cvv));
+                }
+                let v = rnd(acc, round);
+                let v = _mm256_min_epi32(_mm256_max_epi32(v, lo_v), hi_v);
+                _mm256_storeu_si256(out_row.add(group) as *mut __m256i, v);
+                c = group + 8;
+            }
+        }
+    }
+
+    /// [`sgr_final_8`] 的 u8 `u` 源版本。
+    ///
+    /// # Safety
+    /// 同 [`sgr_final_8`]（`u` 指向 `u8` 平面）。
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn sgr_final_8_u8(
+        a_buf: &[i32],
+        b_buf: &[i32],
+        aw: usize,
+        base: usize,
+        wts: &[[i32; 3]; 3],
+        u: *const u8,
+        shift: u32,
+        out: &mut [i32],
+    ) {
+        let mut va = _mm256_setzero_si256();
+        let mut vb = _mm256_setzero_si256();
+        for (dyi, wrow) in wts.iter().enumerate() {
+            for (dxi, &cw) in wrow.iter().enumerate() {
+                if cw == 0 {
+                    continue;
+                }
+                let c = _mm256_set1_epi32(cw);
+                let idx = base + dyi * aw + dxi;
+                let ra = _mm256_loadu_si256(a_buf.as_ptr().add(idx) as *const __m256i);
+                let rb = _mm256_loadu_si256(b_buf.as_ptr().add(idx) as *const __m256i);
+                va = _mm256_add_epi32(va, _mm256_mullo_epi32(ra, c));
+                vb = _mm256_add_epi32(vb, _mm256_mullo_epi32(rb, c));
+            }
+        }
+        let uv = _mm256_cvtepu8_epi32(_mm_loadl_epi64(u as *const __m128i));
+        let v = _mm256_add_epi32(_mm256_mullo_epi32(va, uv), vb);
+        let v = _mm256_srav_epi32(
+            _mm256_add_epi32(v, _mm256_set1_epi32(1 << (shift - 1))),
+            _mm256_set1_epi32(shift as i32),
+        );
+        _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, v);
+    }
+
+    /// [`sgr_final_8_pat`] 的 u8 `u` 源版本。
+    ///
+    /// # Safety
+    /// 同 [`sgr_final_8_pat`]（`u` 指向 `u8` 平面）。
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn sgr_final_8_pat_u8<const PAT: u8, const SHIFT: i32>(
+        a_buf: &[i32],
+        b_buf: &[i32],
+        aw: usize,
+        base: usize,
+        u: *const u8,
+        out: &mut [i32],
+    ) {
+        #[inline(always)]
+        unsafe fn ld(buf: &[i32], idx: usize) -> __m256i {
+            _mm256_loadu_si256(buf.as_ptr().add(idx) as *const __m256i)
+        }
+        #[inline(always)]
+        unsafe fn wsum<const PAT: u8>(buf: &[i32], base: usize, aw: usize) -> __m256i {
+            match PAT {
+                1 => {
+                    let r0 = ld(buf, base + aw);
+                    let r1 = ld(buf, base + aw + 1);
+                    let r2 = ld(buf, base + aw + 2);
+                    let s = _mm256_add_epi32(_mm256_add_epi32(r0, r1), r2);
+                    _mm256_add_epi32(_mm256_add_epi32(s, _mm256_slli_epi32::<2>(s)), r1)
+                }
+                0 => {
+                    let x0 = ld(buf, base);
+                    let x1 = ld(buf, base + 1);
+                    let x2 = ld(buf, base + 2);
+                    let y0 = ld(buf, base + 2 * aw);
+                    let y1 = ld(buf, base + 2 * aw + 1);
+                    let y2 = ld(buf, base + 2 * aw + 2);
+                    let s = _mm256_add_epi32(
+                        _mm256_add_epi32(_mm256_add_epi32(x0, x1), _mm256_add_epi32(x2, y0)),
+                        _mm256_add_epi32(y1, y2),
+                    );
+                    let m = _mm256_add_epi32(x1, y1);
+                    _mm256_add_epi32(_mm256_add_epi32(s, _mm256_slli_epi32::<2>(s)), m)
+                }
+                _ => {
+                    let r00 = ld(buf, base);
+                    let r01 = ld(buf, base + 1);
+                    let r02 = ld(buf, base + 2);
+                    let r10 = ld(buf, base + aw);
+                    let r11 = ld(buf, base + aw + 1);
+                    let r12 = ld(buf, base + aw + 2);
+                    let r20 = ld(buf, base + 2 * aw);
+                    let r21 = ld(buf, base + 2 * aw + 1);
+                    let r22 = ld(buf, base + 2 * aw + 2);
+                    let s = _mm256_add_epi32(
+                        _mm256_add_epi32(
+                            _mm256_add_epi32(_mm256_add_epi32(r00, r01), _mm256_add_epi32(r02, r10)),
+                            _mm256_add_epi32(_mm256_add_epi32(r11, r12), _mm256_add_epi32(r20, r21)),
+                        ),
+                        r22,
+                    );
+                    let c = _mm256_add_epi32(
+                        _mm256_add_epi32(r00, r02),
+                        _mm256_add_epi32(r20, r22),
+                    );
+                    _mm256_sub_epi32(_mm256_slli_epi32::<2>(s), c)
+                }
+            }
+        }
+        let va = wsum::<PAT>(a_buf, base, aw);
+        let vb = wsum::<PAT>(b_buf, base, aw);
+        let uv = _mm256_cvtepu8_epi32(_mm_loadl_epi64(u as *const __m128i));
+        let v = _mm256_add_epi32(_mm256_mullo_epi32(va, uv), vb);
+        let v = _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(
+            v,
+            _mm256_set1_epi32(1 << (SHIFT - 1)),
+        ));
+        _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, v);
+    }
+
+    /// [`sgr_cols_update8`] 的 u8 行版本。
+    ///
+    /// # Safety
+    /// 同 [`sgr_cols_update8`]（各行指针为 `u8` 平面）。
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn sgr_cols_update8_u8(
+        add_row: *const u8,
+        sub_row: *const u8,
+        cs: *mut i32,
+        cs2: *mut i32,
+        cols: usize,
+    ) {
+        let has_sub = !sub_row.is_null();
+        let mut k = 0usize;
+        while k + 8 <= cols {
+            let a = _mm256_cvtepu8_epi32(_mm_loadl_epi64(add_row.add(k) as *const __m128i));
+            let ca = _mm256_loadu_si256(cs.add(k) as *const __m256i);
+            let c2a = _mm256_loadu_si256(cs2.add(k) as *const __m256i);
+            let (da, d2a) = if has_sub {
+                let s = _mm256_cvtepu8_epi32(_mm_loadl_epi64(sub_row.add(k) as *const __m128i));
+                (
+                    _mm256_sub_epi32(a, s),
+                    _mm256_sub_epi32(_mm256_mullo_epi32(a, a), _mm256_mullo_epi32(s, s)),
+                )
+            } else {
+                (a, _mm256_mullo_epi32(a, a))
+            };
+            _mm256_storeu_si256(cs.add(k) as *mut __m256i, _mm256_add_epi32(ca, da));
+            _mm256_storeu_si256(cs2.add(k) as *mut __m256i, _mm256_add_epi32(c2a, d2a));
+            k += 8;
+        }
+        while k < cols {
+            let a = *add_row.add(k) as i32;
+            if has_sub {
+                let s = *sub_row.add(k) as i32;
+                *cs.add(k) += a - s;
+                *cs2.add(k) += a * a - s * s;
+            } else {
+                *cs.add(k) += a;
+                *cs2.add(k) += a * a;
+            }
+            k += 1;
+        }
+    }
+
+    /// [`sgr_proj_row8`] 的 u8 源版本。
+    ///
+    /// # Safety
+    /// 同 [`sgr_proj_row8`]（`u` 指向 `u8` 平面）。
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn sgr_proj_row8_u8<const F0: bool, const F1: bool>(
+        u: *const u8,
+        f0: *const i32,
+        f1: *const i32,
+        out: *mut i16,
+        n: usize,
+        w0: i32,
+        w1: i32,
+        w2: i32,
+        shift: u32,
+        max: i32,
+    ) {
+        use std::arch::x86_64::*;
+        let vw0 = _mm256_set1_epi32(w0);
+        let vw1 = _mm256_set1_epi32(w1);
+        let vw2 = _mm256_set1_epi32(w2);
+        let rnd = _mm256_set1_epi32(1 << (shift - 1));
+        let cnt = _mm_cvtsi32_si128(shift as i32);
+        let zero = _mm256_setzero_si256();
+        let vmax = _mm256_set1_epi32(max);
+        let mut j = 0usize;
+        while j + 8 <= n {
+            let uv = _mm256_slli_epi32::<4>(
+                _mm256_cvtepu8_epi32(_mm_loadl_epi64(u.add(j) as *const __m128i)),
+            );
+            let a = if F0 {
+                _mm256_loadu_si256(f0.add(j) as *const __m256i)
+            } else {
+                uv
+            };
+            let b = if F1 {
+                _mm256_loadu_si256(f1.add(j) as *const __m256i)
+            } else {
+                uv
+            };
+            let v = _mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_mullo_epi32(vw1, uv),
+                    _mm256_mullo_epi32(vw0, a),
+                ),
+                _mm256_mullo_epi32(vw2, b),
+            );
+            let s = _mm256_sra_epi32(_mm256_add_epi32(v, rnd), cnt);
+            let s = _mm256_min_epi32(_mm256_max_epi32(s, zero), vmax);
+            let q = _mm256_packus_epi32(s, s);
+            let q = _mm_unpacklo_epi64(
+                _mm256_castsi256_si128(q),
+                _mm256_extracti128_si256::<1>(q),
+            );
+            _mm_storeu_si128(out.add(j) as *mut __m128i, q);
+            j += 8;
+        }
+        while j < n {
+            let uv = i32::from(*u.add(j)) << 4;
+            let a = if F0 { *f0.add(j) } else { uv };
+            let b = if F1 { *f1.add(j) } else { uv };
+            let v = w1 * uv + w0 * a + w2 * b;
+            *out.add(j) = ((v + (1 << (shift - 1))) >> shift).clamp(0, max) as i16;
+            j += 1;
+        }
+    }
+
+    /// **DIFFWTD 复合、两路参考都是整像素（8bit、u8 源）的直接融合**：
+    /// 从两块参考平面读像素，现算 luma 掩码写入 `mask`，同时按
+    /// `(m*a + (64-m)*b + 32) >> 6` 写出 u16 预测平面。
+    ///
+    /// 与通用路径（两路 MC 各写一份 i32 `16·src` 暂存 → 再读两路算掩码 →
+    /// 再读掩码+两路混合）逐字节等价，但省掉三次整块 i32 读写。
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn diffwtd_int_luma_u8(
+        a: &[u8],
+        a_stride: usize,
+        a_x0: i64,
+        a_y0: i64,
+        b: &[u8],
+        b_stride: usize,
+        b_x0: i64,
+        b_y0: i64,
+        last_x: i64,
+        last_y: i64,
+        wu: usize,
+        hu: usize,
+        mask_type: u8,
+        mask: *mut i32,
+        dst: *mut u16,
+        dst_stride: isize,
+        dx: usize,
+        dy: usize,
+    ) {
+        let ap = a.as_ptr();
+        let bp = b.as_ptr();
+        let invert = mask_type != 0;
+        let a_int = a_x0 >= 0
+            && a_y0 >= 0
+            && a_x0 + wu as i64 - 1 <= last_x
+            && a_y0 + hu as i64 - 1 <= last_y;
+        let b_int = b_x0 >= 0
+            && b_y0 >= 0
+            && b_x0 + wu as i64 - 1 <= last_x
+            && b_y0 + hu as i64 - 1 <= last_y;
+        if a_int && b_int {
+            let c38 = _mm256_set1_epi16(38);
+            let c64 = _mm256_set1_epi16(64);
+            let c32 = _mm256_set1_epi16(32);
+            let z = _mm256_setzero_si256();
+            for r in 0..hu {
+                let ra = ap.add((a_y0 as usize + r) * a_stride).offset(a_x0 as isize);
+                let rb = bp.add((b_y0 as usize + r) * b_stride).offset(b_x0 as isize);
+                let mrow = mask.add(r * wu);
+                let out_row = dst.add((dy + r) * dst_stride as usize + dx);
+                let mut c = 0usize;
+                while c + 16 <= wu {
+                    let va = _mm256_cvtepu8_epi16(_mm_loadu_si128(ra.add(c) as *const __m128i));
+                    let vb = _mm256_cvtepu8_epi16(_mm_loadu_si128(rb.add(c) as *const __m128i));
+                    let diff = _mm256_abs_epi16(_mm256_sub_epi16(va, vb));
+                    let mut m = _mm256_min_epi16(
+                        _mm256_max_epi16(_mm256_add_epi16(_mm256_srli_epi16::<4>(diff), c38), z),
+                        c64,
+                    );
+                    if invert {
+                        m = _mm256_sub_epi16(c64, m);
+                    }
+                    let lo = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(m));
+                    let hi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(m));
+                    _mm256_storeu_si256(mrow.add(c) as *mut __m256i, lo);
+                    _mm256_storeu_si256(mrow.add(c + 8) as *mut __m256i, hi);
+                    let inv = _mm256_sub_epi16(c64, m);
+                    let s = _mm256_add_epi16(
+                        _mm256_add_epi16(
+                            _mm256_mullo_epi16(m, va),
+                            _mm256_mullo_epi16(inv, vb),
+                        ),
+                        c32,
+                    );
+                    let out = _mm256_srli_epi16::<6>(s);
+                    _mm256_storeu_si256(out_row.add(c) as *mut __m256i, out);
+                    c += 16;
+                }
+                while c + 8 <= wu {
+                    let va = _mm_cvtepu8_epi16(_mm_loadl_epi64(ra.add(c) as *const __m128i));
+                    let vb = _mm_cvtepu8_epi16(_mm_loadl_epi64(rb.add(c) as *const __m128i));
+                    let diff = _mm_abs_epi16(_mm_sub_epi16(va, vb));
+                    let mut m = _mm_min_epi16(
+                        _mm_max_epi16(
+                            _mm_add_epi16(_mm_srli_epi16::<4>(diff), _mm_set1_epi16(38)),
+                            _mm_setzero_si128(),
+                        ),
+                        _mm_set1_epi16(64),
+                    );
+                    if invert {
+                        m = _mm_sub_epi16(_mm_set1_epi16(64), m);
+                    }
+                    _mm256_storeu_si256(
+                        mrow.add(c) as *mut __m256i,
+                        _mm256_cvtepu16_epi32(m),
+                    );
+                    let inv = _mm_sub_epi16(_mm_set1_epi16(64), m);
+                    let s = _mm_add_epi16(
+                        _mm_add_epi16(
+                            _mm_mullo_epi16(m, va),
+                            _mm_mullo_epi16(inv, vb),
+                        ),
+                        _mm_set1_epi16(32),
+                    );
+                    let out = _mm_srli_epi16::<6>(s);
+                    _mm_storeu_si128(out_row.add(c) as *mut __m128i, out);
+                    c += 8;
+                }
+                while c < wu {
+                    let av = u16::from(*ra.add(c));
+                    let bv = u16::from(*rb.add(c));
+                    let diff = av.abs_diff(bv);
+                    let mut m = (38 + (diff >> 4)).min(64) as u16;
+                    if invert {
+                        m = 64 - m;
+                    }
+                    *mrow.add(c) = i32::from(m);
+                    *out_row.add(c) = ((m * av + (64 - m) * bv + 32) >> 6) as u16;
+                    c += 1;
+                }
+            }
+        } else {
+            for r in 0..hu {
+                let ay = (a_y0 + r as i64).clamp(0, last_y) as usize;
+                let by = (b_y0 + r as i64).clamp(0, last_y) as usize;
+                let ra = ap.add(ay * a_stride);
+                let rb = bp.add(by * b_stride);
+                let mrow = mask.add(r * wu);
+                let out_row = dst.add((dy + r) * dst_stride as usize + dx);
+                for c in 0..wu {
+                    let ax = (a_x0 + c as i64).clamp(0, last_x) as usize;
+                    let bx = (b_x0 + c as i64).clamp(0, last_x) as usize;
+                    let av = u16::from(*ra.add(ax));
+                    let bv = u16::from(*rb.add(bx));
+                    let diff = av.abs_diff(bv);
+                    let mut m = (38 + (diff >> 4)).min(64) as u16;
+                    if invert {
+                        m = 64 - m;
+                    }
+                    *mrow.add(c) = i32::from(m);
+                    *out_row.add(c) = ((m * av + (64 - m) * bv + 32) >> 6) as u16;
+                }
+            }
+        }
+    }
+
+    /// DIFFWTD 色度融合：复用 luma 分辨率掩码（按 subsampling 折算），从两块 u8
+    /// 参考平面直接混合到 u16 目标平面。标量实现（色度像素只有亮度的 1/4）。
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn diffwtd_int_chroma_u8(
+        a: &[u8],
+        a_stride: usize,
+        a_x0: i64,
+        a_y0: i64,
+        b: &[u8],
+        b_stride: usize,
+        b_x0: i64,
+        b_y0: i64,
+        last_x: i64,
+        last_y: i64,
+        wu: usize,
+        hu: usize,
+        sub_x: u8,
+        sub_y: u8,
+        mask: *const i32,
+        lw: usize,
+        dst: *mut u16,
+        dst_stride: isize,
+        dx: usize,
+        dy: usize,
+    ) {
+        let ap = a.as_ptr();
+        let bp = b.as_ptr();
+        for r in 0..hu {
+            let ay = (a_y0 + r as i64).clamp(0, last_y) as usize;
+            let by = (b_y0 + r as i64).clamp(0, last_y) as usize;
+            let ra = ap.add(ay * a_stride);
+            let rb = bp.add(by * b_stride);
+            let out_row = dst.add((dy + r) * dst_stride as usize + dx);
+            for c in 0..wu {
+                let m: i32 = if sub_x == 0 && sub_y == 0 {
+                    *mask.add(r * lw + c)
+                } else if sub_x == 1 && sub_y == 0 {
+                    let base = r * lw + c * 2;
+                    (*mask.add(base) + *mask.add(base + 1) + 1) >> 1
+                } else if sub_x == 0 && sub_y == 1 {
+                    let base = r * 2 * lw + c;
+                    (*mask.add(base) + *mask.add(base + lw) + 1) >> 1
+                } else {
+                    let base = r * 2 * lw + c * 2;
+                    (*mask.add(base)
+                        + *mask.add(base + 1)
+                        + *mask.add(base + lw)
+                        + *mask.add(base + lw + 1)
+                        + 2)
+                        >> 2
+                };
+                let ax = (a_x0 + c as i64).clamp(0, last_x) as usize;
+                let bx = (b_x0 + c as i64).clamp(0, last_x) as usize;
+                let av = i32::from(*ra.add(ax));
+                let bv = i32::from(*rb.add(bx));
+                let v = ((m * av + (64 - m) * bv + 32) >> 6).clamp(0, 255);
+                *out_row.add(c) = v as u16;
+            }
+        }
+    }
 }
 
 // 这份重导出是**给单测/微基准留的入口**：`inter.rs` 的 `block_inter_prediction`
@@ -6606,13 +7307,16 @@ pub(crate) use x86::{
     mc_shift8, mc_shift_row, mc_shift_rows, mc_shift_rows_u8, mc_vert8,
     mc_vert_rows_8bpc, mc_vert_rows_u16, comp_avg_rows, mc_vert2_avg_u16, add_residual_u16,
     deblock_edge8_h, add_residual_u16_rev, dequantize_8,
-    sgr_ab_8, sgr_a2_vec, sgr_cols_update8, sgr_final_8, sgr_final_8_pat, sgr_prefix8,
+    sgr_ab_8, sgr_a2_vec, sgr_cols_update8, sgr_cols_update8_u8, sgr_final_8, sgr_final_8_u8,
+    sgr_final_8_pat, sgr_final_8_pat_u8, sgr_prefix8,
     store_row_clamped,
-    wiener_horiz_rows,
+    wiener_horiz_rows, wiener_horiz_rows_u8,
     wiener_vert_row,
     intra_smooth_row, cdef_direction_avx2_x2, copy_rect_u16, copy_rect_u8_to_u16,
     narrow_u16_to_u8, widen_u8_to_u16, comp_avg_rows_u8, add_const_plane, sgr_proj_row8,
+    sgr_proj_row8_u8,
     narrow_u16_u8_rows, interleave_uv_row_u8, copy_rows_u8, interleave_uv_420_u8,
+    diffwtd_int_luma_u8, diffwtd_int_chroma_u8,
 };
 
 /// 非 x86_64：没有 AVX2 内核，`avx2_available()` 恒为 false ⇒ 这两个入口
@@ -7067,6 +7771,30 @@ pub(crate) unsafe fn inv_txfm_cols_i32(
 // ⚠️ 新增桩时必须逐个确认调用点确实带那道门：桩是**空实现**，一旦被真的调用，
 // 结果是"画面悄悄错一点点"，比编译不过危险得多。
 
+/// 非 x86_64 的 DIFFWTD 融合桩，见 [`diffwtd_int_luma_u8`]。
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn diffwtd_int_luma_u8(
+    _a: &[u8], _a_stride: usize, _a_x0: i64, _a_y0: i64,
+    _b: &[u8], _b_stride: usize, _b_x0: i64, _b_y0: i64,
+    _last_x: i64, _last_y: i64, _wu: usize, _hu: usize,
+    _mask_type: u8, _mask: *mut i32, _dst: *mut u16, _dst_stride: isize,
+    _dx: usize, _dy: usize,
+) {
+}
+
+/// 非 x86_64 的 DIFFWTD 色度融合桩，见 [`diffwtd_int_chroma_u8`]。
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn diffwtd_int_chroma_u8(
+    _a: &[u8], _a_stride: usize, _a_x0: i64, _a_y0: i64,
+    _b: &[u8], _b_stride: usize, _b_x0: i64, _b_y0: i64,
+    _last_x: i64, _last_y: i64, _wu: usize, _hu: usize,
+    _sub_x: u8, _sub_y: u8, _mask: *const i32, _lw: usize,
+    _dst: *mut u16, _dst_stride: isize, _dx: usize, _dy: usize,
+) {
+}
+
 /// 非 x86_64：见 [`mc_horiz_rows_8bpc_u8`]。
 #[cfg(not(target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
@@ -7412,6 +8140,79 @@ pub(crate) unsafe fn mc_horiz8(
     _coef: &[i16; 8],
     _round: u32,
     _out: &mut [i16],
+) {
+}
+
+
+/// 非 x86_64 的 [`wiener_horiz_rows_u8`] 桩。
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn wiener_horiz_rows_u8(
+    _rows_ptr: &[*const u8],
+    _offs: &[usize],
+    _nrows: usize,
+    _col0: isize,
+    _w: usize,
+    _coef: &[i32; 7],
+    _round: u32,
+    _lo: i32,
+    _hi: i32,
+    _interm: &mut [i32],
+) {
+}
+
+/// 非 x86_64 的 [`sgr_final_8_u8`] 桩。
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn sgr_final_8_u8(
+    _a_buf: &[i32],
+    _b_buf: &[i32],
+    _aw: usize,
+    _base: usize,
+    _wts: &[[i32; 3]; 3],
+    _u: *const u8,
+    _shift: u32,
+    _out: &mut [i32],
+) {
+}
+
+/// 非 x86_64 的 [`sgr_final_8_pat_u8`] 桩。
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) unsafe fn sgr_final_8_pat_u8<const PAT: u8, const SHIFT: i32>(
+    _a_buf: &[i32],
+    _b_buf: &[i32],
+    _aw: usize,
+    _base: usize,
+    _u: *const u8,
+    _out: &mut [i32],
+) {
+}
+
+/// 非 x86_64 的 [`sgr_cols_update8_u8`] 桩。
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) unsafe fn sgr_cols_update8_u8(
+    _add_row: *const u8,
+    _sub_row: *const u8,
+    _cs: *mut i32,
+    _cs2: *mut i32,
+    _cols: usize,
+) {
+}
+
+/// 非 x86_64 的 [`sgr_proj_row8_u8`] 桩。
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn sgr_proj_row8_u8<const F0: bool, const F1: bool>(
+    _u: *const u8,
+    _f0: *const i32,
+    _f1: *const i32,
+    _out: *mut i16,
+    _n: usize,
+    _w0: i32,
+    _w1: i32,
+    _w2: i32,
+    _shift: u32,
+    _max: i32,
 ) {
 }
 
@@ -8537,10 +9338,12 @@ mod tests {
         if !avx2_available() {
             return;
         }
-        let fya: [i16; 8] = [1, -3, 7, 23, 23, 7, -3, 1];
-        let fyb: [i16; 8] = [-2, 5, 11, 18, 18, 11, 5, -2];
+        let d: [i16; 8] = [0, 0, 0, 128, 0, 0, 0, 0];
+        let fa: [i16; 8] = [1, -3, 7, 23, 23, 7, -3, 1];
+        let fb: [i16; 8] = [-2, 5, 11, 18, 18, 11, 5, -2];
         let round = 7u32;
         let blend_shift = 5u32;
+        for (fya, fyb) in [(fa, fb), (d, fb), (fa, d), (d, d)] {
         for (wu, h) in [(4usize, 4usize), (5, 3), (8, 6), (16, 8), (24, 12), (36, 9)] {
             let rows = h + 7;
             let a: Vec<i16> = (0..rows * wu)
@@ -8570,7 +9373,9 @@ mod tests {
                     got.as_mut_ptr(), wu as isize,
                 );
             }
-            assert_eq!(got, want, "wu={wu} h={h}");
+            let (da, db) = (fya == d, fyb == d);
+            assert_eq!(got, want, "wu={wu} h={h} da={da} db={db}");
+        }
         }
     }
 

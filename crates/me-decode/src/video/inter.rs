@@ -855,6 +855,170 @@ fn store_integer_pred(
     }
 }
 
+
+/// `COMPOUND_DIFFWTD` + 两路参考都是整像素（8bit、u8 参考、不缩放/无 warp）的
+/// 融合直写路径：直接从两块参考平面读像素，现算 luma 掩码并混合到重建平面。
+/// 只有全部条件满足才写像素并返回 `Ok(true)`；任何一项不满足都原样交回通用路径。
+#[allow(clippy::too_many_arguments)]
+fn try_diffwtd_integer(
+    frame: &mut CurrFrame,
+    grid: &BlockGrid,
+    seq: &SequenceHeader,
+    fh: &FrameHeader,
+    refs: &[Option<std::sync::Arc<CurrFrame>>; 8],
+    warp: &WarpPlan,
+    plane: u8,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    gi: usize,
+    dw_mask: &mut Vec<i32>,
+) -> Result<bool> {
+    if seq.color.bit_depth != 8
+        || grid.compound_types[gi] != super::block::COMPOUND_DIFFWTD
+        || flags::no_direct_diffwtd()
+        || flags::trace_cmp16()
+        || (plane == 0
+            && (flags::trace_pred() || flags::trace_diffwtd_at().is_some()))
+        || !super::simd::avx2_available()
+    {
+        return Ok(false);
+    }
+    let mut src: [Option<(&[u8], usize, i64, i64)>; 2] = [None, None];
+    let mut last_x = 0i64;
+    let mut last_y = 0i64;
+    let mut dims = (0usize, 0usize);
+    for list in 0..2 {
+        let ref_frame_type = grid.ref_frames[gi][list];
+        let ref_idx = ref_slot(fh, ref_frame_type)?;
+        let Some(rf) = refs[ref_idx as usize].as_ref() else {
+            return Ok(false);
+        };
+        let use_warp = if w < 8 || h < 8 || flags::no_warp() {
+            0
+        } else {
+            match warp.use_warp[list] {
+                1 if flags::no_localwarp() => 0,
+                2 if flags::no_gmwarp() => 0,
+                other => other,
+            }
+        };
+        if use_warp != 0 {
+            return Ok(false);
+        }
+        let rp = &rf.planes[plane as usize];
+        if !rp.is_u8() || rp.bit_depth != 8 {
+            return Ok(false);
+        }
+        if list == 0 {
+            dims = (rp.w, rp.h);
+            last_x = rp.w as i64 - 1;
+            last_y = rp.h as i64 - 1;
+        } else if dims != (rp.w, rp.h) {
+            return Ok(false);
+        }
+        let mv = grid.mvs[gi][list];
+        let (sx, sy, stx, sty) = mv_scale(
+            rf,
+            fh,
+            plane,
+            x,
+            y,
+            mv,
+            sub_x_of(plane, seq),
+            sub_y_of(plane, seq),
+        )?;
+        if stx != (1 << SCALE_SUBPEL_BITS)
+            || sty != (1 << SCALE_SUBPEL_BITS)
+            || ((sx >> 6) & i64::from(SUBPEL_MASK)) != 0
+            || ((sy >> 6) & i64::from(SUBPEL_MASK)) != 0
+        {
+            return Ok(false);
+        }
+        src[list] = Some((rp.px8(), rp.stride, sx >> SCALE_SUBPEL_BITS, sy >> SCALE_SUBPEL_BITS));
+    }
+    let (Some((a, a_stride, ax0, ay0)), Some((b, b_stride, bx0, by0))) = (src[0], src[1])
+    else {
+        return Ok(false);
+    };
+    let dst = &mut frame.planes[plane as usize];
+    if dst.is_u8() {
+        return Ok(false);
+    }
+    let wu = w as usize;
+    let hu = h as usize;
+    let dptr = dst.px16_mut().as_mut_ptr();
+    let dstride = dst.stride as isize;
+    if plane == 0 {
+        let n = wu * hu;
+        if dw_mask.len() < n {
+            dw_mask.resize(n, 0);
+        }
+        dw_mask.truncate(n);
+        let mask_type = grid.mask_types[gi];
+        // SAFETY: 已判 AVX2；两路参考平面切片由 `rp.px8()` 提供（至少 `w*h` 窗口，
+        // 边缘由内核按 `last_x/last_y` 钳位）；目标块在当前帧平面内；`dw_mask`
+        // 恰好 `w*h` 项。
+        unsafe {
+            super::simd::diffwtd_int_luma_u8(
+                a,
+                a_stride,
+                ax0,
+                ay0,
+                b,
+                b_stride,
+                bx0,
+                by0,
+                last_x,
+                last_y,
+                wu,
+                hu,
+                mask_type,
+                dw_mask.as_mut_ptr(),
+                dptr,
+                dstride,
+                x as usize,
+                y as usize,
+            );
+        }
+    } else {
+        let sub_x = sub_x_of(plane, seq);
+        let sub_y = sub_y_of(plane, seq);
+        let lw = wu << sub_x;
+        let lh = hu << sub_y;
+        if dw_mask.len() != lw * lh {
+            return Ok(false);
+        }
+        // SAFETY: 同上；色度掩码按 luma 分辨率传入，长度已核对。
+        unsafe {
+            super::simd::diffwtd_int_chroma_u8(
+                a,
+                a_stride,
+                ax0,
+                ay0,
+                b,
+                b_stride,
+                bx0,
+                by0,
+                last_x,
+                last_y,
+                wu,
+                hu,
+                sub_x,
+                sub_y,
+                dw_mask.as_ptr(),
+                lw,
+                dptr,
+                dstride,
+                x as usize,
+                y as usize,
+            );
+        }
+    }
+    Ok(true)
+}
+
 /// `predict_inter( plane, x, y, w, h, candRow, candCol )`（§7.11.3.1）。
 #[allow(clippy::too_many_arguments)]
 fn predict_inter(
@@ -987,6 +1151,27 @@ fn predict_inter(
             }
             return Ok(());
         }
+    }
+
+    // ── 复合 DIFFWTD + 双整像素：直接从两路参考平面算掩码并混合（2026-12-29）
+    if is_compound
+        && try_diffwtd_integer(
+            frame,
+            grid,
+            seq,
+            fh,
+            refs,
+            warp,
+            plane,
+            x,
+            y,
+            w,
+            h,
+            gi,
+            &mut bufs.mask,
+        )?
+    {
+        return Ok(());
     }
 
     // ── 复合 AVERAGE + 8bit + 不缩放：两路横向 + **融合纵向/平均**（2026-10-24）

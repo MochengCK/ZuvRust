@@ -713,14 +713,7 @@ pub fn apply(
         }
         return Ok(out);
     }
-    // `ME_PLANE_U8`：LR 内核目前只吃 u16 平面，先整帧扩宽跑完再收窄。
-    // 这里只做 8bit 的 u8 桥接；10/12bit 本来就是 u16，不会进这一支。
-    if up_curr.planes[0].is_u8() {
-        let curr16 = up_curr.to_u16_copy();
-        let cdef16 = up_cdef.as_ref().map(|c| c.to_u16_copy());
-        let out16 = apply(curr16, cdef16, fh, seq, lr)?;
-        return Ok(out16.to_u8_copy());
-    }
+    // 8bit 的 `ME_PLANE_U8` 输入直接走原生 u8 路径（与 10/12bit 的 u16 路径同构）。
     // 需要真滤波：两份源都得可读 ⇒ 从所有权降级成借用（`out` 是第三份）。
     // 没做 CDEF 时 `CdefFrame ≡ CurrFrame`，直接借用同一份（规范语义允许）。
     // 两份源都要保留（LR 的滤波抽头同时读 `CurrFrame` 与 `CdefFrame`）；
@@ -747,7 +740,9 @@ pub fn apply(
         )
     };
     // 环路恢复输出只做参考帧/显示，不会再被重建；不需要 decoded 网格（省一次分配+清零）。
-    let mut out = CurrFrame::new_planes_only(fw, fh_px, fsx, fsy, fnp, fbd, true);
+    // 输出平面宽度跟随输入（8bit u8 输入 ⇒ u8 输出，不再整帧扩宽/收窄）。
+    let force_u16 = !up_curr.planes[0].is_u8();
+    let mut out = CurrFrame::new_planes_only(fw, fh_px, fsx, fsy, fnp, fbd, force_u16);
     let upscaled_width = fw as i32;
     let frame_height = fh_px as i32;
     let num_planes = fnp;
@@ -760,9 +755,15 @@ pub fn apply(
         if fh.params.lr.frame_restoration_type[plane] == RESTORE_NONE {
             if flags::no_lr_swap() {
                 let src_ref: &CurrFrame = up_cdef.as_ref().unwrap_or(&up_curr);
-                out.planes[plane]
-                    .px16_mut()
-                    .copy_from_slice(src_ref.planes[plane].px16());
+                if src_ref.planes[plane].is_u8() {
+                    out.planes[plane]
+                        .px8_mut()
+                        .copy_from_slice(src_ref.planes[plane].px8());
+                } else {
+                    out.planes[plane]
+                        .px16_mut()
+                        .copy_from_slice(src_ref.planes[plane].px16());
+                }
             } else {
                 let src_frame: &mut CurrFrame = up_cdef.as_mut().unwrap_or(&mut up_curr);
                 std::mem::swap(&mut out.planes[plane], &mut src_frame.planes[plane]);
@@ -869,36 +870,7 @@ pub fn apply(
         })
         .collect();
 
-    if pool.len() <= 1 {
-        for f in pool {
-            f()?;
-        }
-    } else {
-        let mut first_err: Option<MediaError> = None;
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = pool.into_iter().map(|f| scope.spawn(f)).collect();
-            for h in handles {
-                match h.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                    Err(_) => {
-                        if first_err.is_none() {
-                            first_err = Some(MediaError::Bitstream(
-                                "环路恢复并行的某个线程 panic 了".into(),
-                            ));
-                        }
-                    }
-                }
-            }
-        });
-        if let Some(e) = first_err {
-            return Err(e);
-        }
-    }
+    super::parallel::run_jobs(pool)?;
     if let Some(d) = &dump_dir {
         lr_dump(&out, d, "postlr", dump_n);
     }
@@ -982,15 +954,29 @@ fn restore_block(
         // 以前靠"`out` 预先整份 clone `up_cdef`"来实现，现在**按块搬**——
         // 这是省掉整帧拷贝的前提，别退回去。
         let s = &up_cdef.planes[plane];
-        let data = s.px16();
         let stride = s.stride;
         if !flags::no_lr_none_copy() {
-            // 2026-10-24：**直接按行拷 u16**。原来先读进 i32 行缓冲再 `set_row`
+            // 2026-10-24：**直接按行拷**。原来先读进 i32 行缓冲再 `set_row`
             // （逐样本 `clamp` + 存回），等于每个样本两读两写；这里源和目标都是
-            // 同一宽度的 u16，一次 `copy_nonoverlapping` 就够（`RESTORE_NONE`
+            // 同一宽度，一次 `copy_nonoverlapping` 就够（`RESTORE_NONE`
             // 本来就是"原样搬过去"，没有任何值变换）。
-            let (dptr, dstride, _, _) = out.direct();
             let wu = w as usize;
+            if s.is_u8() {
+                let data = s.px8();
+                let (dptr, dstride, _, _) = out.direct_u8();
+                let dstride = dstride as usize;
+                for i in 0..h {
+                    let off = (y + i) as usize * stride + x as usize;
+                    let doff = (y + i) as usize * dstride + x as usize;
+                    // SAFETY: 同下面的 u16 路径；源与目标为不同缓冲。
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(data.as_ptr().add(off), dptr.add(doff), wu);
+                    }
+                }
+                return Ok(());
+            }
+            let data = s.px16();
+            let (dptr, dstride, _, _) = out.direct();
             let dstride = dstride as usize;
             for i in 0..h {
                 let off = (y + i) as usize * stride + x as usize;
@@ -1013,12 +999,11 @@ fn restore_block(
             }
             return Ok(());
         }
-        // 按行搬：一次 `set_row` 写完一整行的 `w` 个样本。
+        // 按行搬：一次 `set_row` 写完一整行的 `w` 个样本（u8/u16 通用）。
         let mut row = [0i32; LR_CHUNK as usize];
         for i in 0..h {
-            let off = (y + i) as usize * stride + x as usize;
             for (j, slot) in row[..w as usize].iter_mut().enumerate() {
-                *slot = i32::from(data[off + j]);
+                *slot = i32::from(s.get((x + j as i32) as usize, (y + i) as usize));
             }
             out.set_row(x as usize, (y + i) as usize, &row[..w as usize]);
         }
@@ -1099,7 +1084,9 @@ fn wiener_filter(
         // 源解析表（与 `box_filter` 同一个套路）：水平窗口用到 `x-3 .. x+w+3`（w+7 列）、
         // 竖直 `y-3 .. y+h+2`（h+6 行）。逐样本 `src.get` 每次要两次钳位 + stripe 判定，
         // 而这里一个块要取 (h+6)·w·7 = 280 次 —— 解析表把这块全省掉。
-        let stride = src.up_curr.planes[src.plane].stride;
+        let plane_curr = &src.up_curr.planes[src.plane];
+        let is_u8 = plane_curr.is_u8();
+        let stride = plane_curr.stride;
         let ncols = (w + 7) as usize;
         let nrows = (h + 6) as usize;
         debug_assert!(ncols <= WIENER_COLS_MAX && nrows <= WIENER_ROWS_MAX);
@@ -1107,7 +1094,8 @@ fn wiener_filter(
         for (k, slot) in xs[..ncols].iter_mut().enumerate() {
             *slot = (x - 3 + k as i32).clamp(0, src.plane_end_x) as usize;
         }
-        let mut rows_ptr = [std::ptr::null::<u16>(); WIENER_ROWS_MAX];
+        let mut rows8 = [std::ptr::null::<u8>(); WIENER_ROWS_MAX];
+        let mut rows16 = [std::ptr::null::<u16>(); WIENER_ROWS_MAX];
         let mut rows_off = [0usize; WIENER_ROWS_MAX];
         for k in 0..nrows {
             let yy = (y - 3 + k as i32).clamp(0, src.plane_end_y);
@@ -1119,13 +1107,24 @@ fn wiener_filter(
                 (yy, false)
             };
             let frame = if from_curr { src.up_curr } else { src.up_cdef };
-            rows_ptr[k] = frame.planes[src.plane].px16().as_ptr();
+            let p = &frame.planes[src.plane];
+            if is_u8 {
+                rows8[k] = p.px8().as_ptr();
+            } else {
+                rows16[k] = p.px16().as_ptr();
+            }
             rows_off[k] = (yy as usize) * stride;
         }
         // `read(k_col, k_row)` ≡ `src.get(x - 3 + k_col, y - 3 + k_row)`（已解析）
         let read = |kc: usize, kr: usize| -> i32 {
             // SAFETY: 坐标已按 `get` 的规则钳到帧内；两份源在本函数里都只读。
-            unsafe { *rows_ptr[kr].add(rows_off[kr] + xs[kc]) as i32 }
+            unsafe {
+                if is_u8 {
+                    *rows8[kr].add(rows_off[kr] + xs[kc]) as i32
+                } else {
+                    *rows16[kr].add(rows_off[kr] + xs[kc]) as i32
+                }
+            }
         };
         // 列窗口不触边 ⇒ 列解析表等差（`xs[c] = x - 3 + c`），横向趟可以 8 列一组连续读。
         let interior_x = x - 3 >= 0 && x + w + 3 <= src.plane_end_x;
@@ -1135,18 +1134,33 @@ fn wiener_filter(
             // SAFETY: 已确认 AVX2；行表按 `get` 的规则解析过（窗口都在平面缓冲内）、
             // 列窗口不触边 ⇒ 读取范围全在缓冲内；`interm` 恰好 `(h + 6) × w`。
             unsafe {
-                super::simd::wiener_horiz_rows(
-                    &rows_ptr[..nrows],
-                    &rows_off[..nrows],
-                    nrows,
-                    (x - 3) as isize,
-                    w as usize,
-                    &hfilter,
-                    inter_round0,
-                    -offset,
-                    limit - offset,
-                    interm,
-                );
+                if is_u8 {
+                    super::simd::wiener_horiz_rows_u8(
+                        &rows8[..nrows],
+                        &rows_off[..nrows],
+                        nrows,
+                        (x - 3) as isize,
+                        w as usize,
+                        &hfilter,
+                        inter_round0,
+                        -offset,
+                        limit - offset,
+                        interm,
+                    );
+                } else {
+                    super::simd::wiener_horiz_rows(
+                        &rows16[..nrows],
+                        &rows_off[..nrows],
+                        nrows,
+                        (x - 3) as isize,
+                        w as usize,
+                        &hfilter,
+                        inter_round0,
+                        -offset,
+                        limit - offset,
+                        interm,
+                    );
+                }
             }
         } else {
             for r in 0..(h + 6) {
@@ -1251,13 +1265,14 @@ fn sgr_filter(
     // `f0` / `f1` **不需要预清零**：`box_filter` 三条出口（`r == 0` 时自己
     // `fill(0)`、否则末段按行写满 `w × h`）都会覆盖 `need_f` 全部。
     let (f0s, f1s) = (&mut f0[..need_f], &mut f1[..need_f]);
-    let ts = std::time::Instant::now();
+    let stats_on = flags::lr_stats();
+    let ts = stats_on.then(std::time::Instant::now);
     box_filter(src, set, 0, x, y, w, h, seq, f0s, &mut a[..need_ab], &mut b[..need_ab])?;
-    let box0 = ts.elapsed();
-    let ts1 = std::time::Instant::now();
+    let box0 = ts.map(|t| t.elapsed()).unwrap_or_default();
+    let ts1 = stats_on.then(std::time::Instant::now);
     box_filter(src, set, 1, x, y, w, h, seq, f1s, &mut a[..need_ab], &mut b[..need_ab])?;
-    let box1 = ts1.elapsed();
-    let ts2 = std::time::Instant::now();
+    let box1 = ts1.map(|t| t.elapsed()).unwrap_or_default();
+    let ts2 = stats_on.then(std::time::Instant::now);
     // 2026-10-25：**收尾投影向量化**（8 路 i32）。原来逐像素 3 次乘 + 取整 + 钳位 +
     // 存 i32，再整行 `set_row` 转 u16；现在一次算完直接落 u16（`set_row_i16`）。
     // `r0`/`r1` 是否为 0 是本次调用的常量 ⇒ 用 const 泛型消掉循环里的分支。
@@ -1265,7 +1280,8 @@ fn sgr_filter(
     let ustride = plane_ref.stride;
     let max = (1i32 << seq.color.bit_depth) - 1;
     let proj_shift = SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS;
-    let simd = super::simd::avx2_available() && !flags::no_sgr_proj() && !plane_ref.is_u8();
+    let simd = super::simd::avx2_available() && !flags::no_sgr_proj();
+    let u8_src = plane_ref.is_u8();
     let mut row16 = [0i16; LR_CHUNK as usize];
     for i in 0..h {
         if simd {
@@ -1274,26 +1290,41 @@ fn sgr_filter(
             // SAFETY: 已判 AVX2 且非 u8；`u` 指向本行 `w` 个样本（块在平面内）；
             // `f0`/`f1` 至少 `need_f = w*h` 项、`foff + w <= need_f`；`row16` 有 `w` 项。
             unsafe {
-                let up = plane_ref.px16().as_ptr().add(uoff);
                 let f0p = f0.as_ptr().add(foff);
                 let f1p = f1.as_ptr().add(foff);
-                match (r0 != 0, r1 != 0) {
-                    (true, true) => super::simd::sgr_proj_row8::<true, true>(
-                        up, f0p, f1p, row16.as_mut_ptr(), w as usize, w0, w1, w2,
-                        proj_shift, max,
-                    ),
-                    (true, false) => super::simd::sgr_proj_row8::<true, false>(
-                        up, f0p, f1p, row16.as_mut_ptr(), w as usize, w0, w1, w2,
-                        proj_shift, max,
-                    ),
-                    (false, true) => super::simd::sgr_proj_row8::<false, true>(
-                        up, f0p, f1p, row16.as_mut_ptr(), w as usize, w0, w1, w2,
-                        proj_shift, max,
-                    ),
-                    (false, false) => super::simd::sgr_proj_row8::<false, false>(
-                        up, f0p, f1p, row16.as_mut_ptr(), w as usize, w0, w1, w2,
-                        proj_shift, max,
-                    ),
+                let n = w as usize;
+                if u8_src {
+                    let up = plane_ref.px8().as_ptr().add(uoff);
+                    match (r0 != 0, r1 != 0) {
+                        (true, true) => super::simd::sgr_proj_row8_u8::<true, true>(
+                            up, f0p, f1p, row16.as_mut_ptr(), n, w0, w1, w2, proj_shift, max,
+                        ),
+                        (true, false) => super::simd::sgr_proj_row8_u8::<true, false>(
+                            up, f0p, f1p, row16.as_mut_ptr(), n, w0, w1, w2, proj_shift, max,
+                        ),
+                        (false, true) => super::simd::sgr_proj_row8_u8::<false, true>(
+                            up, f0p, f1p, row16.as_mut_ptr(), n, w0, w1, w2, proj_shift, max,
+                        ),
+                        (false, false) => super::simd::sgr_proj_row8_u8::<false, false>(
+                            up, f0p, f1p, row16.as_mut_ptr(), n, w0, w1, w2, proj_shift, max,
+                        ),
+                    }
+                } else {
+                    let up = plane_ref.px16().as_ptr().add(uoff);
+                    match (r0 != 0, r1 != 0) {
+                        (true, true) => super::simd::sgr_proj_row8::<true, true>(
+                            up, f0p, f1p, row16.as_mut_ptr(), n, w0, w1, w2, proj_shift, max,
+                        ),
+                        (true, false) => super::simd::sgr_proj_row8::<true, false>(
+                            up, f0p, f1p, row16.as_mut_ptr(), n, w0, w1, w2, proj_shift, max,
+                        ),
+                        (false, true) => super::simd::sgr_proj_row8::<false, true>(
+                            up, f0p, f1p, row16.as_mut_ptr(), n, w0, w1, w2, proj_shift, max,
+                        ),
+                        (false, false) => super::simd::sgr_proj_row8::<false, false>(
+                            up, f0p, f1p, row16.as_mut_ptr(), n, w0, w1, w2, proj_shift, max,
+                        ),
+                    }
                 }
             }
             out.set_row_i16(x as usize, (y + i) as usize, &row16[..w as usize]);
@@ -1312,11 +1343,11 @@ fn sgr_filter(
         }
         out.set_row_i16(x as usize, (y + i) as usize, &row16[..w as usize]);
     }
-    if flags::lr_stats() {
+    if stats_on {
         use std::sync::atomic::Ordering::Relaxed;
         SGR_BOX0_NS.fetch_add(box0.as_nanos() as u64, Relaxed);
         SGR_BOX1_NS.fetch_add(box1.as_nanos() as u64, Relaxed);
-        SGR_FINAL_NS.fetch_add(ts2.elapsed().as_nanos() as u64, Relaxed);
+        SGR_FINAL_NS.fetch_add(ts2.map(|t| t.elapsed()).unwrap_or_default().as_nanos() as u64, Relaxed);
         SGR_CALLS.fetch_add(1, Relaxed);
     }
     Ok(())
@@ -1392,7 +1423,9 @@ fn box_filter(
     // 搬到**逐行/逐列**。竖直相位一个 4×4 块要取样约 140 次，而列只有
     // `w+2+2r ≤ 10` 个、行只有 `h+2r+2 ≤ 10` 个 —— 各解析一次就够。
     // `get` 的钳位按轴独立（x、y 互不影响）⇒ 拆开与逐样本**逐位等价**。
-    let stride = src.up_curr.planes[src.plane].stride;
+    let plane_curr = &src.up_curr.planes[src.plane];
+    let is_u8 = plane_curr.is_u8();
+    let stride = plane_curr.stride;
     let mut xs = [0usize; SGR_BOX_COLS_MAX];
     for (k, slot) in xs[..cols].iter_mut().enumerate() {
         *slot = (col0 + k as i32).clamp(0, src.plane_end_x) as usize;
@@ -1400,7 +1433,8 @@ fn box_filter(
     let row_lo = y - 1 - r;
     let nrows = (h + 2 * r + 2) as usize;
     debug_assert!(nrows <= SGR_BOX_ROWS_MAX, "SGR box filter 的行数超出定长缓冲");
-    let mut rows_ptr = [std::ptr::null::<u16>(); SGR_BOX_ROWS_MAX];
+    let mut rows8 = [std::ptr::null::<u8>(); SGR_BOX_ROWS_MAX];
+    let mut rows16 = [std::ptr::null::<u16>(); SGR_BOX_ROWS_MAX];
     let mut rows_off = [0usize; SGR_BOX_ROWS_MAX];
     for k in 0..nrows {
         let yy = (row_lo + k as i32).clamp(0, src.plane_end_y);
@@ -1412,13 +1446,24 @@ fn box_filter(
             (yy, false)
         };
         let frame = if from_curr { src.up_curr } else { src.up_cdef };
-        rows_ptr[k] = frame.planes[src.plane].px16().as_ptr();
+        let p = &frame.planes[src.plane];
+        if is_u8 {
+            rows8[k] = p.px8().as_ptr();
+        } else {
+            rows16[k] = p.px16().as_ptr();
+        }
         rows_off[k] = (yy as usize) * stride;
     }
     // `read(k_col, k_row)` ≡ `src.get(col0 + k_col, row_lo + k_row)`（已解析）
     let read = |kc: usize, kr: usize| -> i32 {
         // SAFETY: 坐标已按 `get` 的规则钳到帧内；两份源在本函数里都只读。
-        unsafe { *rows_ptr[kr].add(rows_off[kr] + xs[kc]) as i32 }
+        unsafe {
+            if is_u8 {
+                *rows8[kr].add(rows_off[kr] + xs[kc]) as i32
+            } else {
+                *rows16[kr].add(rows_off[kr] + xs[kc]) as i32
+            }
+        }
     };
 
     // 竖直滑动和的两条路径：**列连续**（`xs[k] == col0 + k`，即窗口整段落在帧内）
@@ -1427,23 +1472,33 @@ fn box_filter(
     let avx2 = super::simd::avx2_available();
     let interior_cols = col0 >= 0 && col0 + cols as i32 - 1 <= src.plane_end_x;
     let simd_cols = avx2 && interior_cols;
-    // 该列窗口第 0 列在行指针上的偏移（`read(0, kr)` 的地址）
-    let col_off = |kr: usize| unsafe { rows_ptr[kr].add(rows_off[kr] + col0 as usize) };
 
     // i = -1 时先把行窗口 [y-1-r, y-1+r] 累起来
     if simd_cols {
         cs[..cols].fill(0);
         cs2[..cols].fill(0);
         for dy in 0..=2 * r {
+            let kr = dy as usize;
+            let off = rows_off[kr] + col0 as usize;
             // SAFETY: 已判 AVX2 且列连续；`cs`/`cs2` 各 >= cols 项，行指针可读 cols 个样本。
             unsafe {
-                super::simd::sgr_cols_update8(
-                    col_off(dy as usize),
-                    std::ptr::null(),
-                    cs.as_mut_ptr(),
-                    cs2.as_mut_ptr(),
-                    cols,
-                )
+                if is_u8 {
+                    super::simd::sgr_cols_update8_u8(
+                        rows8[kr].add(off),
+                        std::ptr::null(),
+                        cs.as_mut_ptr(),
+                        cs2.as_mut_ptr(),
+                        cols,
+                    );
+                } else {
+                    super::simd::sgr_cols_update8(
+                        rows16[kr].add(off),
+                        std::ptr::null(),
+                        cs.as_mut_ptr(),
+                        cs2.as_mut_ptr(),
+                        cols,
+                    );
+                }
             };
         }
     } else {
@@ -1469,15 +1524,29 @@ fn box_filter(
         if i > -1 {
             // 行窗口整体下移一行：进 `y+i+r`（表行 `i+2r+1`）、出 `y+i-r-1`（表行 `i`）
             if simd_cols {
+                let ka = (i + 2 * r + 1) as usize;
+                let ks = i as usize;
+                let offa = rows_off[ka] + col0 as usize;
+                let offs = rows_off[ks] + col0 as usize;
                 // SAFETY: 同上；两行指针都可读 `cols` 个样本。
                 unsafe {
-                    super::simd::sgr_cols_update8(
-                        col_off((i + 2 * r + 1) as usize),
-                        col_off(i as usize),
-                        cs.as_mut_ptr(),
-                        cs2.as_mut_ptr(),
-                        cols,
-                    )
+                    if is_u8 {
+                        super::simd::sgr_cols_update8_u8(
+                            rows8[ka].add(offa),
+                            rows8[ks].add(offs),
+                            cs.as_mut_ptr(),
+                            cs2.as_mut_ptr(),
+                            cols,
+                        );
+                    } else {
+                        super::simd::sgr_cols_update8(
+                            rows16[ka].add(offa),
+                            rows16[ks].add(offs),
+                            cs.as_mut_ptr(),
+                            cs2.as_mut_ptr(),
+                            cols,
+                        );
+                    }
                 };
             } else {
                 for k in 0..cols {
@@ -1579,6 +1648,7 @@ fn box_filter(
     // ⇒ 8 路向量化（[`super::simd::sgr_final_8`]），不足 8 列的尾巴仍走标量。
     // 两条路**逐位一致**（`ME_NO_SIMD` 开/关逐字节验证过）。
     let cdef = &src.up_cdef.planes[plane_of(src)];
+    let cdef_u8 = cdef.is_u8();
     let cdef_stride = cdef.stride;
     for i in 0..h {
         let mut shift = 5u32;
@@ -1619,14 +1689,25 @@ fn box_filter(
                         // `a_buf[base + dyi*aw + dxi .. +8]` 全部落在 `a_buf[..need_ab]` 内
                         // （行内偏移最多到 `w + 1 < aw`），`u` 的 8 个 `u16` 也都在 `cdef` 行内。
                         unsafe {
-                            super::simd::sgr_final_8_pat::<$pat, $shift>(
-                                &a_buf[..ab_len],
-                                &b_buf[..ab_len],
-                                aw,
-                                i as usize * aw + j as usize,
-                                cdef.px16().as_ptr().add(cdef_off + j as usize),
-                                &mut frow[j as usize..j as usize + 8],
-                            );
+                            if cdef_u8 {
+                                super::simd::sgr_final_8_pat_u8::<$pat, $shift>(
+                                    &a_buf[..ab_len],
+                                    &b_buf[..ab_len],
+                                    aw,
+                                    i as usize * aw + j as usize,
+                                    cdef.px8().as_ptr().add(cdef_off + j as usize),
+                                    &mut frow[j as usize..j as usize + 8],
+                                );
+                            } else {
+                                super::simd::sgr_final_8_pat::<$pat, $shift>(
+                                    &a_buf[..ab_len],
+                                    &b_buf[..ab_len],
+                                    aw,
+                                    i as usize * aw + j as usize,
+                                    cdef.px16().as_ptr().add(cdef_off + j as usize),
+                                    &mut frow[j as usize..j as usize + 8],
+                                );
+                            }
                         }
                         j += 8;
                     }
@@ -1636,16 +1717,29 @@ fn box_filter(
                 while j + 8 <= w {
                     // SAFETY: 同上。
                     unsafe {
-                        super::simd::sgr_final_8(
-                            &a_buf[..ab_len],
-                            &b_buf[..ab_len],
-                            aw,
-                            i as usize * aw + j as usize,
-                            &wt,
-                            cdef.px16().as_ptr().add(cdef_off + j as usize),
-                            sgr_shift,
-                            &mut frow[j as usize..j as usize + 8],
-                        );
+                        if cdef_u8 {
+                            super::simd::sgr_final_8_u8(
+                                &a_buf[..ab_len],
+                                &b_buf[..ab_len],
+                                aw,
+                                i as usize * aw + j as usize,
+                                &wt,
+                                cdef.px8().as_ptr().add(cdef_off + j as usize),
+                                sgr_shift,
+                                &mut frow[j as usize..j as usize + 8],
+                            );
+                        } else {
+                            super::simd::sgr_final_8(
+                                &a_buf[..ab_len],
+                                &b_buf[..ab_len],
+                                aw,
+                                i as usize * aw + j as usize,
+                                &wt,
+                                cdef.px16().as_ptr().add(cdef_off + j as usize),
+                                sgr_shift,
+                                &mut frow[j as usize..j as usize + 8],
+                            );
+                        }
                     }
                     j += 8;
                 }

@@ -25,7 +25,105 @@
 //! 每个 worker 拿到的 `[y0, y1)` 互不相交，写入的块也必然落在自己那段里
 //! （调用方按 MI 行切分，块的像素行是这个范围的子集）。不变量写在 `RowsSink` 上。
 
-/// 线程数：默认取机器并行度，可用 `ME_THREADS=n` 覆盖（1 = 退回串行，便于对拍）。
+/// 物理核心数（不是 SMT 逻辑线程数）。
+///
+/// AV1 的并行阶段是纯 AVX2 计算型任务：在 4 核 8 线程这类低压 CPU 上按逻辑
+/// 线程数开 8 个 worker 会让超线程互相抢执行单元和功耗预算，实测反而比 4 个
+/// worker 慢（应用内播放从 ~27fps 回到 ~29fps、引擎 CPU 从 147% 降到 130%）。
+fn physical_cores() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+        let mut phys = None::<String>;
+        let mut cores = std::collections::HashSet::new();
+        let mut any = false;
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                let (k, v) = (k.trim(), v.trim());
+                if k == "physical id" {
+                    phys = Some(v.to_string());
+                } else if k == "core id" {
+                    if let Some(p) = &phys {
+                        cores.insert((p.clone(), v.to_string()));
+                        any = true;
+                    }
+                }
+            }
+        }
+        if any && !cores.is_empty() {
+            return Some(cores.len());
+        }
+        return None;
+    }
+    #[cfg(all(target_os = "windows", target_pointer_width = "64"))]
+    {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Slpi {
+            processor_mask: usize,
+            relationship: u32,
+            _pad: u32,
+            _data: [u64; 2],
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetLogicalProcessorInformation(buffer: *mut Slpi, length: *mut u32) -> i32;
+        }
+        let mut len: u32 = 0;
+        // SAFETY: 传入空指针只查询所需字节数（预期返回 0 + ERROR_INSUFFICIENT_BUFFER）。
+        unsafe {
+            GetLogicalProcessorInformation(std::ptr::null_mut(), &mut len);
+        }
+        if len == 0 {
+            return None;
+        }
+        let n = (len as usize) / std::mem::size_of::<Slpi>();
+        if n == 0 {
+            return None;
+        }
+        let mut buf = vec![Slpi { processor_mask: 0, relationship: 0, _pad: 0, _data: [0; 2] }; n];
+        let mut got = len;
+        // SAFETY: 缓冲区按查询得到的字节数分配，长度随调用以字节计。
+        let ok = unsafe { GetLogicalProcessorInformation(buf.as_mut_ptr(), &mut got) };
+        if ok == 0 {
+            return None;
+        }
+        let count = (got as usize) / std::mem::size_of::<Slpi>();
+        // Relationship == RelationProcessorCore (0) 的条目每个物理核心一条。
+        let cores = buf[..count.min(n)].iter().filter(|i| i.relationship == 0).count();
+        return (cores > 0).then_some(cores);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn sysctlbyname(
+                name: *const i8,
+                oldp: *mut std::ffi::c_void,
+                oldlenp: *mut usize,
+                newp: *const std::ffi::c_void,
+                newlen: usize,
+            ) -> i32;
+        }
+        let mut val: u32 = 0;
+        let mut sz = std::mem::size_of::<u32>();
+        // SAFETY: `hw.physicalcpu` 是只读整数 sysctl，缓冲区大小与类型匹配。
+        let rc = unsafe {
+            sysctlbyname(
+                b"hw.physicalcpu\0".as_ptr() as *const i8,
+                &mut val as *mut _ as *mut std::ffi::c_void,
+                &mut sz,
+                std::ptr::null(),
+                0,
+            )
+        };
+        return (rc == 0 && val > 0).then_some(val as usize);
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// 线程数：默认取**物理核心数**（拿不到时退回机器并行度），可用 `ME_THREADS=n` 覆盖
+/// （1 = 退回串行，便于对拍）。
 pub(crate) fn worker_count() -> usize {
     use std::sync::OnceLock;
     static N: OnceLock<usize> = OnceLock::new();
@@ -33,10 +131,195 @@ pub(crate) fn worker_count() -> usize {
         if let Some(v) = std::env::var("ME_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) {
             return v.max(1);
         }
-        std::thread::available_parallelism()
-            .map(|n| n.get())
+        physical_cores()
+            .or_else(|| std::thread::available_parallelism().map(|n| n.get()).ok())
             .unwrap_or(1)
+            .max(1)
     })
+}
+
+// ── 常驻工作线程池 ─────────────────────────────────────────────────────────
+//
+// 去块（两趟）/ CDEF / 环路恢复每帧都要跑一次并行阶段。之前每趟都用
+// `std::thread::scope` 现起 N-1 条 OS 线程，1080p 一帧要起二十多条线程；
+// 在 4 核 8 线程的低功耗本上，线程创建与回收本身就把并行收益吃光了
+// （实测 8 线程甚至比单线程慢）。这里改成整个进程常驻 N-1 个 helper，
+// 每次只投递一批任务并用 Condvar 唤醒；调用线程也参与干活，等所有任务
+// 都结束后才返回。
+//
+// 任务闭包会借用调用栈上的帧/网格/语法状态。为了把闭包交给 `'static`
+// 的常驻线程，这里在 `run_jobs` 内把生命周期擦成 `'static`；安全性由
+// "返回前必须等 `remaining == 0`，期间所有闭包都已执行并释放"保证。
+
+type BoxJob = Box<dyn FnOnce() -> me_core::Result<()> + Send + 'static>;
+
+struct Batch {
+    queue: std::sync::Mutex<std::collections::VecDeque<BoxJob>>,
+    remaining: std::sync::atomic::AtomicUsize,
+    first_err: std::sync::Mutex<Option<me_core::MediaError>>,
+    done_lock: std::sync::Mutex<()>,
+    done: std::sync::Condvar,
+}
+
+impl Batch {
+    fn new(jobs: Vec<BoxJob>) -> Self {
+        let n = jobs.len();
+        Self {
+            queue: std::sync::Mutex::new(jobs.into()),
+            remaining: std::sync::atomic::AtomicUsize::new(n),
+            first_err: std::sync::Mutex::new(None),
+            done_lock: std::sync::Mutex::new(()),
+            done: std::sync::Condvar::new(),
+        }
+    }
+
+    fn record(&self, err: me_core::MediaError) {
+        let mut slot = self
+            .first_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(err);
+        }
+    }
+
+    fn work(&self) {
+        loop {
+            let job = {
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                q.pop_front()
+            };
+            let Some(job) = job else { break };
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => self.record(e),
+                Err(_) => self.record(me_core::MediaError::Bitstream(
+                    "并行解码任务发生 panic".into(),
+                )),
+            }
+            if self
+                .remaining
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+                == 1
+            {
+                let _g = self.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.done.notify_all();
+            }
+        }
+    }
+
+    fn wait(&self) {
+        let mut g = self.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.remaining.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            g = self.done.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct WakeState {
+    generation: u64,
+    batch: Option<std::sync::Arc<Batch>>,
+}
+
+static WAKE: std::sync::OnceLock<(
+    std::sync::Mutex<WakeState>,
+    std::sync::Condvar,
+)> = std::sync::OnceLock::new();
+static HELPERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static RUN_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn init_pool() -> usize {
+    let helpers = worker_count().saturating_sub(1);
+    WAKE.get_or_init(|| {
+        (
+            std::sync::Mutex::new(WakeState {
+                generation: 0,
+                batch: None,
+            }),
+            std::sync::Condvar::new(),
+        )
+    });
+    for i in 0..helpers {
+        let _ = std::thread::Builder::new()
+            .name(format!("av1-par-{i}"))
+            .spawn(worker_loop);
+    }
+    helpers
+}
+
+fn worker_loop() {
+    let (wake, cv) = WAKE.get().expect("线程池应当先初始化");
+    let mut seen = 0u64;
+    loop {
+        let batch = {
+            let mut g = wake.lock().unwrap_or_else(|e| e.into_inner());
+            while g.generation == seen {
+                g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            seen = g.generation;
+            g.batch.clone()
+        };
+        if let Some(b) = batch {
+            b.work();
+        }
+    }
+}
+
+/// 在常驻线程池上跑一批互不重叠的并行任务；任一任务出错或 panic 时
+/// 等其余任务跑完再返回第一条错误。单任务/单线程时直接在当前线程执行。
+pub(crate) fn run_jobs<'a, F>(jobs: Vec<F>) -> me_core::Result<()>
+where
+    F: FnOnce() -> me_core::Result<()> + Send + 'a,
+{
+    let n = jobs.len();
+    if n == 0 {
+        return Ok(());
+    }
+    if n == 1 || worker_count() <= 1 {
+        let mut first_err: Option<me_core::MediaError> = None;
+        for job in jobs {
+            if let Err(e) = job() {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        return match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        };
+    }
+
+    let _gate = RUN_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let _helpers = *HELPERS.get_or_init(init_pool);
+    let boxed: Vec<BoxJob> = jobs
+        .into_iter()
+        .map(|f| {
+            let b: Box<dyn FnOnce() -> me_core::Result<()> + Send + 'a> = Box::new(f);
+            // SAFETY: `run_jobs` 在返回前会等本批全部任务执行完并丢弃闭包，
+            // 因而擦除后的 `'static` 闭包不可能比它借用的数据活得更久。
+            unsafe { std::mem::transmute::<_, BoxJob>(b) }
+        })
+        .collect();
+    let batch = std::sync::Arc::new(Batch::new(boxed));
+    {
+        let (wake, cv) = WAKE.get().expect("线程池应当先初始化");
+        let mut g = wake.lock().unwrap_or_else(|e| e.into_inner());
+        g.generation = g.generation.wrapping_add(1);
+        g.batch = Some(std::sync::Arc::clone(&batch));
+        cv.notify_all();
+    }
+    batch.work();
+    batch.wait();
+    let err = batch
+        .first_err
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// 输出平面的样本宽度（8bit 走 `ME_PLANE_U8` 时是 u8，重建期是 u16）。
@@ -302,5 +585,78 @@ mod tests {
     #[test]
     fn worker_count_is_at_least_one() {
         assert!(worker_count() >= 1);
+    }
+
+    /// 常驻线程池：每个任务恰好执行一次，并允许闭包借用调用栈上的数据。
+    #[test]
+    fn run_jobs_runs_every_job_once_and_borrows_locals() {
+        let data: Vec<usize> = (0..64).collect();
+        let sum = std::sync::atomic::AtomicUsize::new(0);
+        let jobs: Vec<_> = data
+            .iter()
+            .map(|&v| {
+                let sum = &sum;
+                move || -> me_core::Result<()> {
+                    sum.fetch_add(v, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                }
+            })
+            .collect();
+        run_jobs(jobs).unwrap();
+        assert_eq!(
+            sum.load(std::sync::atomic::Ordering::Relaxed),
+            data.iter().sum::<usize>()
+        );
+    }
+
+    /// 某个任务失败时仍要等其余任务结束再返回错误（闭包借用的数据不能被提前释放）。
+    #[test]
+    fn run_jobs_waits_for_all_jobs_before_returning_error() {
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let jobs: Vec<_> = (0..2usize)
+            .map(|i| {
+                let done = &done;
+                move || -> me_core::Result<()> {
+                    if i == 0 {
+                        return Err(me_core::MediaError::Bitstream("boom".into()));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    done.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                }
+            })
+            .collect();
+        let err = run_jobs(jobs).unwrap_err();
+        assert!(err.to_string().contains("boom"));
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// 某个任务 panic 不能带走常驻线程，也不能漏掉其它任务。
+    #[test]
+    fn run_jobs_survives_panic_and_runs_next_batch() {
+        let ok = std::sync::atomic::AtomicUsize::new(0);
+        let jobs: Vec<_> = (0..8usize)
+            .map(|i| {
+                let ok = &ok;
+                move || -> me_core::Result<()> {
+                    if i == 3 {
+                        panic!("boom");
+                    }
+                    ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                }
+            })
+            .collect();
+        let err = run_jobs(jobs).unwrap_err();
+        assert!(err.to_string().contains("panic"));
+        assert_eq!(ok.load(std::sync::atomic::Ordering::Relaxed), 7);
+
+        let jobs: Vec<_> = (0..4usize)
+            .map(|i| move || -> me_core::Result<()> {
+                assert!(i < 4);
+                Ok(())
+            })
+            .collect();
+        run_jobs(jobs).unwrap();
     }
 }

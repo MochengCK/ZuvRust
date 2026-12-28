@@ -285,36 +285,7 @@ pub fn apply(
         })
         .collect();
 
-    if pool.len() <= 1 {
-        for f in pool {
-            f()?;
-        }
-    } else {
-        let mut first_err: Option<MediaError> = None;
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = pool.into_iter().map(|f| scope.spawn(f)).collect();
-            for h in handles {
-                match h.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                    Err(_) => {
-                        if first_err.is_none() {
-                            first_err = Some(MediaError::Bitstream(
-                                "CDEF 并行的某个线程 panic 了".into(),
-                            ));
-                        }
-                    }
-                }
-            }
-        });
-        if let Some(e) = first_err {
-            return Err(e);
-        }
-    }
+    super::parallel::run_jobs(pool)?;
     if flags::cdef_stats() {
         eprintln!(
             "CDEF clone={clone_ms:.2}ms total={:.2}ms groups={stat_groups} skipped={stat_skipped} blk={}/{}/{}/{}",

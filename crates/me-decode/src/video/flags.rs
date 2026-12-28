@@ -163,6 +163,9 @@ bool_flag! {
     /// `ME_NO_DIRECT_COMP_AVG=1`（**诊断**）：复合 AVERAGE 的双整像素直写退回
     /// "两路 MC + 混合"。两条路**逐字节相同**。
     no_direct_comp_avg = "ME_NO_DIRECT_COMP_AVG";
+    /// `ME_NO_DIRECT_DIFFWTD=1`（**诊断**）：复合 DIFFWTD 的双整像素融合直写退回
+    /// "两路 MC + 掩码 + 混合"。两条路**逐字节相同**。
+    no_direct_diffwtd = "ME_NO_DIRECT_DIFFWTD";
     /// `ME_NO_MF_TABLE=1`（**诊断**）：运动场存储退回逐格 `get_relative_dist`。
     /// 两条路**逐字节相同**。
     no_mf_table = "ME_NO_MF_TABLE";

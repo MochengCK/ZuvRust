@@ -201,37 +201,17 @@ fn run_pass(
         })
         .collect();
 
-    let mut first_err: Option<MediaError> = None;
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = views
-            .iter()
-            .zip(jobs.iter())
-            .map(|(view, &(a, b, _, _))| {
-                let outer = &outer;
-                scope.spawn(move || -> Result<()> {
-                    run_outer(view, pass, &outer[a..b], mi_rows, mi_cols, fh, seq, grid, mi_grid)
-                })
-            })
-            .collect();
-        for h in handles {
-            match h.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-                Err(_) => {
-                    if first_err.is_none() {
-                        first_err = Some(MediaError::Bitstream("去块并行的某个线程 panic 了".into()));
-                    }
-                }
+    let pool: Vec<_> = views
+        .iter()
+        .zip(jobs.iter())
+        .map(|(view, &(a, b, _, _))| {
+            let outer = &outer;
+            move || -> Result<()> {
+                run_outer(view, pass, &outer[a..b], mi_rows, mi_cols, fh, seq, grid, mi_grid)
             }
-        }
-    });
-    if let Some(e) = first_err {
-        return Err(e);
-    }
+        })
+        .collect();
+    super::parallel::run_jobs(pool)?;
     Ok(())
 }
 
