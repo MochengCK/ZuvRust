@@ -8,9 +8,9 @@
 #   mux    音视频合并 / 转封装（probe、mux、remux 走这条）
 #   net    网络协议（HTTP / HLS / DASH 下载与流式读取；带 ureq + rustls + ring）
 #
-# 默认四个全开（等价于 `cargo build`）。桌面端当前只用合并**且只读本地文件**，
-# CI 的产物命令是（刻意不带 `net`，省掉整条 TLS/HTTP 栈）：
-#   ./scripts/build-modules.sh --modules=mux --release
+# 默认四个全开（等价于 `cargo build`）。桌面端只读本地文件，
+# CI 的产物命令是（启用音视频解码播放，刻意不带 `net`，省掉整条 TLS/HTTP 栈）：
+#   ./scripts/build-modules.sh --modules=audio,video,mux --release
 # 需要完整能力（含下载 / URL）时用 `--modules=audio,video,mux,net` 或 `--modules=all`。
 #
 # 用法：

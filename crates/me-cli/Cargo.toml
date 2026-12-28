@@ -11,9 +11,9 @@ path = "src/main.rs"
 
 # 应用只需要自己用到的模块：`mux` = 合并/转封装，`audio` / `video` = 解码，
 # `net` = HTTP / HLS / DASH 下载与流式读取（me-stream/net）。
-# 默认全开；桌面端默认产物用 `video,mux`（启用视频解码/播放 + 合并/转封装），
-# CI 会按 `--features video,mux` 出产物 —— 注意这个组合**不含 `net`**：桌面只读
-# 本地文件，不该为 ureq + rustls + ring 整条 TLS/HTTP 栈买单；也暂不含 `audio`。
+# 默认全开；桌面端默认产物用 `audio,video,mux`（启用音频/视频解码播放 + 合并/转封装），
+# CI 会按 `--features audio,video,mux` 出产物 —— 注意这个组合**不含 `net`**：桌面只读
+# 本地文件，不该为 ureq + rustls + ring 整条 TLS/HTTP 栈买单。
 # 其余组合留给其它应用与本地开发。
 [features]
 default = ["audio", "video", "mux", "net"]

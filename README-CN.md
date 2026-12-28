@@ -148,13 +148,13 @@ URL 输入报"当前构建未包含网络模块"；`version --json` 的 `protoco
 调用未编译的命令会返回退出码 2 和明确提示。
 
 ```sh
-./scripts/build-modules.sh --release --modules=video,mux  # 桌面端：视频解码/播放 + 转封装，无网络栈
+./scripts/build-modules.sh --release --modules=audio,video,mux  # 桌面端：音频/视频解码播放 + 转封装，无网络栈
 ./scripts/build-modules.sh --release --modules=audio,video,net
 ./scripts/build-modules.sh --release --modules=all          # 四个全开
 ```
 
-默认 Release 产物是给 Lerxu 桌面端的 `video,mux` 构建（启用视频解码/播放与合并/转封装，
-只读本地文件，**刻意不带 `net`**：整条 TLS/HTTP 栈实测约 2.6 MB；也暂不含 `audio`）。
+默认 Release 产物是给 Lerxu 桌面端的 `audio,video,mux` 构建（启用音频/视频解码播放与合并/转封装，
+只读本地文件，**刻意不带 `net`**：整条 TLS/HTTP 栈实测约 2.6 MB）。
 原生平台的默认构建会自动走 PGO（`scripts/build-pgo.sh`）。
 需要完整引擎时从源码构建，或手动运行 CI 工作流并填 `modules=audio,video,mux,net`。
 
