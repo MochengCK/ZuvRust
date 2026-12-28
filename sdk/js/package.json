@@ -1,6 +1,6 @@
 {
   "name": "zuvrust-client",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "description": "Official Node.js client for the ZuvRust media engine (JSON-RPC over stdio)",
   "type": "module",
   "main": "./index.js",
