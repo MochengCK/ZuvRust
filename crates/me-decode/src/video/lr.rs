@@ -746,7 +746,8 @@ pub fn apply(
             r.planes[0].bit_depth,
         )
     };
-    let mut out = CurrFrame::new_u16(fw, fh_px, fsx, fsy, fnp, fbd);
+    // 环路恢复输出只做参考帧/显示，不会再被重建；不需要 decoded 网格（省一次分配+清零）。
+    let mut out = CurrFrame::new_planes_only(fw, fh_px, fsx, fsy, fnp, fbd, true);
     let upscaled_width = fw as i32;
     let frame_height = fh_px as i32;
     let num_planes = fnp;

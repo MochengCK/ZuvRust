@@ -233,11 +233,18 @@ pub fn apply(
                                 c += cdef_size4;
                                 continue;
                             }
-                            if super::simd::avx2_available() && !frame.planes[0].is_u8() {
-                                cdef_group_fast(
-                                    frame, sink, seq, grid, fh, r, c, idx as usize,
-                                    cdef_groups,
-                                )?;
+                            if super::simd::avx2_available() {
+                                if frame.planes[0].is_u8() {
+                                    cdef_group_fast::<true>(
+                                        frame, sink, seq, grid, fh, r, c, idx as usize,
+                                        cdef_groups,
+                                    )?;
+                                } else {
+                                    cdef_group_fast::<false>(
+                                        frame, sink, seq, grid, fh, r, c, idx as usize,
+                                        cdef_groups,
+                                    )?;
+                                }
                             } else {
                                 for br in (r..r + cdef_size4).step_by(step) {
                                     for bc in (c..c + cdef_size4).step_by(step) {
@@ -430,7 +437,7 @@ fn cdef_block(
 /// 内核），所以输出逐字节相同 —— 「全内点」是这里省掉那些检查的**前提**，
 /// 由调用方用 66 样本的边距判过。
 #[allow(clippy::too_many_arguments)]
-fn cdef_group_fast(
+fn cdef_group_fast<const U8: bool>(
     curr: &CurrFrame,
     sinks: &[super::parallel::RowsSink],
     seq: &SequenceHeader,
@@ -460,21 +467,45 @@ fn cdef_group_fast(
     let skips = &grid.skips;
 
     let luma = &curr.planes[0];
-    let data_y = luma.px16();
+    let data_y16: &[u16] = if U8 { &[] } else { luma.px16() };
+    let data_y8: &[u8] = if U8 { luma.px8() } else { &[] };
     let stride_y = luma.stride as isize;
-    let (dst_y, dst_stride_y, _, _) = sinks[0].direct();
+    let (dst_y16, dst_y8, dst_stride_y) = if U8 {
+        let (d, st, _, _) = sinks[0].direct_u8();
+        (std::ptr::null_mut(), d, st)
+    } else {
+        let (d, st, _, _) = sinks[0].direct();
+        (d, std::ptr::null_mut(), st)
+    };
 
     let chroma = curr.num_planes > 1;
-    let (data_u, data_v, dst_u, dst_v, stride_uv) = if chroma {
-        let p1 = &curr.planes[1];
-        let p2 = &curr.planes[2];
-        let (du, ds, _, _) = sinks[1].direct();
-        let (dv, ds2, _, _) = sinks[2].direct();
-        debug_assert_eq!(ds, ds2, "两个色度平面的步长应当一致");
-        (Some(p1.px16()), Some(p2.px16()), du, dv, p1.stride as isize)
-    } else {
-        (None, None, std::ptr::null_mut(), std::ptr::null_mut(), 0)
-    };
+    let (data_u16, data_u8, data_v16, data_v8, dst_u16, dst_u8, dst_v16, dst_v8, stride_uv) =
+        if chroma {
+            let p1 = &curr.planes[1];
+            let p2 = &curr.planes[2];
+            let (du16, du8, dv16, dv8, ds) = if U8 {
+                let (du, ds, _, _) = sinks[1].direct_u8();
+                let (dv, ds2, _, _) = sinks[2].direct_u8();
+                debug_assert_eq!(ds, ds2, "两个色度平面的步长应当一致");
+                (std::ptr::null_mut(), Some(du), std::ptr::null_mut(), Some(dv), ds)
+            } else {
+                let (du, ds, _, _) = sinks[1].direct();
+                let (dv, ds2, _, _) = sinks[2].direct();
+                debug_assert_eq!(ds, ds2, "两个色度平面的步长应当一致");
+                (du, None, dv, None, ds)
+            };
+            let (u16, u8) = if U8 { (&[][..], p1.px8()) } else { (p1.px16(), &[][..]) };
+            let (v16, v8) = if U8 { (&[][..], p2.px8()) } else { (p2.px16(), &[][..]) };
+            (
+                Some(u16), Some(u8), Some(v16), Some(v8),
+                du16, du8, dv16, dv8, p1.stride as isize,
+            )
+        } else {
+            (
+                None, None, None, None,
+                std::ptr::null_mut(), None, std::ptr::null_mut(), None, 0,
+            )
+        };
     let uv_dir_table =
         &CDEF_UV_DIR[usize::from(seq.color.subsampling_x)][usize::from(seq.color.subsampling_y)];
     let uv_damping = damping - 1;
@@ -501,8 +532,7 @@ fn cdef_group_fast(
     let need_dir = flags::no_cdef_dirgate() || y_pri_base != 0 || uv_pri != 0;
     let dir2_ok = !flags::no_cdef_dir2()
         && !crate::video::flags::no_cdef_dir_simd()
-        && super::simd::avx2_available()
-        && !luma.is_u8();
+        && super::simd::avx2_available();
     let mut dir_row = [(0usize, 0i32); 8];
     for br in 0..block_rows {
         let r = r0 + br as i32 * CDEF_STEP_MI;
@@ -534,18 +564,30 @@ fn cdef_group_fast(
                 if dir2_ok && bc + 1 < 8 && elig[bc + 1] {
                     let ca = c0 + bc as i32 * CDEF_STEP_MI;
                     let cb = c0 + (bc + 1) as i32 * CDEF_STEP_MI;
-                    // SAFETY: 已判 AVX2 且非 u8；两块都是"内点"（上面刚判过），
+                    // SAFETY: 已判 AVX2；两块都是"内点"（上面刚判过），
                     // 8×8 样本连边距都在平面内。
                     let (d0, d1) = unsafe {
-                        super::simd::cdef_direction_avx2_x2(
-                            data_y,
-                            stride_y as usize,
-                            (ca << MI_SIZE_LOG2) as usize,
-                            (r << MI_SIZE_LOG2) as usize,
-                            (cb << MI_SIZE_LOG2) as usize,
-                            (r << MI_SIZE_LOG2) as usize,
-                            sh,
-                        )
+                        if U8 {
+                            super::simd::cdef_direction_avx2_x2_u8(
+                                data_y8,
+                                stride_y as usize,
+                                (ca << MI_SIZE_LOG2) as usize,
+                                (r << MI_SIZE_LOG2) as usize,
+                                (cb << MI_SIZE_LOG2) as usize,
+                                (r << MI_SIZE_LOG2) as usize,
+                                sh,
+                            )
+                        } else {
+                            super::simd::cdef_direction_avx2_x2(
+                                data_y16,
+                                stride_y as usize,
+                                (ca << MI_SIZE_LOG2) as usize,
+                                (r << MI_SIZE_LOG2) as usize,
+                                (cb << MI_SIZE_LOG2) as usize,
+                                (r << MI_SIZE_LOG2) as usize,
+                                sh,
+                            )
+                        }
                     };
                     dir_row[bc] = d0;
                     dir_row[bc + 1] = d1;
@@ -645,10 +687,46 @@ fn cdef_group_fast(
                     // SAFETY: 调用方保证整组 + 2 样本边距都在可见/已重建区域内，
                     // 且这块的 8 行都属于本 worker 的 `RowsSink`。
                     unsafe {
-                        if flags::no_cdef_4row() {
+                        if U8 {
+                            if flags::no_cdef_4row() {
+                                super::simd::cdef_pair16_u8(
+                                    data_y8,
+                                    stride_y,
+                                    (c << MI_SIZE_LOG2) as isize,
+                                    (r << MI_SIZE_LOG2) as isize,
+                                    8,
+                                    8,
+                                    &y_offs,
+                                    &y_taps,
+                                    pri_str,
+                                    pri_adj,
+                                    y_sec,
+                                    sec_adj,
+                                    dst_y8,
+                                    dst_stride_y,
+                                );
+                            } else {
+                                super::simd::cdef_pair16x4_u8(
+                                    data_y8,
+                                    stride_y,
+                                    (c << MI_SIZE_LOG2) as isize,
+                                    (r << MI_SIZE_LOG2) as isize,
+                                    8,
+                                    8,
+                                    &y_offs,
+                                    &y_taps,
+                                    pri_str,
+                                    pri_adj,
+                                    y_sec,
+                                    sec_adj,
+                                    dst_y8,
+                                    dst_stride_y,
+                                );
+                            }
+                        } else if flags::no_cdef_4row() {
                             // 两行一组的版本：状态少一半（不溢出寄存器）。
                             super::simd::cdef_pair16(
-                                data_y,
+                                data_y16,
                                 stride_y,
                                 (c << MI_SIZE_LOG2) as isize,
                                 (r << MI_SIZE_LOG2) as isize,
@@ -660,26 +738,26 @@ fn cdef_group_fast(
                                 pri_adj,
                                 y_sec,
                                 sec_adj,
-                                dst_y,
+                                dst_y16,
                                 dst_stride_y,
                             );
                         } else {
-                        super::simd::cdef_pair16x4(
-                            data_y,
-                            stride_y,
-                            (c << MI_SIZE_LOG2) as isize,
-                            (r << MI_SIZE_LOG2) as isize,
-                            8,
-                            8,
-                            &y_offs,
-                            &y_taps,
-                            pri_str,
-                            pri_adj,
-                            y_sec,
-                            sec_adj,
-                            dst_y,
-                            dst_stride_y,
-                        );
+                            super::simd::cdef_pair16x4(
+                                data_y16,
+                                stride_y,
+                                (c << MI_SIZE_LOG2) as isize,
+                                (r << MI_SIZE_LOG2) as isize,
+                                8,
+                                8,
+                                &y_offs,
+                                &y_taps,
+                                pri_str,
+                                pri_adj,
+                                y_sec,
+                                sec_adj,
+                                dst_y16,
+                                dst_stride_y,
+                            );
                         }
                     }
                 }
@@ -716,23 +794,49 @@ fn cdef_group_fast(
                 } as u32;
                 let x0 = ((c << MI_SIZE_LOG2) >> sub_x) as isize;
                 let y0 = ((r << MI_SIZE_LOG2) >> sub_y) as isize;
-                let du = data_u.unwrap();
-                let dv = data_v.unwrap();
                 // SAFETY: 同亮度路径；色度坐标是亮度坐标右移得到，边距只会更宽。
                 unsafe {
                     if cw == 4 && ch == 4 {
-                        super::simd::cdef_quad8_uv(
-                            du, dv, stride_uv, x0, y0, &uv_offs, &uv_taps, uv_pri, pri_adj,
-                            uv_sec, sec_adj, dst_u, dst_v, stride_uv,
+                        if U8 {
+                            let du = data_u8.unwrap();
+                            let dv = data_v8.unwrap();
+                            super::simd::cdef_quad8_u8(
+                                du, stride_uv, x0, y0, &uv_offs, &uv_taps, uv_pri, pri_adj,
+                                uv_sec, sec_adj, dst_u8.unwrap(), stride_uv,
+                            );
+                            super::simd::cdef_quad8_u8(
+                                dv, stride_uv, x0, y0, &uv_offs, &uv_taps, uv_pri, pri_adj,
+                                uv_sec, sec_adj, dst_v8.unwrap(), stride_uv,
+                            );
+                        } else {
+                            let du = data_u16.unwrap();
+                            let dv = data_v16.unwrap();
+                            super::simd::cdef_quad8_uv(
+                                du, dv, stride_uv, x0, y0, &uv_offs, &uv_taps, uv_pri, pri_adj,
+                                uv_sec, sec_adj, dst_u16, dst_v16, stride_uv,
+                            );
+                        }
+                    } else if U8 {
+                        let du = data_u8.unwrap();
+                        let dv = data_v8.unwrap();
+                        super::simd::cdef_pair16x4_u8(
+                            du, stride_uv, x0, y0, ch, cw, &uv_offs, &uv_taps, uv_pri, pri_adj,
+                            uv_sec, sec_adj, dst_u8.unwrap(), stride_uv,
+                        );
+                        super::simd::cdef_pair16x4_u8(
+                            dv, stride_uv, x0, y0, ch, cw, &uv_offs, &uv_taps, uv_pri, pri_adj,
+                            uv_sec, sec_adj, dst_v8.unwrap(), stride_uv,
                         );
                     } else {
+                        let du = data_u16.unwrap();
+                        let dv = data_v16.unwrap();
                         super::simd::cdef_pair16x4(
                             du, stride_uv, x0, y0, ch, cw, &uv_offs, &uv_taps, uv_pri, pri_adj,
-                            uv_sec, sec_adj, dst_u, stride_uv,
+                            uv_sec, sec_adj, dst_u16, stride_uv,
                         );
                         super::simd::cdef_pair16x4(
                             dv, stride_uv, x0, y0, ch, cw, &uv_offs, &uv_taps, uv_pri, pri_adj,
-                            uv_sec, sec_adj, dst_v, stride_uv,
+                            uv_sec, sec_adj, dst_v16, stride_uv,
                         );
                     }
                 }

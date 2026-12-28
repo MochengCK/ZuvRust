@@ -273,6 +273,191 @@ pub struct IntraContext {
     pub dec_flags: Option<[super::intra::DecFlags; 3]>,
 }
 
+/// 整块（三平面一起）的 8bit 整像素快路径：单参考 copy、双参考 AVERAGE。
+///
+/// 真素材里九成以上像素落在这两类里，而逐平面走 [`predict_inter`] 每次都要重做
+/// 一遍参考槽查找、warp 检查、`mv_scale` 与各种诊断开关判断。这里先把三平面全部
+/// 校验完（任何一项不满足就返回 `false`，交回原路径，不会写坏像素），再直接调
+/// 已有的 SIMD 矩形核写三张平面。语义与 [`predict_inter`] 的对应直写分支逐位等价：
+/// 只处理 8bit、非缩放、整像素、无 warp、非 OBMC/interintra、块尺寸 ≥ 8。
+#[allow(clippy::too_many_arguments)]
+fn try_whole_block_fast(
+    frame: &mut CurrFrame,
+    grid: &BlockGrid,
+    seq: &SequenceHeader,
+    fh: &FrameHeader,
+    refs: &[Option<std::sync::Arc<CurrFrame>>; 8],
+    info: &BlockInfo,
+    mi_row: i32,
+    mi_col: i32,
+    warp: &WarpPlan,
+    _bufs: &mut PredScratch,
+) -> Result<bool> {
+    let bsize = info.mi_size;
+    let bw = block_width(bsize);
+    let bh = block_height(bsize);
+    if bw < 8 || bh < 8
+        || seq.color.bit_depth != 8
+        || fh.use_superres
+        || info.interintra
+        || info.motion_mode == super::block::OBMC
+        || flags::trace_pred()
+        || flags::mc_stats()
+        || flags::no_whole_block_pred()
+        || !simd::avx2_available()
+        || frame.planes[0].is_u8()
+    {
+        return Ok(false);
+    }
+    let num_planes = if seq.color.mono_chrome { 1 } else { 3 };
+    let gi = grid.idx(mi_row, mi_col);
+    let ref0_type = grid.ref_frames[gi][0];
+    if ref0_type <= INTRA_FRAME {
+        return Ok(false);
+    }
+    let is_compound = grid.ref_frames[gi][1] > INTRA_FRAME;
+    let ref0_idx = ref_slot(fh, ref0_type)? as usize;
+    let Some(rf0) = refs[ref0_idx].as_ref() else {
+        return Ok(false);
+    };
+    let rf0_u8 = rf0.planes[0].is_u8();
+    // 只处理参考帧按 u8 存储的常规路径（`ME_PLANE_U8=0` 诊断时回退）。
+    if !rf0_u8 {
+        return Ok(false);
+    }
+    let mv0 = grid.mvs[gi][0];
+
+    if !is_compound {
+        if flags::no_direct_pred() || flags::no_rect_copy() || warp.use_warp[0] != 0 {
+            return Ok(false);
+        }
+        let mut starts = [(0i64, 0i64); 3];
+        let mut whs = [(0usize, 0usize); 3];
+        for plane in 0..num_planes as u8 {
+            let sub_x = sub_x_of(plane, seq);
+            let sub_y = sub_y_of(plane, seq);
+            let pw = (bw >> sub_x) as usize;
+            let ph = (bh >> sub_y) as usize;
+            let x = ((mi_col >> sub_x) * 4) as i32;
+            let y = ((mi_row >> sub_y) * 4) as i32;
+            let (sx, sy, stx, sty) =
+                mv_scale(rf0, fh, plane, x, y, mv0, sub_x, sub_y)?;
+            if stx != (1 << SCALE_SUBPEL_BITS)
+                || sty != (1 << SCALE_SUBPEL_BITS)
+                || ((sx >> 6) & i64::from(SUBPEL_MASK)) != 0
+                || ((sy >> 6) & i64::from(SUBPEL_MASK)) != 0
+            {
+                return Ok(false);
+            }
+            let x0 = sx >> SCALE_SUBPEL_BITS;
+            let y0 = sy >> SCALE_SUBPEL_BITS;
+            let rp = &rf0.planes[plane as usize];
+            if x0 < 0 || y0 < 0 || x0 + pw as i64 > rp.w as i64 || y0 + ph as i64 > rp.h as i64 {
+                return Ok(false);
+            }
+            starts[plane as usize] = (x0, y0);
+            whs[plane as usize] = (pw, ph);
+        }
+        for plane in 0..num_planes {
+            let sub_x = sub_x_of(plane as u8, seq);
+            let sub_y = sub_y_of(plane as u8, seq);
+            let x = ((mi_col >> sub_x) * 4) as usize;
+            let y = ((mi_row >> sub_y) * 4) as usize;
+            let (x0, y0) = starts[plane];
+            let (pw, ph) = whs[plane];
+            let rp = &rf0.planes[plane];
+            let dp = &mut frame.planes[plane];
+            let (dptr, dstride) = (dp.px16_mut().as_mut_ptr(), dp.stride);
+            let dst = unsafe { dptr.add(y * dstride + x) };
+            // SAFETY: 已判 AVX2；参考窗口已校验在源平面内，目标块在重建帧平面（含 pad）内。
+            unsafe {
+                let sp = &rp.px8()[y0 as usize * rp.stride + x0 as usize];
+                simd::copy_rect_u8_to_u16(
+                    dst, dstride, sp as *const u8, rp.stride, pw, ph,
+                );
+            }
+        }
+        return Ok(true);
+    }
+
+    // 复合 AVERAGE + 双整像素
+    if flags::no_direct_comp_avg()
+        || grid.compound_types[gi] != super::block::COMPOUND_AVERAGE
+        || warp.use_warp[0] != 0
+        || warp.use_warp[1] != 0
+    {
+        return Ok(false);
+    }
+    let ref1_type = grid.ref_frames[gi][1];
+    let ref1_idx = ref_slot(fh, ref1_type)? as usize;
+    let Some(rf1) = refs[ref1_idx].as_ref() else {
+        return Ok(false);
+    };
+    if !rf1.planes[0].is_u8() {
+        return Ok(false);
+    }
+    let mv1 = grid.mvs[gi][1];
+    let mut starts = [[(0i64, 0i64); 2]; 3];
+    let mut whs = [(0usize, 0usize); 3];
+    for plane in 0..num_planes as u8 {
+        let sub_x = sub_x_of(plane, seq);
+        let sub_y = sub_y_of(plane, seq);
+        let pw = (bw >> sub_x) as usize;
+        let ph = (bh >> sub_y) as usize;
+        let x = ((mi_col >> sub_x) * 4) as i32;
+        let y = ((mi_row >> sub_y) * 4) as i32;
+        let rfs = [rf0, rf1];
+        let mvs = [mv0, mv1];
+        for list in 0..2 {
+            let (sx, sy, stx, sty) =
+                mv_scale(rfs[list], fh, plane, x, y, mvs[list], sub_x, sub_y)?;
+            if stx != (1 << SCALE_SUBPEL_BITS)
+                || sty != (1 << SCALE_SUBPEL_BITS)
+                || ((sx >> 6) & i64::from(SUBPEL_MASK)) != 0
+                || ((sy >> 6) & i64::from(SUBPEL_MASK)) != 0
+            {
+                return Ok(false);
+            }
+            let x0 = sx >> SCALE_SUBPEL_BITS;
+            let y0 = sy >> SCALE_SUBPEL_BITS;
+            let rp = &rfs[list].planes[plane as usize];
+            if !rp.is_u8()
+                || x0 < 0
+                || y0 < 0
+                || x0 + pw as i64 > rp.w as i64
+                || y0 + ph as i64 > rp.h as i64
+            {
+                return Ok(false);
+            }
+            starts[plane as usize][list] = (x0, y0);
+        }
+        whs[plane as usize] = (pw, ph);
+    }
+    for plane in 0..num_planes {
+        let sub_x = sub_x_of(plane as u8, seq);
+        let sub_y = sub_y_of(plane as u8, seq);
+        let x = ((mi_col >> sub_x) * 4) as usize;
+        let y = ((mi_row >> sub_y) * 4) as usize;
+        let (pw, ph) = whs[plane];
+        let (x0, y0) = starts[plane][0];
+        let (x1, y1) = starts[plane][1];
+        let p0 = &rf0.planes[plane];
+        let p1 = &rf1.planes[plane];
+        let dp = &mut frame.planes[plane];
+        let (dptr, dstride) = (dp.px16_mut().as_mut_ptr(), dp.stride);
+        // SAFETY: 已判 AVX2；两路窗口均已校验在各自参考平面内，目标块在重建平面内。
+        unsafe {
+            let s0 = p0.px8().as_ptr().add(y0 as usize * p0.stride + x0 as usize);
+            let s1 = p1.px8().as_ptr().add(y1 as usize * p1.stride + x1 as usize);
+            simd::comp_avg_rows_u8(
+                s0, p0.stride, 0, 0, s1, p1.stride, 0, 0,
+                dptr, dstride, x, y, pw, ph,
+            );
+        }
+    }
+    Ok(true)
+}
+
 /// `compute_prediction( )` 的帧间部分（§7.11.2）。
 ///
 /// 只在 `is_inter` 时调用；帧内块的预测仍在 `transform_block` 里按变换块做。
@@ -295,6 +480,11 @@ pub fn compute_prediction(
 ) -> Result<()> {
     if info.use_intrabc {
         return predict_intrabc(frame, seq, fh, info, r, c, pred_bufs);
+    }
+    if try_whole_block_fast(
+        frame, grid, seq, fh, refs, info, r, c, warp, pred_bufs,
+    )? {
+        return Ok(());
     }
     let bsize = info.mi_size;
     let mi_row = r;

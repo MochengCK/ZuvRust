@@ -612,6 +612,29 @@ mod x86 {
             let out_row = op.add(r * wu);
             let mut c = 0usize;
             if interior_x {
+                // δ 相位（横向整像素）：`Round2(128·s, 3) = 16·s`（`round == 3` 是
+                // 8bit 的唯一取值；其他 round 留给下面的通用 mullo 路径）。
+                if *coef == [0, 0, 0, 128, 0, 0, 0, 0] && round == 3 {
+                    while c + 16 <= wu {
+                        let p = row.offset(base + c as isize);
+                        let s8 = _mm_loadu_si128(p as *const __m128i);
+                        let s = _mm256_slli_epi16::<4>(_mm256_cvtepu8_epi16(s8));
+                        _mm256_storeu_si256(out_row.add(c) as *mut __m256i, s);
+                        c += 16;
+                    }
+                    while c + 8 <= wu {
+                        let p = row.offset(base + c as isize);
+                        let s8 = _mm_loadl_epi64(p as *const __m128i);
+                        let s = _mm_slli_epi16::<4>(_mm_cvtepu8_epi16(s8));
+                        _mm_storeu_si128(out_row.add(c) as *mut __m128i, s);
+                        c += 8;
+                    }
+                    while c < wu {
+                        *out_row.add(c) = i16::from(*row.offset(base + c as isize)) << 4;
+                        c += 1;
+                    }
+                    continue;
+                }
                 while c + 16 <= wu {
                     let p = row.offset(base + c as isize - 3);
                     let mut acc = _mm256_set1_epi16(super::HORIZ16_BIAS);
@@ -2392,6 +2415,227 @@ mod x86 {
                     _mm_storeu_si128(d as *mut __m128i, *v);
                 } else {
                     _mm_storel_epi64(d as *mut __m128i, *v);
+                }
+            }
+            r += 4;
+        }
+    }
+
+    /// [`cdef_pair16x4`] 的 **u8 源/目标版**（`ME_PLANE_U8`，一次 4 行 × 8 列）。
+    ///
+    /// 像素算术与 u16 版逐条相同，只是把 8 个样本从 `u8` 零扩展进 `i16`；
+    /// 写回时 `packus` 回 `u8`（结果恒在 0..=255）。同样按"主/次档是否为 0"
+    /// 做 const 分派，省掉强度为 0 那一档的整条约束链。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn cdef_pair16x4_u8(
+        data: &[u8],
+        stride: isize,
+        x0: isize,
+        y0: isize,
+        h: usize,
+        wu: usize,
+        offs: &[isize; super::CDEF_CANDS],
+        taps: &[i32; super::CDEF_CANDS],
+        pri_thr: i32,
+        pri_adj: u32,
+        sec_thr: i32,
+        sec_adj: u32,
+        dst: *mut u8,
+        dst_stride: isize,
+    ) {
+        macro_rules! call {
+            ($($t:tt)*) => {
+                cdef_pair16x4_u8_impl::<$($t)*>(
+                    data, stride, x0, y0, h, wu, offs, taps, pri_thr, pri_adj, sec_thr, sec_adj,
+                    dst, dst_stride,
+                )
+            };
+        }
+        if crate::video::flags::no_cdef_str_spec() || (pri_thr != 0) == (sec_thr != 0) {
+            call!(true, true)
+        } else if pri_thr == 0 {
+            call!(false, true)
+        } else {
+            call!(true, false)
+        }
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load8_u8(p: *const u8) -> __m128i {
+        use std::arch::x86_64::*;
+        _mm_cvtepu8_epi16(_mm_loadl_epi64(p as *const __m128i))
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn cdef_pair16x4_u8_impl<const PRI: bool, const SEC: bool>(
+        data: &[u8],
+        stride: isize,
+        x0: isize,
+        y0: isize,
+        h: usize,
+        wu: usize,
+        offs: &[isize; super::CDEF_CANDS],
+        taps: &[i32; super::CDEF_CANDS],
+        pri_thr: i32,
+        pri_adj: u32,
+        sec_thr: i32,
+        sec_adj: u32,
+        dst: *mut u8,
+        dst_stride: isize,
+    ) {
+        use std::arch::x86_64::*;
+        debug_assert!(wu == 4 || wu == 8);
+        debug_assert!(h % 4 == 0 && h >= 4);
+        let base = data.as_ptr();
+        let zero = _mm256_setzero_si256();
+        let one = _mm256_set1_epi16(1);
+        let eight = _mm256_set1_epi16(8);
+        let pri_t = _mm256_set1_epi16(pri_thr as i16);
+        let sec_t = _mm256_set1_epi16(sec_thr as i16);
+        let pri_s = _mm_cvtsi32_si128(pri_adj as i32);
+        let sec_s = _mm_cvtsi32_si128(sec_adj as i32);
+        let pri_taps = [
+            _mm256_set1_epi16(taps[0] as i16),
+            _mm256_set1_epi16(taps[2] as i16),
+        ];
+        let sec_taps = [
+            _mm256_set1_epi16(taps[4] as i16),
+            _mm256_set1_epi16(taps[8] as i16),
+        ];
+        let load_pair = |p0: *const u8, p1: *const u8| -> __m256i {
+            _mm256_set_m128i(load8_u8(p1), load8_u8(p0))
+        };
+        let mut r = 0usize;
+        while r < h {
+            let off0 = (y0 + r as isize) * stride + x0;
+            let off1 = off0 + stride;
+            let off2 = off1 + stride;
+            let off3 = off2 + stride;
+            let cur_a = load_pair(base.offset(off0), base.offset(off1));
+            let cur_b = load_pair(base.offset(off2), base.offset(off3));
+            let mut acc_a = zero;
+            let mut acc_b = zero;
+            let mut mx_a = cur_a;
+            let mut mx_b = cur_b;
+            let mut mn_a = cur_a;
+            let mut mn_b = cur_b;
+            if PRI {
+                for grp in 0..2usize {
+                    let mut ga = zero;
+                    let mut gb = zero;
+                    for k in 0..2usize {
+                        let o = offs[grp * 2 + k];
+                        let cand_a = load_pair(base.offset(off0 + o), base.offset(off1 + o));
+                        let cand_b = load_pair(base.offset(off2 + o), base.offset(off3 + o));
+                        let diff_a = _mm256_sub_epi16(cand_a, cur_a);
+                        let mag_a = _mm256_abs_epi16(diff_a);
+                        let t_a = _mm256_min_epu16(
+                            _mm256_subs_epu16(pri_t, _mm256_sra_epi16(mag_a, pri_s)),
+                            mag_a,
+                        );
+                        ga = _mm256_add_epi16(ga, _mm256_sign_epi16(t_a, diff_a));
+                        mx_a = _mm256_max_epi16(mx_a, cand_a);
+                        mn_a = _mm256_min_epi16(mn_a, cand_a);
+
+                        let diff_b = _mm256_sub_epi16(cand_b, cur_b);
+                        let mag_b = _mm256_abs_epi16(diff_b);
+                        let t_b = _mm256_min_epu16(
+                            _mm256_subs_epu16(pri_t, _mm256_sra_epi16(mag_b, pri_s)),
+                            mag_b,
+                        );
+                        gb = _mm256_add_epi16(gb, _mm256_sign_epi16(t_b, diff_b));
+                        mx_b = _mm256_max_epi16(mx_b, cand_b);
+                        mn_b = _mm256_min_epi16(mn_b, cand_b);
+                    }
+                    acc_a = _mm256_add_epi16(acc_a, _mm256_mullo_epi16(ga, pri_taps[grp]));
+                    acc_b = _mm256_add_epi16(acc_b, _mm256_mullo_epi16(gb, pri_taps[grp]));
+                }
+            } else {
+                for c in 0..4usize {
+                    let o = offs[c];
+                    let cand_a = load_pair(base.offset(off0 + o), base.offset(off1 + o));
+                    let cand_b = load_pair(base.offset(off2 + o), base.offset(off3 + o));
+                    mx_a = _mm256_max_epi16(mx_a, cand_a);
+                    mn_a = _mm256_min_epi16(mn_a, cand_a);
+                    mx_b = _mm256_max_epi16(mx_b, cand_b);
+                    mn_b = _mm256_min_epi16(mn_b, cand_b);
+                }
+            }
+            if SEC {
+                for grp in 0..2usize {
+                    let mut ga = zero;
+                    let mut gb = zero;
+                    for k in 0..4usize {
+                        let o = offs[4 + grp * 4 + k];
+                        let cand_a = load_pair(base.offset(off0 + o), base.offset(off1 + o));
+                        let cand_b = load_pair(base.offset(off2 + o), base.offset(off3 + o));
+                        let diff_a = _mm256_sub_epi16(cand_a, cur_a);
+                        let mag_a = _mm256_abs_epi16(diff_a);
+                        let t_a = _mm256_min_epu16(
+                            _mm256_subs_epu16(sec_t, _mm256_sra_epi16(mag_a, sec_s)),
+                            mag_a,
+                        );
+                        ga = _mm256_add_epi16(ga, _mm256_sign_epi16(t_a, diff_a));
+                        mx_a = _mm256_max_epi16(mx_a, cand_a);
+                        mn_a = _mm256_min_epi16(mn_a, cand_a);
+
+                        let diff_b = _mm256_sub_epi16(cand_b, cur_b);
+                        let mag_b = _mm256_abs_epi16(diff_b);
+                        let t_b = _mm256_min_epu16(
+                            _mm256_subs_epu16(sec_t, _mm256_sra_epi16(mag_b, sec_s)),
+                            mag_b,
+                        );
+                        gb = _mm256_add_epi16(gb, _mm256_sign_epi16(t_b, diff_b));
+                        mx_b = _mm256_max_epi16(mx_b, cand_b);
+                        mn_b = _mm256_min_epi16(mn_b, cand_b);
+                    }
+                    acc_a = _mm256_add_epi16(acc_a, _mm256_mullo_epi16(ga, sec_taps[grp]));
+                    acc_b = _mm256_add_epi16(acc_b, _mm256_mullo_epi16(gb, sec_taps[grp]));
+                }
+            } else {
+                for c in 4..12usize {
+                    let o = offs[c];
+                    let cand_a = load_pair(base.offset(off0 + o), base.offset(off1 + o));
+                    let cand_b = load_pair(base.offset(off2 + o), base.offset(off3 + o));
+                    mx_a = _mm256_max_epi16(mx_a, cand_a);
+                    mn_a = _mm256_min_epi16(mn_a, cand_a);
+                    mx_b = _mm256_max_epi16(mx_b, cand_b);
+                    mn_b = _mm256_min_epi16(mn_b, cand_b);
+                }
+            }
+            let adj_a = _mm256_and_si256(_mm256_cmpgt_epi16(zero, acc_a), one);
+            let va = _mm256_add_epi16(
+                cur_a,
+                _mm256_srai_epi16::<4>(_mm256_add_epi16(
+                    _mm256_sub_epi16(eight, adj_a),
+                    acc_a,
+                )),
+            );
+            let va = _mm256_min_epi16(_mm256_max_epi16(va, mn_a), mx_a);
+            let adj_b = _mm256_and_si256(_mm256_cmpgt_epi16(zero, acc_b), one);
+            let vb = _mm256_add_epi16(
+                cur_b,
+                _mm256_srai_epi16::<4>(_mm256_add_epi16(
+                    _mm256_sub_epi16(eight, adj_b),
+                    acc_b,
+                )),
+            );
+            let vb = _mm256_min_epi16(_mm256_max_epi16(vb, mn_b), mx_b);
+            let parts = [
+                _mm256_castsi256_si128(va),
+                _mm256_extracti128_si256::<1>(va),
+                _mm256_castsi256_si128(vb),
+                _mm256_extracti128_si256::<1>(vb),
+            ];
+            for (i, v) in parts.iter().enumerate() {
+                let packed = _mm_packus_epi16(*v, *v);
+                let d = dst.offset((y0 + (r + i) as isize) * dst_stride + x0);
+                if wu == 8 {
+                    _mm_storel_epi64(d as *mut __m128i, packed);
+                } else {
+                    (d as *mut u32).write_unaligned(_mm_cvtsi128_si32(packed) as u32);
                 }
             }
             r += 4;
@@ -6017,6 +6261,86 @@ unsafe fn vt_adst_output_permute<const I32: bool>(v: &mut [__m256i], n: u32) {
 
     /// 整块 u16 → u8 收窄（`packus` 饱和：调用方保证样本 ≤ 255）。
     #[target_feature(enable = "avx2")]
+    /// u8 矩形按行拷贝（每 32 字节一个 AVX2 load/store；尾部 16+8/标量）。
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn copy_rows_u8(
+        dst: *mut u8,
+        dstride: usize,
+        src: *const u8,
+        sstride: usize,
+        w: usize,
+        h: usize,
+    ) {
+        use std::arch::x86_64::*;
+        for y in 0..h {
+            let s = src.add(y * sstride);
+            let d = dst.add(y * dstride);
+            let mut x = 0usize;
+            while x + 32 <= w {
+                let v = _mm256_loadu_si256(s.add(x) as *const __m256i);
+                _mm256_storeu_si256(d.add(x) as *mut __m256i, v);
+                x += 32;
+            }
+            while x + 16 <= w {
+                let v = _mm_loadu_si128(s.add(x) as *const __m128i);
+                _mm_storeu_si128(d.add(x) as *mut __m128i, v);
+                x += 16;
+            }
+            while x < w {
+                *d.add(x) = *s.add(x);
+                x += 1;
+            }
+        }
+    }
+
+    /// 整平面 4:2:0 NV12 的 U/V 交错（逐行，内部按行调 AVX2 内核）。
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn interleave_uv_420_u8(
+        dst: *mut u8,
+        dstride: usize,
+        u: *const u8,
+        ustride: usize,
+        v: *const u8,
+        vstride: usize,
+        w: usize,
+        h: usize,
+    ) {
+        for y in 0..h {
+            interleave_uv_row_u8(
+                dst.add(y * dstride),
+                u.add(y * ustride),
+                v.add(y * vstride),
+                w,
+            );
+        }
+    }
+
+    /// 4:2:0 NV12 色度交错：每行把 `u[x]`、`v[x]` 写成交错对。
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn interleave_uv_row_u8(
+        dst: *mut u8,
+        u: *const u8,
+        v: *const u8,
+        w: usize,
+    ) {
+        use std::arch::x86_64::*;
+        let mut x = 0usize;
+        while x + 16 <= w {
+            let ua = _mm_loadu_si128(u.add(x) as *const __m128i);
+            let va = _mm_loadu_si128(v.add(x) as *const __m128i);
+            let lo = _mm_unpacklo_epi8(ua, va);
+            let hi = _mm_unpackhi_epi8(ua, va);
+            _mm_storeu_si128(dst.add(2 * x) as *mut __m128i, lo);
+            _mm_storeu_si128(dst.add(2 * x + 16) as *mut __m128i, hi);
+            x += 16;
+        }
+        while x < w {
+            *dst.add(2 * x) = *u.add(x);
+            *dst.add(2 * x + 1) = *v.add(x);
+            x += 1;
+        }
+    }
+
     pub(crate) unsafe fn narrow_u16_to_u8(dst: *mut u8, src: *const u16, n: usize) {
         use std::arch::x86_64::*;
         let mut i = 0usize;
@@ -6271,7 +6595,7 @@ unsafe fn vt_adst_output_permute<const I32: bool>(v: &mut [__m256i], n: u32) {
 #[allow(unused_imports)]
 pub(crate) use x86::{
     diffwtd_mask8,
-    cdef_direction_avx2, cdef_pair16, cdef_pair16_u8, cdef_pair16x4, cdef_quad8,
+    cdef_direction_avx2, cdef_pair16, cdef_pair16_u8, cdef_pair16x4, cdef_pair16x4_u8, cdef_quad8,
     cdef_quad8_u8, cdef_quad8_uv,
     deblock_edge4, deblock_edge4_u8, deblock_edge8_h_u8,
     cdef_direction_avx2_u8, cdef_direction_avx2_x2_u8,
@@ -6288,7 +6612,7 @@ pub(crate) use x86::{
     wiener_vert_row,
     intra_smooth_row, cdef_direction_avx2_x2, copy_rect_u16, copy_rect_u8_to_u16,
     narrow_u16_to_u8, widen_u8_to_u16, comp_avg_rows_u8, add_const_plane, sgr_proj_row8,
-    narrow_u16_u8_rows,
+    narrow_u16_u8_rows, interleave_uv_row_u8, copy_rows_u8, interleave_uv_420_u8,
 };
 
 /// 非 x86_64：没有 AVX2 内核，`avx2_available()` 恒为 false ⇒ 这两个入口
@@ -6785,6 +7109,17 @@ pub(crate) unsafe fn cdef_pair16_u8(
 ) {
 }
 
+/// 非 x86_64：见 [`cdef_pair16x4_u8`]（`avx2_available()` 恒假 ⇒ 永不执行）。
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn cdef_pair16x4_u8(
+    _data: &[u8], _stride: isize, _x0: isize, _y0: isize, _h: usize, _wu: usize,
+    _offs: &[isize; CDEF_CANDS], _taps: &[i32; CDEF_CANDS],
+    _pri_thr: i32, _pri_adj: u32, _sec_thr: i32, _sec_adj: u32,
+    _dst: *mut u8, _dst_stride: isize,
+) {
+}
+
 /// 非 x86_64 的去块桩（`avx2_available()` 恒假 ⇒ `deblock` 走标量 `filter_edge`）。
 #[cfg(not(target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
@@ -6895,6 +7230,18 @@ pub(crate) unsafe fn comp_avg_rows_u8(
 }
 
 /// 非 x86_64：见 [`narrow_u16_to_u8`]。
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) unsafe fn interleave_uv_row_u8(_dst: *mut u8, _u: *const u8, _v: *const u8, _w: usize) {}
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) unsafe fn copy_rows_u8(
+    _dst: *mut u8, _dstride: usize, _src: *const u8, _sstride: usize, _w: usize, _h: usize,
+) {}
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) unsafe fn interleave_uv_420_u8(
+    _dst: *mut u8, _dstride: usize, _u: *const u8, _ustride: usize,
+    _v: *const u8, _vstride: usize, _w: usize, _h: usize,
+) {}
+
 #[cfg(not(target_arch = "x86_64"))]
 pub(crate) unsafe fn narrow_u16_to_u8(_dst: *mut u8, _src: *const u16, _n: usize) {}
 
@@ -7712,6 +8059,109 @@ mod tests {
         }
         assert_eq!(over_128, 48, "Σ|c| > 128 的相位个数（2026-10-03 实测 48/96）");
         assert_eq!(worst_abs, 240, "最坏 Σ|c|（2026-10-03 实测 240）");
+    }
+
+    /// `mc_horiz_rows_8bpc_u8`（含 δ 相位快路径、边界钳位）
+    /// 必须与标量式逐位一致，宽度覆盖 4/8/12/16/20/24/28/32/40/48/64。
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn mc_horiz_rows_u8_matches_scalar_for_every_width_and_phase() {
+        use crate::video::inter::SUBPEL_FILTERS;
+        if !avx2_available() {
+            return;
+        }
+        const STRIDE: usize = 160;
+        const ROWS: usize = 16;
+        let data: Vec<u8> = (0..STRIDE * ROWS)
+            .map(|i| ((i * 73 + (i / STRIDE) * 19 + 5) % 256) as u8)
+            .collect();
+        let last_x = STRIDE as i64 - 1;
+        let last_y = ROWS as i64 - 1;
+        let widths = [4usize, 8, 12, 16, 20, 24, 28, 32, 40, 48, 64];
+        for group in SUBPEL_FILTERS.iter() {
+            for coef in group.iter() {
+                for &wu in &widths {
+                    let h = 5usize;
+                    let base = 8isize;
+                    let y0 = 2i64;
+                    let mut out = vec![0i16; h * wu];
+                    // SAFETY: 已判 AVX2；base+wu+3 = 75 ≤ last_x，`out` 大小正确，
+                    // 每行读取均由内核按 last_y 钳位。
+                    unsafe {
+                        x86::mc_horiz_rows_8bpc_u8(
+                            &data,
+                            STRIDE,
+                            y0,
+                            last_y,
+                            h,
+                            base,
+                            wu,
+                            coef,
+                            3,
+                            true,
+                            last_x,
+                            &mut out,
+                        );
+                    }
+                    for r in 0..h {
+                        let sy = (y0 + r as i64 - 3).clamp(0, last_y) as usize;
+                        for c in 0..wu {
+                            let mut s = 0i32;
+                            for (t, k) in coef.iter().enumerate() {
+                                let sx = (base + c as isize + t as isize - 3) as usize;
+                                s += *k as i32 * i32::from(data[sy * STRIDE + sx]);
+                            }
+                            let want = ((s + 4) >> 3) as i16;
+                            assert_eq!(
+                                out[r * wu + c], want,
+                                "内点 wu={wu} r={r} c={c} coef={coef:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // 边界钳位路径：窗口贴近左/右边界，走 scratch 分支。
+        let coef = SUBPEL_FILTERS[0][7];
+        for &wu in &[4usize, 8, 16, 32] {
+            let h = 4usize;
+            let base = 0isize;
+            let last_x_edge = 20i64;
+            let mut out = vec![0i16; h * wu];
+            // SAFETY: 源行宽 160 ≥ 32，边界钳位落在 [0, 20]，`out` 大小正确。
+            unsafe {
+                x86::mc_horiz_rows_8bpc_u8(
+                    &data,
+                    STRIDE,
+                    2,
+                    last_y,
+                    h,
+                    base,
+                    wu,
+                    &coef,
+                    3,
+                    false,
+                    last_x_edge,
+                    &mut out,
+                );
+            }
+            for r in 0..h {
+                let sy = (2i64 + r as i64 - 3).clamp(0, last_y) as usize;
+                for c in 0..wu {
+                    let mut s = 0i32;
+                    for (t, k) in coef.iter().enumerate() {
+                        let sx = (base + c as isize + t as isize - 3)
+                            .clamp(0, last_x_edge as isize) as usize;
+                        s += *k as i32 * i32::from(data[sy * STRIDE + sx]);
+                    }
+                    assert_eq!(
+                        out[r * wu + c],
+                        ((s + 4) >> 3) as i16,
+                        "边界 wu={wu} r={r} c={c}"
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(target_arch = "x86_64")]

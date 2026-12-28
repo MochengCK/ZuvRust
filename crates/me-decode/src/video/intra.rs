@@ -250,6 +250,20 @@ impl Plane {
         Self::new_impl(w, h, bit_depth, true)
     }
 
+    /// 8bit u8 平面：只取池缓冲，**不填 padding**。调用方必须立即覆盖全部样本
+    /// （[`CurrFrame::to_u8_copy`] 会把 u16 整平面 —— 含 padding —— 全部收窄写入）。
+    fn new_u8_no_fill(w: usize, h: usize, bit_depth: u8) -> Self {
+        debug_assert!(bit_depth <= 8 && flags::plane_u8());
+        let stride = w + PLANE_PAD;
+        let rows = h + PLANE_PAD;
+        let n = stride * rows;
+        let data = match super::pool::take_u8(n) {
+            Some(v) => v,
+            None => vec![0u8; n],
+        };
+        Self { data: PxBuf::U8(data), stride, w, h, bit_depth }
+    }
+
     fn new_impl(w: usize, h: usize, bit_depth: u8, force_u16: bool) -> Self {
         let mid = 1u16 << (bit_depth - 1);
         let stride = w + PLANE_PAD;
@@ -1340,23 +1354,11 @@ impl CurrFrame {
     /// `PLANE_PAD` 行白拷了（1080p：亮度 6.25%、色度 11.8% 的拷贝量）。
     pub fn clone_visible(&self) -> Self {
         let planes = self.planes.iter().map(|p| p.clone_visible()).collect();
-        let decoded = self
-            .decoded
-            .iter()
-            .map(|src| {
-                let mut v = if flags::no_decoded_pool() {
-                    vec![0u8; src.len()]
-                } else {
-                    super::pool::take_u8(src.len()).unwrap_or_else(|| vec![0u8; src.len()])
-                };
-                v.copy_from_slice(src);
-                v
-            })
-            .collect();
+        // CDEF 输出只供上采样/LR/参考帧使用，不会被重建；`decoded` 网格不需要拷。
         Self {
             planes,
-            decoded,
-            decoded_cols: self.decoded_cols.clone(),
+            decoded: Vec::new(),
+            decoded_cols: Vec::new(),
             sub_x: self.sub_x,
             sub_y: self.sub_y,
             num_planes: self.num_planes,
@@ -1382,7 +1384,7 @@ impl CurrFrame {
         num_planes: usize,
         bit_depth: u8,
     ) -> Self {
-        Self::new_impl(width, height, sub_x, sub_y, num_planes, bit_depth, false)
+        Self::new_impl(width, height, sub_x, sub_y, num_planes, bit_depth, false, false)
     }
 
     /// 强制 u16 平面的帧（AV1 重建期与滤镜桥接用）。
@@ -1394,7 +1396,75 @@ impl CurrFrame {
         num_planes: usize,
         bit_depth: u8,
     ) -> Self {
-        Self::new_impl(width, height, sub_x, sub_y, num_planes, bit_depth, true)
+        Self::new_impl(width, height, sub_x, sub_y, num_planes, bit_depth, true, false)
+    }
+
+    /// 8bit u8 帧（不填平面 padding，供整平面覆写式转换使用）。
+    ///
+    /// 滤镜/参考帧**不会再被重建**，不需要 `decoded` 网格：1080p 每帧省掉约
+    /// 190 KB 的网格分配/清零（`to_u8_copy` 每帧都会调）。
+    fn new_u8_raw(
+        width: usize,
+        height: usize,
+        sub_x: bool,
+        sub_y: bool,
+        num_planes: usize,
+        bit_depth: u8,
+    ) -> Self {
+        Self::new_impl_planes_only(width, height, sub_x, sub_y, num_planes, bit_depth, false, true)
+    }
+
+    /// 只建平面、不建 `decoded` 网格的帧（滤镜输出/LR 输出/参考帧用；不会被重建）。
+    pub(crate) fn new_planes_only(
+        width: usize,
+        height: usize,
+        sub_x: bool,
+        sub_y: bool,
+        num_planes: usize,
+        bit_depth: u8,
+        force_u16: bool,
+    ) -> Self {
+        Self::new_impl_planes_only(
+            width, height, sub_x, sub_y, num_planes, bit_depth, force_u16, false,
+        )
+    }
+
+    fn new_impl_planes_only(
+        width: usize,
+        height: usize,
+        sub_x: bool,
+        sub_y: bool,
+        num_planes: usize,
+        bit_depth: u8,
+        force_u16: bool,
+        raw_u8: bool,
+    ) -> Self {
+        let mut planes = Vec::with_capacity(num_planes);
+        for plane in 0..num_planes {
+            let (pw, ph) = if plane == 0 {
+                (width, height)
+            } else {
+                (
+                    (width + usize::from(sub_x)) >> u32::from(sub_x),
+                    (height + usize::from(sub_y)) >> u32::from(sub_y),
+                )
+            };
+            planes.push(if force_u16 {
+                Plane::new_u16(pw, ph, bit_depth)
+            } else if raw_u8 {
+                Plane::new_u8_no_fill(pw, ph, bit_depth)
+            } else {
+                Plane::new(pw, ph, bit_depth)
+            });
+        }
+        Self {
+            planes,
+            decoded: Vec::new(),
+            decoded_cols: Vec::new(),
+            sub_x,
+            sub_y,
+            num_planes,
+        }
     }
 
     fn new_impl(
@@ -1405,6 +1475,7 @@ impl CurrFrame {
         num_planes: usize,
         bit_depth: u8,
         force_u16: bool,
+        raw_u8: bool,
     ) -> Self {
         let mut planes = Vec::with_capacity(num_planes);
         let mut decoded = Vec::with_capacity(num_planes);
@@ -1418,7 +1489,13 @@ impl CurrFrame {
                     (height + usize::from(sub_y)) >> u32::from(sub_y),
                 )
             };
-            planes.push(if force_u16 { Plane::new_u16(pw, ph, bit_depth) } else { Plane::new(pw, ph, bit_depth) });
+            planes.push(if force_u16 {
+                Plane::new_u16(pw, ph, bit_depth)
+            } else if raw_u8 {
+                Plane::new_u8_no_fill(pw, ph, bit_depth)
+            } else {
+                Plane::new(pw, ph, bit_depth)
+            });
             let cols = pw.div_ceil(4);
             decoded_cols.push(cols);
             let n = cols * ph.div_ceil(4);
@@ -1479,7 +1556,9 @@ impl CurrFrame {
 
     /// 整帧收窄成 u8 的副本（`ME_PLANE_U8` 打开时 8bit 帧得到 u8 平面）。
     pub fn to_u8_copy(&self) -> CurrFrame {
-        let mut out = CurrFrame::new(
+        // 目标帧全部样本（含 padding）都会被下面的收窄/拷贝覆写，省掉构造时的
+        // padding 填充（1080p 每帧约 0.6 MB 白写）。
+        let mut out = CurrFrame::new_u8_raw(
             self.planes[0].w,
             self.planes[0].h,
             self.sub_x,
@@ -1493,19 +1572,35 @@ impl CurrFrame {
             if d.is_u8() {
                 if s.is_u8() {
                     d.px8_mut().copy_from_slice(s.px8());
-                } else if super::simd::avx2_available() {
-                    // SAFETY: 已判 AVX2；两缓冲同长（同一帧尺寸）。
-                    let n = s.px16().len();
-                    unsafe {
-                        super::simd::narrow_u16_to_u8(
-                            d.px8_mut().as_mut_ptr(),
-                            s.px16().as_ptr(),
-                            n,
-                        )
-                    };
                 } else {
-                    for (dv, sv) in d.px8_mut().iter_mut().zip(s.px16().iter()) {
-                        *dv = *sv as u8;
+                    // 只收窄可见区，padding 直接用 mid 填：原来整缓冲收窄要多读/写
+                    // 约 16% 的固定 padding 字节（1080p 每帧约 0.4 MB）。
+                    let (stride, w, h) = (s.stride, s.w, s.h);
+                    let dst_stride = d.stride;
+                    let rows = d.px8().len() / stride;
+                    let mid = 1u8 << (s.bit_depth - 1);
+                    Plane::fill_padding_u8(d.px8_mut(), stride, w, h, rows, mid);
+                    if super::simd::avx2_available() {
+                        // SAFETY: 已判 AVX2；源有 h 行有效宽度 w，目标行距 dst_stride。
+                        unsafe {
+                            super::simd::narrow_u16_u8_rows(
+                                s.px16().as_ptr(),
+                                s.stride,
+                                d.px8_mut().as_mut_ptr(),
+                                dst_stride,
+                                w,
+                                h,
+                                0,
+                            );
+                        }
+                    } else {
+                        for y in 0..h {
+                            let sv = &s.px16()[y * s.stride..y * s.stride + w];
+                            let dv = &mut d.px8_mut()[y * dst_stride..y * dst_stride + w];
+                            for (a, b) in dv.iter_mut().zip(sv.iter()) {
+                                *a = *b as u8;
+                            }
+                        }
                     }
                 }
             } else if s.is_u8() {

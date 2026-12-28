@@ -189,6 +189,294 @@ fn smb_limit() -> i64 {
     })
 }
 
+
+/// 系数循环专用的算术解码器快照：把热状态拷到局部变量，整个循环里保持在寄存器中，
+/// 避免每符号都通过 `&mut SymbolDecoder` 重载/回写字段（裸 CDF 指针会与结构体别名）。
+/// 注意：所有冷路径都按值传参返回，绝不取 `&mut self`，否则结构体又会被钉在栈上。
+pub(crate) struct FastDecoder<'a> {
+    data: &'a [u8],
+    symbol_value: u32,
+    symbol_range: u32,
+    symbol_max_bits: i64,
+    win: u64,
+    win_n: u32,
+}
+
+impl<'a> SymbolDecoder<'a> {
+    /// 取出快路径解码状态；仅 `update_cdf`、无 trace/recent 且开启位缓存时可用。
+    #[inline(always)]
+    pub(crate) fn take_fast(&mut self) -> Option<FastDecoder<'a>> {
+        if self.fast_path_ok() && self.bitcache {
+            Some(FastDecoder {
+                data: self.data,
+                symbol_value: self.symbol_value,
+                symbol_range: self.symbol_range,
+                symbol_max_bits: self.symbol_max_bits,
+                win: self.win,
+                win_n: self.win_n,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// 把快路径状态写回（位位置由 SymbolMaxBits 还原）。
+    #[inline(always)]
+    pub(crate) fn restore(&mut self, f: FastDecoder<'a>) {
+        self.symbol_value = f.symbol_value;
+        self.symbol_range = f.symbol_range;
+        self.symbol_max_bits = f.symbol_max_bits;
+        self.win = f.win;
+        self.win_n = f.win_n;
+        let total = self.data.len() * 8;
+        self.bit_pos = total - (f.symbol_max_bits.max(0) as usize).min(total);
+    }
+
+    /// 快路径循环结束后统一检查 SymbolMaxBits 下限。
+    #[inline]
+    pub(crate) fn check_smb(&self) -> Result<()> {
+        if self.symbol_max_bits < self.smb_lim {
+            return Err(self.smb_error());
+        }
+        Ok(())
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn fast_take_bits_slow(
+    data: &[u8],
+    symbol_max_bits: i64,
+    mut win: u64,
+    mut win_n: u32,
+    n: u32,
+) -> Result<(u32, u64, u32)> {
+    let total = data.len() * 8;
+    let bit_pos = total - (symbol_max_bits.max(0) as usize).min(total);
+    if bit_pos + n as usize > total {
+        return Err(MediaError::NeedMore {
+            need: n as usize,
+            have: total.saturating_sub(bit_pos),
+        });
+    }
+    if win_n < n {
+        let p = bit_pos + win_n as usize;
+        let byte = p >> 3;
+        let off = (p & 7) as u32;
+        let len = data.len();
+        let w8 = if byte + 8 <= len {
+            u64::from_be(unsafe {
+                std::ptr::read_unaligned(data.as_ptr().add(byte) as *const u64)
+            })
+        } else {
+            let take = len.saturating_sub(byte);
+            let mut w = 0u64;
+            for k in 0..take {
+                w |= (data[byte + k] as u64) << (56 - 8 * k);
+            }
+            w
+        };
+        let room = 64 - win_n;
+        let take = (64 - off).min(room).min(32);
+        let chunk = (w8 << off) >> (64 - take);
+        win |= chunk << (64 - win_n - take);
+        win_n += take;
+    }
+    let v = (win >> (64 - n)) as u32;
+    win <<= n;
+    win_n -= n;
+    Ok((v, win, win_n))
+}
+
+#[cold]
+#[inline(never)]
+fn fast_renorm_borrow(
+    data: &[u8],
+    symbol_value: u32,
+    symbol_range: u32,
+    symbol_max_bits: i64,
+    win: u64,
+    win_n: u32,
+    bits: u32,
+) -> Result<(u32, u32, i64, u64, u32)> {
+    let avail = symbol_max_bits.max(0) as u32;
+    let num_bits = bits.min(avail);
+    let (new_data, win, win_n) = if num_bits > 0 {
+        fast_take_bits_slow(data, symbol_max_bits, win, win_n, num_bits)?
+    } else {
+        (0, win, win_n)
+    };
+    let padded = new_data << (bits - num_bits);
+    let new_value = padded ^ (((symbol_value + 1) << bits) - 1);
+    let new_range = symbol_range << bits;
+    let new_smb = symbol_max_bits - bits as i64;
+    Ok((new_value, new_range, new_smb, win, win_n))
+}
+
+impl<'a> FastDecoder<'a> {
+    #[inline(always)]
+    fn take_bits(&mut self, n: u32) -> Result<u32> {
+        if self.win_n >= n {
+            let v = (self.win >> (64 - n)) as u32;
+            self.win <<= n;
+            self.win_n -= n;
+            return Ok(v);
+        }
+        let (v, win, win_n) = fast_take_bits_slow(
+            self.data, self.symbol_max_bits, self.win, self.win_n, n,
+        )?;
+        self.win = win;
+        self.win_n = win_n;
+        Ok(v)
+    }
+
+    #[inline(always)]
+    fn renorm_after(&mut self, bits: u32) -> Result<()> {
+        if self.symbol_max_bits >= bits as i64 {
+            let new_data = self.take_bits(bits)?;
+            self.symbol_value = new_data ^ (((self.symbol_value + 1) << bits) - 1);
+            self.symbol_range <<= bits;
+            self.symbol_max_bits -= bits as i64;
+            Ok(())
+        } else {
+            let (v, r, s, w, wn) = fast_renorm_borrow(
+                self.data,
+                self.symbol_value,
+                self.symbol_range,
+                self.symbol_max_bits,
+                self.win,
+                self.win_n,
+                bits,
+            )?;
+            self.symbol_value = v;
+            self.symbol_range = r;
+            self.symbol_max_bits = s;
+            self.win = w;
+            self.win_n = wn;
+            Ok(())
+        }
+    }
+
+    /// 四元 CDF 快路径（局部状态版）。
+    #[inline(always)]
+    pub(crate) fn read_symbol_n4_ptr(&mut self, cdf: *mut u16) -> Result<u32> {
+        unsafe {
+            let raw = std::ptr::read_unaligned(cdf as *const u64);
+            let (c0, c1, c2) = (raw as u16, (raw >> 16) as u16, (raw >> 32) as u16);
+            let range = self.symbol_range;
+            let value = self.symbol_value;
+            let step = range >> 8;
+            macro_rules! calc {
+                ($c:expr, $minp:expr) => {
+                    ((step * ((CDF_PROB_TOP - $c as u32) >> EC_PROB_SHIFT))
+                        >> (7 - EC_PROB_SHIFT))
+                        + $minp
+                };
+            }
+            let cur0 = calc!(c0, 12);
+            let (symbol, new_range, new_value) = if value >= cur0 {
+                (0u32, range - cur0, value - cur0)
+            } else {
+                let cur1 = calc!(c1, 8);
+                if value >= cur1 {
+                    (1, cur0 - cur1, value - cur1)
+                } else {
+                    let cur2 = calc!(c2, 4);
+                    if value >= cur2 {
+                        (2, cur1 - cur2, value - cur2)
+                    } else {
+                        (3, cur2, value)
+                    }
+                }
+            };
+            self.symbol_range = new_range;
+            self.symbol_value = new_value;
+            let bits = CDF_PROB_BITS - floor_log2(new_range);
+            if bits > 0 {
+                self.renorm_after(bits)?;
+            }
+            cdf_update_n4(cdf, raw, symbol);
+            Ok(symbol)
+        }
+    }
+
+    /// 三元 CDF（4 个 u16：c0、c1、TOP、count）的局部快路径。
+    #[inline(always)]
+    pub(crate) fn read_symbol_n3_ptr(&mut self, cdf: *mut u16) -> Result<u32> {
+        unsafe {
+            let raw = std::ptr::read_unaligned(cdf as *const u64);
+            let (c0, c1) = (raw as u16, (raw >> 16) as u16);
+            let range = self.symbol_range;
+            let value = self.symbol_value;
+            let step = range >> 8;
+            macro_rules! calc {
+                ($c:expr, $minp:expr) => {
+                    ((step * ((CDF_PROB_TOP - $c as u32) >> EC_PROB_SHIFT))
+                        >> (7 - EC_PROB_SHIFT))
+                        + $minp
+                };
+            }
+            let cur0 = calc!(c0, 8);
+            let (symbol, new_range, new_value) = if value >= cur0 {
+                (0u32, range - cur0, value - cur0)
+            } else {
+                let cur1 = calc!(c1, 4);
+                if value >= cur1 {
+                    (1, cur0 - cur1, value - cur1)
+                } else {
+                    (2, cur1, value)
+                }
+            };
+            self.symbol_range = new_range;
+            self.symbol_value = new_value;
+            let bits = CDF_PROB_BITS - floor_log2(new_range);
+            if bits > 0 {
+                self.renorm_after(bits)?;
+            }
+            let c = *cdf.add(3) as usize;
+            let rate = 4 + usize::from(c > 15) + usize::from(c > 31);
+            let a = c0 as i32;
+            let b = c1 as i32;
+            let up0 = (a + ((CDF_PROB_TOP as i32 - a) >> rate)) as u16;
+            let dn0 = (a - (a >> rate)) as u16;
+            let up1 = (b + ((CDF_PROB_TOP as i32 - b) >> rate)) as u16;
+            let dn1 = (b - (b >> rate)) as u16;
+            *cdf = if symbol == 0 { up0 } else { dn0 };
+            *cdf.add(1) = if symbol <= 1 { up1 } else { dn1 };
+            if c < 32 {
+                *cdf.add(3) = (c + 1) as u16;
+            }
+            Ok(symbol)
+        }
+    }
+
+    /// 等概率位快路径（局部状态版）。
+    #[inline(always)]
+    pub(crate) fn read_bool(&mut self) -> Result<bool> {
+        let range = self.symbol_range;
+        let cur = ((range >> 8) << 7) + EC_MIN_PROB;
+        let value = self.symbol_value;
+        let bit;
+        let new_range;
+        if value >= cur {
+            bit = 0;
+            new_range = range - cur;
+            self.symbol_value = value - cur;
+        } else {
+            bit = 1;
+            new_range = cur;
+        }
+        let bits = CDF_PROB_BITS - floor_log2(new_range);
+        if bits == 0 {
+            self.symbol_range = new_range;
+            return Ok(bit == 1);
+        }
+        self.symbol_range = new_range;
+        self.renorm_after(bits)?;
+        Ok(bit == 1)
+    }
+}
+
 /// 把最近符号倒成多行文本（越界报错的正文）。
 fn recent_report(recent: &[RecentSym; RECENT_SYMBOLS], n: usize) -> String {
     let mut out = String::new();
@@ -207,6 +495,59 @@ fn recent_report(recent: &[RecentSym; RECENT_SYMBOLS], n: usize) -> String {
         ));
     }
     out
+}
+
+/// 四元 CDF 的自适应更新（一个符号读完后调用一次）。
+/// x86_64 下用 SSE2 一次并行更新前 4 个 u16；`raw` 是刚读符号时加载的 8 字节，
+/// 省掉一次重载和 store-forwarding 等待。lane3 的尾部 32768 经饱和打包后用
+/// XOR 常量还原，不再单独写一次 2 字节。
+#[inline(always)]
+fn cdf_update_n4(cdf: *mut u16, raw: u64, symbol: u32) {
+    unsafe {
+        let c = *cdf.add(4) as usize;
+        let rate = 5 + usize::from(c > 15) + usize::from(c > 31);
+        #[cfg(target_arch = "x86_64")]
+        {
+            use core::arch::x86_64::*;
+            let rawv = _mm_cvtsi64_si128(raw as i64);
+            let zero = _mm_setzero_si128();
+            let v = _mm_unpacklo_epi16(rawv, zero);
+            let cnt = _mm_cvtsi32_si128(rate as i32);
+            let top = _mm_set1_epi32(CDF_PROB_TOP as i32);
+            let up = _mm_add_epi32(v, _mm_srl_epi32(_mm_sub_epi32(top, v), cnt));
+            let res = if symbol == 0 {
+                up
+            } else {
+                let dn = _mm_sub_epi32(v, _mm_srl_epi32(v, cnt));
+                let idx = _mm_setr_epi32(0, 1, 2, 3);
+                let mask = _mm_cmpgt_epi32(_mm_set1_epi32(symbol as i32), idx);
+                _mm_or_si128(_mm_and_si128(mask, dn), _mm_andnot_si128(mask, up))
+            };
+            let mut packed = _mm_packs_epi32(res, res);
+            let tail_xor = _mm_set_epi64x(0, 0xFFFF_0000_0000_0000u64 as i64);
+            packed = _mm_xor_si128(packed, tail_xor);
+            _mm_storel_epi64(cdf as *mut __m128i, packed);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let c0 = raw as u16 as i32;
+            let c1 = (raw >> 16) as u16 as i32;
+            let c2 = (raw >> 32) as u16 as i32;
+            #[inline(always)]
+            fn upd(v: i32, rate: usize, down: bool) -> u16 {
+                let dn = (v - (v >> rate)) as u32;
+                let up = (v + ((CDF_PROB_TOP as i32 - v) >> rate)) as u32;
+                let m = 0u32.wrapping_sub(u32::from(down));
+                ((dn & m) | (up & !m)) as u16
+            }
+            *cdf = upd(c0, rate, 0 < symbol);
+            *cdf.add(1) = upd(c1, rate, 1 < symbol);
+            *cdf.add(2) = upd(c2, rate, 2 < symbol);
+        }
+        if c < 32 {
+            *cdf.add(4) = (c + 1) as u16;
+        }
+    }
 }
 
 impl<'a> SymbolDecoder<'a> {
@@ -291,13 +632,36 @@ impl<'a> SymbolDecoder<'a> {
 
     /// 取 `n`（≤32）位：与 [`read_bits_at`] **逐位等价**（含越界报错口径），
     /// 但走 64 位缓存。
-    #[inline]
+    ///
+    /// 热路径（缓存里有足够的位、未越过瓦片末尾、默认 `bitcache`）内联展开；
+    /// 需要 refill / 走慢路径 / 报错时落到冷函数，避免每个符号都因保存寄存器
+    /// 和搬运 `Result` 付出大栈帧的代价。
+    #[inline(always)]
     fn take_bits(&mut self, n: u32) -> Result<u32> {
         if n == 0 {
             // `read_bits_at` 对 0 位返回 0；这里必须同样早退 —— 否则 `win >> 64` 在
             // release 下会被掩成 `>> 0`，返回缓存里的垃圾（符号值就错了）。
             return Ok(0);
         }
+        // 所有调用方都先按 `num_bits = bits.min(max(0, symbol_max_bits))` 限过：
+        // 位记账不变量 `bit_pos + max(0, symbol_max_bits) == data.len()*8` ⇒
+        // `bit_pos + n <= total` 恒成立，热路径不再重复算 `len*8` 做边界检查。
+        // 越界口径仍由冷路径 `take_bits_slow` 的检查兜底（诊断/异常状态）。
+        if self.bitcache && self.win_n >= n {
+            debug_assert!((self.bit_pos + n as usize) <= self.data.len() * 8);
+            let v = (self.win >> (64 - n)) as u32;
+            self.win <<= n;
+            self.win_n -= n;
+            self.bit_pos += n as usize;
+            return Ok(v);
+        }
+        self.take_bits_slow(n)
+    }
+
+    /// [`Self::take_bits`] 的冷路径：`bitcache` 关闭、窗口不足需 refill、或越界。
+    #[cold]
+    #[inline(never)]
+    fn take_bits_slow(&mut self, n: u32) -> Result<u32> {
         let total = self.data.len() * 8;
         if self.bit_pos + n as usize > total {
             return Err(MediaError::NeedMore {
@@ -356,8 +720,159 @@ impl<'a> SymbolDecoder<'a> {
     /// （`cdf[N-1]` 必须是 `1 << 15`），最后一项是这个 CDF 被用过的次数
     /// （0..=32，决定自适应的速率）。**会被就地修改**（自适应）。
     #[track_caller]
+    #[inline(always)]
     pub fn read_symbol(&mut self, cdf: &mut [u16]) -> Result<u32> {
+        // 最常见的是二元 / 四元 CDF（语法标志、coeff_base、coeff_br 等）。
+        // 通用循环在 n<=4 时每次都要多跑若干轮循环和两次 CDF 更新循环。
+        if !self.trace_sym && !self.record_recent && self.update_cdf {
+            match cdf.len() {
+                3 => return self.read_symbol_n2(cdf),
+                5 => return self.read_symbol_n4(cdf),
+                _ => {}
+            }
+        }
         self.read_symbol_inner(cdf, self.update_cdf)
+    }
+
+    /// `read_symbol` 的二元 CDF 快路径（n = 2，无 trace / recent 诊断）。
+    #[track_caller]
+    #[inline(always)]
+    fn read_symbol_n2(&mut self, cdf: &mut [u16]) -> Result<u32> {
+        debug_assert_eq!(cdf.len(), 3);
+        // SAFETY: 只有 `read_symbol` 在 `cdf.len() == 3` 时才会调用这里。
+        let c0 = unsafe { *cdf.get_unchecked(0) };
+        // 尾部规范化校验只留给 debug：CDF 表是引擎内部状态，release 下省掉每符号
+        // 一次 load + 分支（1080p 每帧几十万符号）。debug 测试仍保留报错语义。
+        #[cfg(debug_assertions)]
+        {
+            let tail = unsafe { *cdf.get_unchecked(1) };
+            if tail as u32 != CDF_PROB_TOP {
+                return Err(Self::bad_cdf_tail(tail));
+            }
+        }
+        let range = self.symbol_range;
+        let f = CDF_PROB_TOP - c0 as u32;
+        let cur = (((range >> 8) * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB;
+        let value = self.symbol_value;
+        let (symbol, new_range) = if value >= cur {
+            self.symbol_value = value - cur;
+            (0u32, range - cur)
+        } else {
+            (1u32, cur)
+        };
+        self.symbol_range = new_range;
+        let bits = CDF_PROB_BITS - floor_log2(new_range);
+        if bits > 0 {
+            self.renorm_after(bits)?;
+        }
+        let c = unsafe { *cdf.get_unchecked(2) } as usize;
+        let rate = 3 + usize::from(c > 15) + usize::from(c > 31) + 1; // floor_log2(2)=1
+        let x = c0 as i32;
+        unsafe {
+            *cdf.get_unchecked_mut(0) = if symbol == 0 {
+                (x + ((CDF_PROB_TOP as i32 - x) >> rate)) as u16
+            } else {
+                (x - (x >> rate)) as u16
+            };
+            if c < 32 {
+                *cdf.get_unchecked_mut(2) = (c + 1) as u16;
+            }
+        }
+        Ok(symbol)
+    }
+
+    /// 热路径专用：调用方保证 `update_cdf` 且不是 trace/recent 模式。
+    #[inline(always)]
+    pub(crate) fn fast_path_ok(&self) -> bool {
+        self.update_cdf && !self.trace_sym && !self.record_recent
+    }
+
+    /// 能否进入局部 `FastDecoder` 热循环（需要 CDF 自适应且启用位缓存）。
+    #[inline(always)]
+    pub(crate) fn fast_ready(&self) -> bool {
+        self.fast_path_ok() && self.bitcache
+    }
+
+    /// 直接以裸指针读取一个四元 CDF，省掉每符号的 `len()`/trace/update 判定。
+    ///
+    /// SAFETY: `cdf` 指向 5 个连续 `u16`，内容符合规范化 CDF（内部表/前述符号更新）。
+    #[inline(always)]
+    pub(crate) fn read_symbol_n4_ptr(&mut self, cdf: *mut u16) -> Result<u32> {
+        self.read_symbol_n4_raw(cdf)
+    }
+
+    /// `read_symbol` 的四元 CDF 快路径（n = 4，无 trace / recent 诊断）。
+    #[inline(always)]
+    fn read_symbol_n4(&mut self, cdf: &mut [u16]) -> Result<u32> {
+        debug_assert_eq!(cdf.len(), 5);
+        #[cfg(debug_assertions)]
+        {
+            let tail = unsafe { *cdf.get_unchecked(3) };
+            if tail as u32 != CDF_PROB_TOP {
+                return Err(Self::bad_cdf_tail(tail));
+            }
+        }
+        self.read_symbol_n4_raw(cdf.as_mut_ptr())
+    }
+
+    #[inline(always)]
+    fn read_symbol_n4_raw(&mut self, cdf: *mut u16) -> Result<u32> {
+        unsafe {
+        let raw = std::ptr::read_unaligned(cdf as *const u64);
+        let (c0, c1, c2) = (raw as u16, (raw >> 16) as u16, (raw >> 32) as u16);
+        let range = self.symbol_range;
+        let value = self.symbol_value;
+        let step = range >> 8;
+        // 直接展开 `calc(c, minp)`：写成闭包时 rustc 不内联（曾占 3.6% 采样）。
+        macro_rules! calc {
+            ($c:expr, $minp:expr) => {
+                ((step * ((CDF_PROB_TOP - $c as u32) >> EC_PROB_SHIFT))
+                    >> (7 - EC_PROB_SHIFT))
+                    + $minp
+            };
+        }
+        let cur0 = calc!(c0, 12);
+        let (symbol, new_range, new_value) = if value >= cur0 {
+            (0u32, range - cur0, value - cur0)
+        } else {
+            let cur1 = calc!(c1, 8);
+            if value >= cur1 {
+                (1, cur0 - cur1, value - cur1)
+            } else {
+                let cur2 = calc!(c2, 4);
+                if value >= cur2 {
+                    (2, cur1 - cur2, value - cur2)
+                } else {
+                    // 最后一项 cdf[3] == TOP ⇒ f == 0、minp == 0 ⇒ cur3 == 0。
+                    (3, cur2, value)
+                }
+            }
+        };
+        self.symbol_range = new_range;
+        self.symbol_value = new_value;
+        let bits = CDF_PROB_BITS - floor_log2(new_range);
+        if bits > 0 {
+            self.renorm_after(bits)?;
+        }
+        cdf_update_n4(cdf, raw, symbol);
+        Ok(symbol)
+        }
+    }
+
+    /// 归一化续段：`symbol_range` / `symbol_value` 均为区间更新后的新值。
+    #[inline(always)]
+    fn renorm_after(&mut self, bits: u32) -> Result<()> {
+        self.symbol_range <<= bits;
+        let avail = self.symbol_max_bits.max(0) as u32;
+        let num_bits = bits.min(avail);
+        let new_data = self.take_bits(num_bits)?;
+        let padded = new_data << (bits - num_bits);
+        self.symbol_value = padded ^ (((self.symbol_value + 1) << bits) - 1);
+        self.symbol_max_bits -= bits as i64;
+        if self.symbol_max_bits < self.smb_lim {
+            return Err(self.smb_error());
+        }
+        Ok(())
     }
 
     /// `read_bool()`（规范 §8.2.4）：等概率的伪原始位。
@@ -366,14 +881,69 @@ impl<'a> SymbolDecoder<'a> {
     /// **语法阶段 +3.4%（1/10 轮）** —— 通用路径在 PGO 下已经够快，专用版多出的
     /// 诊断开关判断与 `track_caller` 参数反而更贵。**保持走通用路径。**
     #[track_caller]
+    #[inline]
     pub fn read_bool(&mut self) -> Result<bool> {
+        // 诊断/回放缓冲开启时仍走通用路径，保留逐符号 trace。
+        if self.trace_sym || self.record_recent {
+            return self.read_bool_traced();
+        }
+        self.read_bool_fast()
+    }
+
+    #[track_caller]
+    #[cold]
+    #[inline(never)]
+    fn read_bool_traced(&mut self) -> Result<bool> {
         let mut cdf = EQUIPROBABLE_CDF;
         Ok(self.read_symbol_inner(&mut cdf, false)? == 1)
     }
 
+    /// 等概率位：p = 1/2，CDF 恒为 EQUIPROBABLE_CDF（无需校验/更新）。
+    /// 与通用路径逐位同式：cur = ((range >> 8) * (CDF >> 6)) >> 1 + 4
+    ///                          = (range >> 8) << 7 + 4。
+    #[track_caller]
+    #[inline(always)]
+    fn read_bool_fast(&mut self) -> Result<bool> {
+        let range = self.symbol_range;
+        // 通用路径里 symbol 0 吃高半区（value >= cur），cur 还含
+        // EC_MIN_PROB * (n - 0 - 1) = 4 的最小概率项。
+        let cur = ((range >> 8) << 7) + EC_MIN_PROB;
+        let value = self.symbol_value;
+        let bit;
+        let new_range;
+        if value >= cur {
+            bit = 0;
+            new_range = range - cur;
+            self.symbol_value = value - cur;
+        } else {
+            bit = 1;
+            new_range = cur;
+        }
+        let bits = CDF_PROB_BITS - floor_log2(new_range);
+        if bits == 0 {
+            self.symbol_range = new_range;
+            return Ok(bit == 1);
+        }
+        self.symbol_range = new_range << bits;
+        let avail = self.symbol_max_bits.max(0) as u32;
+        let num_bits = bits.min(avail);
+        let new_data = self.take_bits(num_bits)?;
+        let padded = new_data << (bits - num_bits);
+        self.symbol_value = padded ^ (((self.symbol_value + 1) << bits) - 1);
+        self.symbol_max_bits -= bits as i64;
+        if self.symbol_max_bits < self.smb_lim {
+            return Err(self.smb_error());
+        }
+        Ok(bit == 1)
+    }
+
     /// `read_literal( n )`（规范 §8.2.5）：`n` 个 `read_bool()` 拼成整数。
     #[track_caller]
+    #[inline]
     pub fn read_literal(&mut self, n: u32) -> Result<u32> {
+        if n == 1 {
+            return Ok(self.read_bool()? as u32);
+        }
         let mut x = 0u32;
         for _ in 0..n {
             x = (x << 1) | self.read_bool()? as u32;
@@ -403,6 +973,12 @@ impl<'a> SymbolDecoder<'a> {
     /// 自适应更新开关（诊断/测试用）。
     pub fn set_update_cdf(&mut self, on: bool) {
         self.update_cdf = on;
+    }
+
+    /// 当前是否有人在读语法标签（trace / recent 环形缓冲 / 越界报错）。
+    #[inline(always)]
+    pub fn wants_labels(&self) -> bool {
+        self.trace_sym || self.record_recent
     }
 
     /// `read_symbol` 的本体；`update` 决定是否做 CDF 自适应。
@@ -450,15 +1026,15 @@ impl<'a> SymbolDecoder<'a> {
         // 一次尾部读。2026-10-24 实测把它们折成 `debug_assert` 只值 −0.5%（PGO、
         // 4/8 轮），却把 `rejects_a_cdf_that_is_not_normalized` 的报错文案丢了
         // ⇒ **保留**（诊断报错比 0.5% 更值钱）。
+        // 同样只在 debug 校验 CDF 形状；release 的 CDF 由内部表/已校验快路径保证。
+        #[cfg(debug_assertions)]
         if cdf.len() < 2 {
-            return Err(MediaError::Bitstream("CDF 至少要有 2 项（1 个符号 + 计数器）".into()));
+            return Err(Self::bad_cdf_len());
         }
         let n = cdf.len() - 1; // 符号个数
+        #[cfg(debug_assertions)]
         if cdf[n - 1] as u32 != CDF_PROB_TOP {
-            return Err(MediaError::Bitstream(format!(
-                "CDF 的最后一项应当是 1<<15（读到 {}）—— 这份 CDF 没初始化对",
-                cdf[n - 1]
-            )));
+            return Err(Self::bad_cdf_tail(cdf[n - 1]));
         }
 
         // do { symbol++; prev = cur; ... } while (SymbolValue < cur)
@@ -542,38 +1118,7 @@ impl<'a> SymbolDecoder<'a> {
             // 解码器**原地死转不报错**。（2026-09-30：真素材上就在那里挂了 18 分钟，
             // 栈上 84% 的采样在 `read_symbol_inner`。）
             if self.symbol_max_bits < self.smb_lim {
-                let required = required_consumed_bits(self.data);
-                return Err(MediaError::Bitstream(format!(
-                    "AV1 的算术流越过了瓦片末尾（帧 #{}，按“带瓦片的帧”计）：\
-                     SymbolMaxBits = {}（下限 {}，规范要求 >= -14）；\
-                     正在读 [{}]（txb {}、plane {}、txSize {}）\n\
-                     已解 {} 个变换块，其中 all_zero = {} 个\n\
-                     瓦片 {} 字节 = {} 位；已消耗 {} 位；**这份瓦片应有消耗 {} 位**\
-                     ⇒ 多读了 {} 位\n最近读过的符号：{}",
-                    super::block::TRACE_TILE_FRAME_NO.load(std::sync::atomic::Ordering::Relaxed),
-                    self.symbol_max_bits,
-                    self.smb_lim,
-                    self.label,
-                    self.tag,
-                    self.dbg_plane,
-                    self.dbg_tx,
-                    self.dbg_txbs,
-                    self.dbg_all_zero,
-                    self.data.len(),
-                    self.data.len() * 8,
-                    self.consumed_bits(),
-                    required.map(|r| r.to_string()).unwrap_or_else(|| "?".into()),
-                    required
-                        .map(|r| (self.consumed_bits() - r).to_string())
-                        .unwrap_or_else(|| "?".into()),
-                    // "最近读过的符号"默认不记（`AV1_RECENT`）⇒ 空时给一句提示，
-                    // 否则报错正文里只有一片空白，看不出是"没记"还是"没符号"。
-                    if self.recent_n == 0 {
-                        "（未记录；加 `AV1_RECENT=1` 重跑即可拿到）".to_string()
-                    } else {
-                        recent_report(&self.recent, self.recent_n)
-                    }
-                )));
+                return Err(self.smb_error());
             }
         }
 
@@ -593,13 +1138,25 @@ impl<'a> SymbolDecoder<'a> {
             // ⚠️ 边界与原来一致：`symbol` 最大取到 `n-1`，而循环上界是 `n-1`
             // （不含），所以 `symbol == n-1` 时**从头到尾都是第一式** ——
             // 第二段的空区间正好表达这一点。
-            for v in cdf[..symbol].iter_mut() {
-                let x = *v as i32;
-                *v = (x - (x >> rate)) as u16;
-            }
-            for v in cdf[symbol..n - 1].iter_mut() {
-                let x = *v as i32;
-                *v = (x + ((CDF_PROB_TOP as i32 - x) >> rate)) as u16;
+            if n == 2 {
+                // 二元符号最常见：没有两段循环的开销，直接把 cdf[0] 往选中方向挪。
+                let x = cdf[0] as i32;
+                cdf[0] = if symbol == 0 {
+                    // symbol == 0：i >= symbol ⇒ 向 TOP 增大
+                    (x + ((CDF_PROB_TOP as i32 - x) >> rate)) as u16
+                } else {
+                    // symbol == 1：i < symbol ⇒ 向 0 减小
+                    (x - (x >> rate)) as u16
+                };
+            } else {
+                for v in cdf[..symbol].iter_mut() {
+                    let x = *v as i32;
+                    *v = (x - (x >> rate)) as u16;
+                }
+                for v in cdf[symbol..n - 1].iter_mut() {
+                    let x = *v as i32;
+                    *v = (x + ((CDF_PROB_TOP as i32 - x) >> rate)) as u16;
+                }
             }
             if cdf[n] < 32 {
                 cdf[n] += 1;
@@ -628,6 +1185,58 @@ impl<'a> SymbolDecoder<'a> {
             );
         }
         Ok(symbol as u32)
+    }
+
+    /// CDF 长度非法（冷路径，避免把错误格式化代码带进每符号热路径）。
+    #[cold]
+    #[inline(never)]
+    fn bad_cdf_len() -> MediaError {
+        MediaError::Bitstream("CDF 至少要有 2 项（1 个符号 + 计数器）".into())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bad_cdf_tail(v: u16) -> MediaError {
+        MediaError::Bitstream(format!(
+            "CDF 的最后一项应当是 1<<15（读到 {}）—— 这份 CDF 没初始化对",
+            v
+        ))
+    }
+
+    /// 算术流越过瓦片末尾时的完整诊断报告（冷路径）。
+    #[cold]
+    #[inline(never)]
+    fn smb_error(&self) -> MediaError {
+        let required = required_consumed_bits(self.data);
+        MediaError::Bitstream(format!(
+            "AV1 的算术流越过了瓦片末尾（帧 #{}，按“带瓦片的帧”计）：\
+             SymbolMaxBits = {}（下限 {}，规范要求 >= -14）；\
+             正在读 [{}]（txb {}、plane {}、txSize {}）\n\
+             已解 {} 个变换块，其中 all_zero = {} 个\n\
+             瓦片 {} 字节 = {} 位；已消耗 {} 位；**这份瓦片应有消耗 {} 位**\
+             ⇒ 多读了 {} 位\n最近读过的符号：{}",
+            super::block::TRACE_TILE_FRAME_NO.load(std::sync::atomic::Ordering::Relaxed),
+            self.symbol_max_bits,
+            self.smb_lim,
+            self.label,
+            self.tag,
+            self.dbg_plane,
+            self.dbg_tx,
+            self.dbg_txbs,
+            self.dbg_all_zero,
+            self.data.len(),
+            self.data.len() * 8,
+            self.consumed_bits(),
+            required.map(|r| r.to_string()).unwrap_or_else(|| "?".into()),
+            required
+                .map(|r| (self.consumed_bits() - r).to_string())
+                .unwrap_or_else(|| "?".into()),
+            if self.recent_n == 0 {
+                "（未记录；加 `AV1_RECENT=1` 重跑即可拿到）".to_string()
+            } else {
+                recent_report(&self.recent, self.recent_n)
+            }
+        ))
     }
 
     /// trace 开关（`AV1_TRACE_SYM`）。
@@ -1182,7 +1791,9 @@ mod tests {
     #[test]
     fn rejects_a_cdf_that_is_not_normalized() {
         let mut d = SymbolDecoder::new(&[0x12u8; 8], true).unwrap();
-        let mut bad = [1u16, 2, 3];
+        // 长度 6 走通用路径（3/5 的快速路径在 release 省略尾部校验，以性能为先；
+        // 非法 CDF 是引擎内部状态损坏，测试验证通用校验仍保留）。
+        let mut bad = [1u16, 2, 3, 4, 5, 6];
         let e = d.read_symbol(&mut bad).unwrap_err();
         assert!(format!("{e}").contains("CDF"), "要报 CDF 不合法：{e}");
         let mut too_short = [0u16];

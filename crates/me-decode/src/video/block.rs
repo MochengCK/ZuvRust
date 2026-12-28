@@ -3080,7 +3080,7 @@ impl<'a> BlockCtx<'a> {
             delta_q_abs = bits + (1 << rem) + 1;
         }
         if delta_q_abs != 0 {
-            let sign = dec.read_literal(1)?;
+            let sign = (dec.read_bool()? as u32);
             self.stats.symbols += 1;
             let reduced = if sign == 1 { -(delta_q_abs as i32) } else { delta_q_abs as i32 };
             let res = self.fh.params.delta_q.res as i32;
@@ -3132,7 +3132,7 @@ impl<'a> BlockCtx<'a> {
                 abs
             };
             if abs != 0 {
-                let sign = dec.read_literal(1)?;
+                let sign = (dec.read_bool()? as u32);
                 self.stats.symbols += 1;
                 let v = if sign == 1 { -(abs as i32) } else { abs as i32 };
                 let res = lf.res as i32;
@@ -4446,10 +4446,10 @@ impl<'a> BlockCtx<'a> {
                 info.wedge_index =
                     read_sym(dec, &mut self.stats, &mut self.cdfs.wedge_index[bsize as usize])?
                         as u8;
-                info.wedge_sign = dec.read_literal(1)? as u8;
+                info.wedge_sign = (dec.read_bool()? as u32) as u8;
                 self.stats.symbols += 1;
             } else if info.compound_type == COMPOUND_DIFFWTD {
-                info.mask_type = dec.read_literal(1)? as u8;
+                info.mask_type = (dec.read_bool()? as u32) as u8;
                 self.stats.symbols += 1;
             }
         } else if info.interintra {
@@ -5076,24 +5076,37 @@ impl<'a> BlockCtx<'a> {
             super::transform::ac_q(qindex + qp.delta_q_v_ac, bit_depth),
         ];
         // §6.10.4：AvailU / AvailL / AvailUChroma / AvailLChroma
-        let avail_u = self.is_inside(r - 1, c);
-        let avail_l = self.is_inside(r, c - 1);
-        let (mut avail_u_chroma, mut avail_l_chroma) = (avail_u, avail_l);
-        if !has_chroma {
-            avail_u_chroma = false;
-            avail_l_chroma = false;
-        } else {
-            let bw4 = NUM_4X4_BLOCKS_WIDE[info.mi_size as usize] as i32;
-            let bh4 = NUM_4X4_BLOCKS_HIGH[info.mi_size as usize] as i32;
-            if self.sub_y() && bh4 == 1 {
-                avail_u_chroma = self.is_inside(r - 2, c);
-            }
-            if self.sub_x() && bw4 == 1 {
-                avail_l_chroma = self.is_inside(r, c - 2);
-            }
-        }
-        let filter_type_y = self.filter_type_for(0, r, c, info.mi_size);
-        let filter_type_uv = self.filter_type_for(1, r, c, info.mi_size);
+        // 只有纯帧内块的重建（reconstruct_block）会读这些字段；帧间块（含 interintra，
+        // 其帧内一半在 compute_prediction 里用 `intra_ctx`）不读，跳过两次邻域/模式查询。
+        let (avail_u, avail_l, avail_u_chroma, avail_l_chroma, filter_type_y, filter_type_uv) =
+            if !info.is_inter {
+                let avail_u = self.is_inside(r - 1, c);
+                let avail_l = self.is_inside(r, c - 1);
+                let (mut avail_u_chroma, mut avail_l_chroma) = (avail_u, avail_l);
+                if !has_chroma {
+                    avail_u_chroma = false;
+                    avail_l_chroma = false;
+                } else {
+                    let bw4 = NUM_4X4_BLOCKS_WIDE[info.mi_size as usize] as i32;
+                    let bh4 = NUM_4X4_BLOCKS_HIGH[info.mi_size as usize] as i32;
+                    if self.sub_y() && bh4 == 1 {
+                        avail_u_chroma = self.is_inside(r - 2, c);
+                    }
+                    if self.sub_x() && bw4 == 1 {
+                        avail_l_chroma = self.is_inside(r, c - 2);
+                    }
+                }
+                (
+                    avail_u,
+                    avail_l,
+                    avail_u_chroma,
+                    avail_l_chroma,
+                    self.filter_type_for(0, r, c, info.mi_size),
+                    self.filter_type_for(1, r, c, info.mi_size),
+                )
+            } else {
+                (false, false, false, false, 0, 0)
+            };
         let cfg = ResidualConfig {
             mi_rows: self.fh.mi_rows as i32,
             mi_cols: self.fh.mi_cols as i32,
@@ -5548,7 +5561,8 @@ pub fn decode_tile<'a, 't>(
     let pending = parse_tile(
         tile, seq, fh, store, field, cdf_ctx, mi_grid, block_grid, coeff_ctxs, lr, frame,
     )?;
-    replay_tile(pending, mi_grid)
+    let result = replay_tile(pending, mi_grid)?;
+    Ok(result)
 }
 
 /// 叶子回调的类型别名（`partition.rs` 的 `PartitionCtx::leaf_hook` 用它）。

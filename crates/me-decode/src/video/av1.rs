@@ -497,7 +497,6 @@ impl Av1Decoder {
         }
         self.last_blocks = blocks;
         self.tile_frames += 1;
-
         if flags::trace_tx1() && self.frames_parsed < 2 && blocks > 0 {
             let p = frame.plane(0);
             println!(
@@ -1117,8 +1116,18 @@ fn nv12_frame(frame: &CurrFrame, pts_us: i64) -> Result<VideoFrame> {
         // 不再有移位/窄化（`shift == 0`，与 u16 路径逐位等价）。
         let (luma_row, dst) = (frame.planes[0].stride, &mut nv12[..w * h]);
         let src = frame.planes[0].px8();
-        for y in 0..h {
-            dst[y * w..y * w + w].copy_from_slice(&src[y * luma_row..y * luma_row + w]);
+        if super::simd::avx2_available() && !flags::no_nv12_luma_simd() {
+            // 整个亮度平面一次调用（逐行调 target_feature 函数反而更慢，见 u16 路径注释）。
+            // SAFETY: 已判 AVX2；源平面有 h 行有效宽度 w，目标 nv12 亮度区 h*w 字节。
+            unsafe {
+                super::simd::copy_rows_u8(
+                    dst.as_mut_ptr(), w, src.as_ptr(), luma_row, w, h,
+                );
+            }
+        } else {
+            for y in 0..h {
+                dst[y * w..y * w + w].copy_from_slice(&src[y * luma_row..y * luma_row + w]);
+            }
         }
         if frame.num_planes == 1 {
             nv12[cbase..].fill(128);
@@ -1128,6 +1137,23 @@ fn nv12_frame(frame: &CurrFrame, pts_us: i64) -> Result<VideoFrame> {
             let (ustride, vstride) = (u.stride, v.stride);
             let (udata, vdata) = (u.px8(), v.px8());
             let dst = &mut nv12[cbase..];
+            if sub_x && sub_y && super::simd::avx2_available() {
+                // 4:2:0 整平面一次 AVX2 交错（逐行调用会亏，见 u16 NV12 注释）。
+                // SAFETY: 已判 AVX2；源为 u8 平面，色度有效区域 cw×ch，目标行距 2*cw。
+                unsafe {
+                    super::simd::interleave_uv_420_u8(
+                        dst.as_mut_ptr(),
+                        2 * cw,
+                        udata.as_ptr(),
+                        ustride,
+                        vdata.as_ptr(),
+                        vstride,
+                        cw,
+                        ch,
+                    );
+                }
+                return Ok(VideoFrame { width: w as u32, height: h as u32, pts_us, nv12 });
+            }
             for y in 0..ch {
                 let d = &mut dst[y * 2 * cw..(y + 1) * 2 * cw];
                 if !sub_x && !sub_y {
@@ -1156,7 +1182,7 @@ fn nv12_frame(frame: &CurrFrame, pts_us: i64) -> Result<VideoFrame> {
                         d[2 * x + 1] = ((vr[2 * x] as u32 + vr[2 * x + 1] as u32) >> 1) as u8;
                     }
                 } else {
-                    // 4:2:0：交错写入 UV
+                    // 4:2:0 标量回退（AVX2 整平面路径已在循环外处理）
                     let ur = &udata[y * ustride..y * ustride + cw];
                     let vr = &vdata[y * vstride..y * vstride + cw];
                     for x in 0..cw {

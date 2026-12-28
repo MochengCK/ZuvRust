@@ -1802,7 +1802,8 @@ mod real_av1_tests {
                         seq.color.subsampling_y,
                         num_planes,
                     );
-                    let mut frame = CurrFrame::new(
+                    // 与生产解码器一致：重建帧用 u16 平面，滤镜/参考帧阶段才收窄为 u8。
+                    let mut frame = CurrFrame::new_u16(
                         fh.frame_width as usize,
                         fh.frame_height as usize,
                         seq.color.subsampling_x,
@@ -1910,7 +1911,8 @@ mod real_av1_tests {
                         num_planes,
                     );
                     let syntax_only = std::env::var("AV1_OBU_SYNTAX_ONLY").is_ok();
-                    let mut frame = CurrFrame::new(
+                    // 与生产解码器一致：重建帧用 u16 平面，滤镜/参考帧阶段才收窄为 u8。
+                    let mut frame = CurrFrame::new_u16(
                         fh.frame_width as usize,
                         fh.frame_height as usize,
                         seq.color.subsampling_x,

@@ -270,6 +270,16 @@ impl MotionField {
         }
     }
 
+    /// 调用方已保证 `r/y8/x8` 在界内（`add_tpl_ref_mv` 的 `is_inside` 已验证）：
+    /// 去掉每格 3 次边界判断。
+    #[inline(always)]
+    pub unsafe fn get_fast(&self, r: i8, y8: usize, x8: usize) -> Mv {
+        debug_assert!(r >= LAST_FRAME && r <= ALTREF_FRAME);
+        debug_assert!(y8 < self.h8 && x8 < self.w8);
+        let slot = (r as usize) - (LAST_FRAME as usize);
+        *self.mvs.get_unchecked((y8 * self.w8 + x8) * MF_SRC_SLOTS + slot)
+    }
+
     #[inline]
     pub fn get(&self, r: i8, y8: usize, x8: usize) -> Mv {
         // `r` 只可能是 `LAST_FRAME..=ALTREF_FRAME`（`INTRA_FRAME` 那一槽不存在，
@@ -314,15 +324,13 @@ fn mv_projection_clipped(mv: Mv, clipped_numerator: i32, clipped_denominator: i3
 /// 等价于 `mv_projection_clipped( mv, num, den )`（`k = num · Div_Mult[den]`，见
 /// [`project_frame`] 里的推导）。**必须用 i64**：真实流里 `mv` 可达 ±8800，
 /// 乘出来会到 4e9 量级，i32 会溢出（规范是数学式定义，i64 之后夹到 ±(2^14-1) 才是本意）。
-#[inline]
+#[inline(always)]
 fn project_k(mv: Mv, k: i64) -> Mv {
-    let mut out = [0i32; 2];
-    for i in 0..2 {
-        let wide = mv[i] as i64 * k;
-        let scaled = round2_signed_i64(wide, 14);
-        out[i] = scaled.clamp(-(1 << 14) + 1, (1 << 14) - 1) as i32;
-    }
-    out
+    let f = |v: i32| -> i32 {
+        let scaled = round2_signed_i64(v as i64 * k, 14);
+        scaled.clamp(-(1 << 14) + 1, (1 << 14) - 1) as i32
+    };
+    [f(mv[0]), f(mv[1])]
 }
 
 /// `get_block_position( x8, y8, dstSign, projMv )`（规范 §7.9.4）
@@ -599,34 +607,42 @@ pub fn motion_field_storage_into(
     // 4 次 `Vec` 越界判断（1080p 一帧 13 万格 × 2 列表）。
     let names = &grid.ref_frames;
     let all_mvs = &grid.mvs;
+    let tab_ok = !flags::no_mf_table();
     for row in 0..rows {
         let base = row * cols;
         let rf = &names[base..base + cols];
         let mvs_in = &all_mvs[base..base + cols];
         let out_rf = &mut ref_frames[base..base + cols];
         let out_mv = &mut mvs[base..base + cols];
-        for col in 0..cols {
-            for list in 0..2 {
-                let r = rf[col][list];
-                let ok = if flags::no_mf_table() {
-                    if r > INTRA_FRAME {
-                        let ref_idx = (fh.ref_frame_idx[(r - LAST_FRAME) as usize] as usize)
-                            .min(NUM_REF_FRAMES - 1);
-                        get_relative_dist(seq, store.order_hint[ref_idx], fh.order_hint) < 0
-                    } else {
-                        false
-                    }
-                } else {
-                    r > INTRA_FRAME && usable[r as usize]
-                };
-                if ok {
-                    let mv = mvs_in[col][list];
-                    if mv[0].abs() <= REFMVS_LIMIT && mv[1].abs() <= REFMVS_LIMIT {
-                        out_rf[col] = r;
-                        out_mv[col] = mv;
-                    }
+        for (((&rf_cell, &mv_cell), out_rf_cell), out_mv_cell) in rf
+            .iter()
+            .zip(mvs_in.iter())
+            .zip(out_rf.iter_mut())
+            .zip(out_mv.iter_mut())
+        {
+            let mut take = |list: usize| {
+                let r = rf_cell[list];
+                if r <= INTRA_FRAME {
+                    return;
                 }
-            }
+                let ok = if tab_ok {
+                    usable[r as usize]
+                } else {
+                    let ref_idx = (fh.ref_frame_idx[(r - LAST_FRAME) as usize] as usize)
+                        .min(NUM_REF_FRAMES - 1);
+                    get_relative_dist(seq, store.order_hint[ref_idx], fh.order_hint) < 0
+                };
+                if !ok {
+                    return;
+                }
+                let mv = mv_cell[list];
+                if mv[0].abs() <= REFMVS_LIMIT && mv[1].abs() <= REFMVS_LIMIT {
+                    *out_rf_cell = r;
+                    *out_mv_cell = mv;
+                }
+            };
+            take(0);
+            take(1);
         }
     }
     let _ = hints;
@@ -967,7 +983,7 @@ impl MvStackInput<'_> {
             st.zero_mv_context = 1;
         }
         if !is_compound {
-            let mut cand_mv = field.get(self.ref_frame[0], y8, x8);
+            let mut cand_mv = unsafe { field.get_fast(self.ref_frame[0], y8, x8) };
             if cand_mv[0] == -1 << 15 {
                 return;
             }
@@ -983,11 +999,11 @@ impl MvStackInput<'_> {
             }
             st.push_or_weight(cand_mv, 2, None);
         } else {
-            let mut cand0 = field.get(self.ref_frame[0], y8, x8);
+            let mut cand0 = unsafe { field.get_fast(self.ref_frame[0], y8, x8) };
             if cand0[0] == -1 << 15 {
                 return;
             }
-            let mut cand1 = field.get(self.ref_frame[1], y8, x8);
+            let mut cand1 = unsafe { field.get_fast(self.ref_frame[1], y8, x8) };
             if cand1[0] == -1 << 15 {
                 return;
             }

@@ -172,6 +172,9 @@ bool_flag! {
     /// `ME_NO_RECT_COPY=1`（**诊断**）：整像素预测的整块矩形拷贝退回逐行 `copy_row_u16`。
     /// 两条路**逐字节相同**。
     no_rect_copy = "ME_NO_RECT_COPY";
+    /// `ME_NO_WHOLE_BLOCK_PRED=1`（**诊断**）：整块三平面整像素快路径退回逐平面预测。
+    /// 两条路**逐字节相同**，用于同二进制 A/B。
+    no_whole_block_pred = "ME_NO_WHOLE_BLOCK_PRED";
     /// `ME_NO_INTRA_SMOOTH_SIMD=1`（**诊断**）：帧内 smooth 预测退回逐像素标量。
     /// 两条路**逐字节相同**。
     no_intra_smooth_simd = "ME_NO_INTRA_SMOOTH_SIMD";

@@ -317,6 +317,32 @@ pub const COEFF_BASE_CTX_OFFSET: [[[u8; 5]; 5]; TX_SIZES_ALL] = [
     [[0, 16, 6, 6, 21], [16, 16, 6, 21, 21], [16, 16, 21, 21, 21], [16, 16, 21, 21, 21], [16, 16, 21, 21, 21]],
 ];
 
+
+/// `COEFF_BASE_CTX_OFFSET[tx_sz][row.min(4)][col.min(4)]` 按线性位置预展开：
+/// 2D 系数热循环里直接 `表[tx_sz][pos]` 一次加载，省掉行列截断与二维寻址。
+const fn build_base_ctx_off_by_pos() -> [[u8; 1024]; TX_SIZES_ALL] {
+    let mut t = [[0u8; 1024]; TX_SIZES_ALL];
+    let mut tx = 0usize;
+    while tx < TX_SIZES_ALL {
+        let adj = ADJUSTED_TX_SIZE[tx] as usize;
+        let bwl = TX_WIDTH_LOG2[adj] as u32;
+        let w = 1usize << bwl;
+        let mut pos = 0usize;
+        while pos < 1024 {
+            let row = pos >> bwl;
+            let col = pos & (w - 1);
+            t[tx][pos] = COEFF_BASE_CTX_OFFSET[tx]
+                [if row > 4 { 4 } else { row }]
+                [if col > 4 { 4 } else { col }];
+            pos += 1;
+        }
+        tx += 1;
+    }
+    t
+}
+static COEFF_BASE_CTX_OFF_BY_POS: [[u8; 1024]; TX_SIZES_ALL] = build_base_ctx_off_by_pos();
+
+
 /// `Coeff_Base_Pos_Ctx_Offset[ 3 ]`
 pub const COEFF_BASE_POS_CTX_OFFSET: [u8; 3] = [26, 31, 36];
 
@@ -936,6 +962,288 @@ pub struct ResidualCtx<'a> {
     /// **row-mt 回放**：当前变换块预先算好的 `BlockDecoded` 两个查询
     /// （`None` = 照旧读运行时网格；见 [`super::intra::DecFlags`]）。
     pub flags: Option<super::intra::DecFlags>,
+}
+
+/// 变换类系数幅值热循环（2D / HORIZ / VERT 各一个单态化版本）：从 EOB 倒序扫到扫描序 0。
+///
+/// 与通用 `coeffs` 内联版分离，避免大函数里的寄存器溢出；上下文用带 4 列/4 行
+/// 零边界的幅度图，5 个邻域读取全部免判界；EOB 首符号与全部 coeff_base/coeff_br
+/// 共用同一份局部 `FastDecoder`，只在出口 restore 一次。
+#[allow(clippy::too_many_arguments)]
+fn coeff_base_loop_fast<const CLS: usize>(
+    dec: &mut SymbolDecoder<'_>,
+    cbase_ptr: *mut u16,
+    cbase_eob_ptr: *mut u16,
+    cbr_ptr: *mut u16,
+    tx_sz: u8,
+    base_bwl: u32,
+    base_w: usize,
+    base_h: usize,
+    scan: &[u16],
+    eob_usize: usize,
+    quant: &mut [i32],
+    nz_ptr: *mut u16,
+) -> Result<(usize, u64)> {
+    let Some(mut fd) = dec.take_fast() else {
+        return Err(MediaError::Bitstream(
+            "coeff_base_loop_fast 需要 CDF 自适应、位缓存且无 trace/recent".into(),
+        ));
+    };
+    let out = (|| -> Result<(usize, u64)> {
+        let mut nz_len = 0usize;
+        let mut syms = 0u64;
+        let c_last = eob_usize - 1;
+        let pos = unsafe { *scan.get_unchecked(c_last) } as usize;
+        let raw = if c_last == 0 {
+            SIG_COEF_CONTEXTS - 4
+        } else {
+            let area = base_h << base_bwl;
+            if c_last <= area / 8 {
+                SIG_COEF_CONTEXTS - 3
+            } else if c_last <= area / 4 {
+                SIG_COEF_CONTEXTS - 2
+            } else {
+                SIG_COEF_CONTEXTS - 1
+            }
+        };
+        let k_eob = (raw as i32 - SIG_COEF_CONTEXTS as i32 + SIG_COEF_CONTEXTS_EOB as i32) as usize;
+        let s = fd.read_symbol_n3_ptr(unsafe { cbase_eob_ptr.add(k_eob * 4) })?;
+        syms += 1;
+        let mut level = s + 1;
+        if level > NUM_BASE_LEVELS {
+            let k = ResidualCtx::coeff_br_ctx(CLS, base_bwl, base_w, base_h, quant, pos);
+            for _ in 0..(COEFF_BASE_RANGE / (BR_CDF_SIZE - 1)) {
+                let bs = fd.read_symbol_n4_ptr(unsafe { cbr_ptr.add(k * 5) })?;
+                syms += 1;
+                level += bs;
+                if bs < BR_CDF_SIZE - 1 {
+                    break;
+                }
+            }
+        }
+        unsafe {
+            *quant.get_unchecked_mut(pos) = level as i32;
+            *nz_ptr = pos as u16;
+        }
+        nz_len = 1;
+        if eob_usize == 1 {
+            return Ok((nz_len, syms));
+        }
+        // 带 4 列/4 行零边界的幅度图：三类变换的邻域偏移各有 5 个，全部落在边界内。
+        // 最大基础尺寸 32×32 ⇒ stride ≤ 36，总长 ≤ 36×36 = 1296。
+        let stride = base_w + 4;
+        let pad_len = (base_h + 4) * stride;
+        let mut pad_storage = std::mem::MaybeUninit::<[u8; 36 * 36]>::uninit();
+        let pad_ptr = pad_storage.as_mut_ptr() as *mut u8;
+        unsafe { std::ptr::write_bytes(pad_ptr, 0, pad_len) };
+        unsafe {
+            let pad_idx = pos + ((pos >> base_bwl) << 2);
+            *pad_ptr.add(pad_idx) = level.min(3) as u8;
+        }
+        let off_ptr = COEFF_BASE_CTX_OFF_BY_POS[tx_sz as usize].as_ptr();
+        let (o1, o2, o3, o4, o5): (usize, usize, usize, usize, usize) = match CLS {
+            0 => (1, stride, stride + 1, 2, stride * 2),
+            1 => (1, stride, 2, 3, 4),
+            _ => (1, stride, stride * 2, stride * 3, stride * 4),
+        };
+        let loop_start: usize = if CLS == 0 { 1 } else { 0 };
+        for c in (loop_start..eob_usize - 1).rev() {
+            let pos = unsafe { *scan.get_unchecked(c) } as usize;
+            let row = pos >> base_bwl;
+            let pad_idx = pos + (row << 2);
+            let m = if CLS == 0 {
+                // 2D：右 (q+1,q+2) 与下一行 (q+stride,q+stride+1) 各自连续，两次
+                // u16 读代替四次字节读（配合 4 列/4 行零边界，读取范围始终在 pad 内）。
+                unsafe {
+                    let q = pad_ptr.add(pad_idx);
+                    let a = std::ptr::read_unaligned(q.add(1) as *const u16) as u32;
+                    let b = std::ptr::read_unaligned(q.add(stride) as *const u16) as u32;
+                    (a & 0xff) + (a >> 8) + (b & 0xff) + (b >> 8) + *q.add(stride * 2) as u32
+                }
+            } else {
+                unsafe {
+                    let q = pad_ptr.add(pad_idx);
+                    *q.add(o1) as u32
+                        + *q.add(o2) as u32
+                        + *q.add(o3) as u32
+                        + *q.add(o4) as u32
+                        + *q.add(o5) as u32
+                }
+            };
+            let off = if CLS == 0 {
+                unsafe { *off_ptr.add(pos) as usize }
+            } else {
+                // 非 2D 类按规范使用 COEFF_BASE_POS_CTX_OFFSET：HORIZ 取列、VERT 取行。
+                let idx = if CLS == 2 { row } else { pos & (base_w - 1) };
+                COEFF_BASE_POS_CTX_OFFSET[idx.min(2)] as usize
+            };
+            let ctx = (((m + 1) >> 1).min(4)) as usize + off;
+            let s = fd.read_symbol_n4_ptr(unsafe { cbase_ptr.add(ctx * 5) })?;
+            syms += 1;
+            let mut level = s;
+            if level > NUM_BASE_LEVELS {
+                let k = ResidualCtx::coeff_br_ctx(CLS, base_bwl, base_w, base_h, quant, pos);
+                for _ in 0..(COEFF_BASE_RANGE / (BR_CDF_SIZE - 1)) {
+                    let bs = fd.read_symbol_n4_ptr(unsafe { cbr_ptr.add(k * 5) })?;
+                    syms += 1;
+                    level += bs;
+                    if bs < BR_CDF_SIZE - 1 {
+                        break;
+                    }
+                }
+            }
+            unsafe {
+                *quant.get_unchecked_mut(pos) = level as i32;
+                *pad_ptr.add(pad_idx) = level.min(3) as u8;
+                // 无分支追加：level==0 时先写进下一个空位（会被后续非零覆盖），
+                // 只在真正非零时推进 nz_len。
+                *nz_ptr.add(nz_len) = pos as u16;
+                nz_len += usize::from(level != 0);
+            }
+        }
+        // 2D 类的 DC 位置（scan 序最后）：上下文恒为 0；其余类已在上面的循环里。
+        if CLS == 0 {
+            let pos = unsafe { *scan.get_unchecked(0) } as usize;
+            let s = fd.read_symbol_n4_ptr(cbase_ptr)?;
+            syms += 1;
+            let mut level = s;
+            if level > NUM_BASE_LEVELS {
+                let k = ResidualCtx::coeff_br_ctx(0, base_bwl, base_w, base_h, quant, pos);
+                for _ in 0..(COEFF_BASE_RANGE / (BR_CDF_SIZE - 1)) {
+                    let bs = fd.read_symbol_n4_ptr(unsafe { cbr_ptr.add(k * 5) })?;
+                    syms += 1;
+                    level += bs;
+                    if bs < BR_CDF_SIZE - 1 {
+                        break;
+                    }
+                }
+            }
+            unsafe {
+                *quant.get_unchecked_mut(pos) = level as i32;
+                *nz_ptr.add(nz_len) = pos as u16;
+                nz_len += usize::from(level != 0);
+            }
+        }
+        Ok((nz_len, syms))
+    })();
+    dec.restore(fd);
+    let res = out?;
+    dec.check_smb()?;
+    Ok(res)
+}
+
+/// 符号位 + Exp-Golomb 尾的快速循环（只读非零系数；DC 优先单独处理）。
+/// 局部 `FastDecoder` 让 `read_bool` 的热状态跨整个循环留在寄存器里。
+#[allow(clippy::too_many_arguments)]
+fn sign_loop_fast(
+    dec: &mut SymbolDecoder<'_>,
+    nz_ptr: *const u16,
+    nz_len: usize,
+    quant: &mut [i32],
+    dc_cdf: &mut [u16],
+) -> Result<(u32, i32, u64, u64, u64, u64)> {
+    let mut syms = 0u64;
+    let mut lits = 0u64;
+    let mut sbits = 0u64;
+    let mut gol = 0u64;
+    let mut cul = 0u32;
+    let mut dc_cat = 0i32;
+    let mut k_hi = nz_len;
+    if nz_len > 0 && unsafe { *nz_ptr.add(nz_len - 1) } == 0 {
+        let start = unsafe { *quant.get_unchecked(0) };
+        let sign = dec.read_symbol(dc_cdf)?;
+        syms += 1;
+        let mut level_abs = start;
+        if level_abs > (NUM_BASE_LEVELS + COEFF_BASE_RANGE) as i32 {
+            let mut length = 0u32;
+            loop {
+                length += 1;
+                let b = dec.read_bool()? as u32;
+                lits += 1;
+                if b == 1 {
+                    break;
+                }
+                if length >= 32 {
+                    return Err(MediaError::Bitstream(
+                        "AV1 的 Exp-Golomb 长度码读了 32 位还没遇到终止位（算术流已经越界）"
+                            .into(),
+                    ));
+                }
+            }
+            let mut x = 1u32;
+            let mut i = length as i32 - 2;
+            while i >= 0 {
+                let b = dec.read_bool()? as u32;
+                lits += 1;
+                x = (x << 1) | b;
+                i -= 1;
+            }
+            gol += 1;
+            level_abs = (x + COEFF_BASE_RANGE + NUM_BASE_LEVELS) as i32;
+        }
+        if level_abs > 0 {
+            dc_cat = if sign == 1 { 1 } else { 2 };
+        }
+        let masked = level_abs & 0xF_FFFF;
+        cul = cul.wrapping_add(masked as u32);
+        let signed = if sign == 1 { -masked } else { masked };
+        unsafe { *quant.get_unchecked_mut(0) = signed };
+        k_hi = nz_len - 1;
+    }
+    if k_hi == 0 {
+        return Ok((cul.min(63), dc_cat, syms, lits, sbits, gol));
+    }
+    let Some(mut fd) = dec.take_fast() else {
+        return Err(MediaError::Bitstream(
+            "sign_loop_fast 需要 CDF 自适应且无 trace/recent".into(),
+        ));
+    };
+    let out = (|| -> Result<()> {
+        for k_nz in (0..k_hi).rev() {
+            let pos = unsafe { *nz_ptr.add(k_nz) } as usize;
+            let start = unsafe { *quant.get_unchecked(pos) };
+            let sign = fd.read_bool()? as u32;
+            lits += 1;
+            sbits += 1;
+            let mut level_abs = start;
+            if level_abs > (NUM_BASE_LEVELS + COEFF_BASE_RANGE) as i32 {
+                let mut length = 0u32;
+                loop {
+                    length += 1;
+                    let b = fd.read_bool()? as u32;
+                    lits += 1;
+                    if b == 1 {
+                        break;
+                    }
+                    if length >= 32 {
+                        return Err(MediaError::Bitstream(
+                            "AV1 的 Exp-Golomb 长度码读了 32 位还没遇到终止位（算术流已经越界）"
+                                .into(),
+                        ));
+                    }
+                }
+                let mut x = 1u32;
+                let mut i = length as i32 - 2;
+                while i >= 0 {
+                    let b = fd.read_bool()? as u32;
+                    lits += 1;
+                    x = (x << 1) | b;
+                    i -= 1;
+                }
+                gol += 1;
+                level_abs = (x + COEFF_BASE_RANGE + NUM_BASE_LEVELS) as i32;
+            }
+            let masked = level_abs & 0xF_FFFF;
+            cul = cul.wrapping_add(masked as u32);
+            let signed = if sign == 1 { -masked } else { masked };
+            unsafe { *quant.get_unchecked_mut(pos) = signed };
+        }
+        Ok(())
+    })();
+    dec.restore(fd);
+    out?;
+    dec.check_smb()?;
+    Ok((cul.min(63), dc_cat, syms, lits, sbits, gol))
 }
 
 impl ResidualCtx<'_> {
@@ -1839,51 +2147,124 @@ impl ResidualCtx<'_> {
         }
     }
 
-    /// `get_coeff_base_ctx( txSz, plane, blockX, blockY, pos, c, isEob )`（规范 §8.3.2）
+    /// `get_coeff_base_ctx( txSz, plane, blockX, blockY, pos, c, isEob )`（规范 §8.3.2）。
+    ///
+    /// `class` / `bwl` / `width` / `height` 由调用方按变换块预计算：本函数每个
+    /// 非零系数都要调一次，原来每次重查 `compute_tx_type`、`tx_set` 和两张尺寸表。
+    #[inline]
     fn coeff_base_ctx(
-        &self,
-        plane: u8,
-        x4: i32,
-        y4: i32,
         tx_sz: u8,
-        quant: &[i32],
+        class: usize,
+        bwl: u32,
+        width: usize,
+        height: usize,
+        mag: &[u8],
         pos: usize,
         c: u32,
         is_eob: bool,
     ) -> usize {
-        let adj = ADJUSTED_TX_SIZE[tx_sz as usize];
-        let bwl = TX_WIDTH_LOG2[adj as usize] as u32;
-        let width = 1usize << bwl;
-        let height = TX_HEIGHT[adj as usize] as usize;
-        let tx_type = self.compute_tx_type(plane, tx_sz, x4, y4);
         if is_eob {
             if c == 0 {
                 return SIG_COEF_CONTEXTS - 4;
             }
-            if (c as usize) <= (height << bwl) / 8 {
+            let area = height << bwl;
+            if (c as usize) <= area / 8 {
                 return SIG_COEF_CONTEXTS - 3;
             }
-            if (c as usize) <= (height << bwl) / 4 {
+            if (c as usize) <= area / 4 {
                 return SIG_COEF_CONTEXTS - 2;
             }
             return SIG_COEF_CONTEXTS - 1;
         }
-        let class = tx_class(tx_type) as usize;
         let row = (pos >> bwl) as i32;
-        let col = (pos - ((row as usize) << bwl)) as i32;
-        let mut mag = 0i32;
-        for idx in 0..SIG_REF_DIFF_OFFSET_NUM {
-            let rr = row + SIG_REF_DIFF_OFFSET[class][idx][0];
-            let rc = col + SIG_REF_DIFF_OFFSET[class][idx][1];
-            if rr >= 0 && rc >= 0 && (rr as usize) < height && (rc as usize) < width {
-                mag += quant[((rr as usize) << bwl) + rc as usize].abs().min(3);
-            }
+        let col = (pos & (width - 1)) as i32;
+        if class == TX_CLASS_2D as usize && row == 0 && col == 0 {
+            // 2D 类的 DC 系数上下文恒为 0（旧实现算完邻域后也返回 0）。
+            return 0;
         }
+                let p = pos;
+        let w = width;
+        let h = height as i32;
+        // 三个类的邻域只有 5 个固定偏移（`SIG_REF_DIFF_OFFSET`），而且都在
+        // 右侧/下方；逐项判界即可，小变换块（4×4）几乎全是贴边系数。
+        // 判界通过了才取样 ⇒ 直接 `get_unchecked`，去掉每个邻居一次的边界检查。
+        let mag = if class == TX_CLASS_2D as usize {
+            let c1 = col + 1 < width as i32;
+            let c2 = col + 2 < width as i32;
+            let r1 = row + 1 < h;
+            let r2 = row + 2 < h;
+            let mut m = 0;
+            unsafe {
+                if c1 {
+                    m += i32::from(*mag.get_unchecked(p + 1));
+                }
+                if r1 {
+                    m += i32::from(*mag.get_unchecked(p + w));
+                }
+                if r1 && c1 {
+                    m += i32::from(*mag.get_unchecked(p + w + 1));
+                }
+                if c2 {
+                    m += i32::from(*mag.get_unchecked(p + 2));
+                }
+                if r2 {
+                    m += i32::from(*mag.get_unchecked(p + 2 * w));
+                }
+            }
+            m
+        } else if class == TX_CLASS_HORIZ as usize {
+            let c1 = col + 1 < width as i32;
+            let c2 = col + 2 < width as i32;
+            let c3 = col + 3 < width as i32;
+            let c4 = col + 4 < width as i32;
+            let r1 = row + 1 < h;
+            let mut m = 0;
+            unsafe {
+                if c1 {
+                    m += i32::from(*mag.get_unchecked(p + 1));
+                }
+                if r1 {
+                    m += i32::from(*mag.get_unchecked(p + w));
+                }
+                if c2 {
+                    m += i32::from(*mag.get_unchecked(p + 2));
+                }
+                if c3 {
+                    m += i32::from(*mag.get_unchecked(p + 3));
+                }
+                if c4 {
+                    m += i32::from(*mag.get_unchecked(p + 4));
+                }
+            }
+            m
+        } else {
+            let c1 = col + 1 < width as i32;
+            let r1 = row + 1 < h;
+            let r2 = row + 2 < h;
+            let r3 = row + 3 < h;
+            let r4 = row + 4 < h;
+            let mut m = 0;
+            unsafe {
+                if c1 {
+                    m += i32::from(*mag.get_unchecked(p + 1));
+                }
+                if r1 {
+                    m += i32::from(*mag.get_unchecked(p + w));
+                }
+                if r2 {
+                    m += i32::from(*mag.get_unchecked(p + 2 * w));
+                }
+                if r3 {
+                    m += i32::from(*mag.get_unchecked(p + 3 * w));
+                }
+                if r4 {
+                    m += i32::from(*mag.get_unchecked(p + 4 * w));
+                }
+            }
+            m
+        };
         let ctx = ((mag + 1) >> 1).min(4) as usize;
         if class == TX_CLASS_2D as usize {
-            if row == 0 && col == 0 {
-                return 0;
-            }
             return ctx
                 + COEFF_BASE_CTX_OFFSET[tx_sz as usize][row.min(4) as usize][col.min(4) as usize]
                     as usize;
@@ -1892,30 +2273,49 @@ impl ResidualCtx<'_> {
         ctx + COEFF_BASE_POS_CTX_OFFSET[idx.min(2) as usize] as usize
     }
 
-    /// `coeff_br` 的上下文（规范 §8.3.2）
+    /// `coeff_br` 的上下文（规范 §8.3.2）。`class` / `bwl` / `txw` / `txh` 由
+    /// 调用方按变换块预计算，`pos` 使用同一块内的位置。
+    #[inline]
     fn coeff_br_ctx(
-        &self,
-        plane: u8,
-        x4: i32,
-        y4: i32,
-        tx_sz: u8,
+        class: usize,
+        bwl: u32,
+        txw: usize,
+        txh: usize,
         quant: &[i32],
         pos: usize,
     ) -> usize {
-        let adj = ADJUSTED_TX_SIZE[tx_sz as usize];
-        let bwl = TX_WIDTH_LOG2[adj as usize] as u32;
-        let txw = TX_WIDTH[adj as usize] as i32;
-        let txh = TX_HEIGHT[adj as usize] as i32;
         let row = (pos >> bwl) as i32;
         let col = (pos - ((row as usize) << bwl)) as i32;
-        let class = tx_class(self.compute_tx_type(plane, tx_sz, x4, y4)) as usize;
-        let mut mag = 0i32;
-        for idx in 0..3 {
-            let rr = row + MAG_REF_OFFSET_WITH_TX_CLASS[class][idx][0];
-            let rc = col + MAG_REF_OFFSET_WITH_TX_CLASS[class][idx][1];
-            if rr >= 0 && rc >= 0 && rr < txh && rc < txw {
-                mag += quant[(rr as usize) * (txw as usize) + rc as usize]
-                    .min((COEFF_BASE_RANGE + NUM_BASE_LEVELS + 1) as i32);
+        const CAP: i32 = (COEFF_BASE_RANGE + NUM_BASE_LEVELS + 1) as i32;
+        let q = quant;
+        let p = pos;
+        let h = txh as i32;
+        let mut mag = 0;
+        if col + 1 < txw as i32 {
+            mag += q[p + 1].min(CAP);
+        }
+        if class == TX_CLASS_2D as usize {
+            let r1 = row + 1 < h;
+            let c1 = col + 1 < txw as i32;
+            if r1 {
+                mag += q[p + txw].min(CAP);
+            }
+            if r1 && c1 {
+                mag += q[p + txw + 1].min(CAP);
+            }
+        } else if class == TX_CLASS_HORIZ as usize {
+            if row + 1 < h {
+                mag += q[p + txw].min(CAP);
+            }
+            if col + 2 < txw as i32 {
+                mag += q[p + 2].min(CAP);
+            }
+        } else {
+            if row + 1 < h {
+                mag += q[p + txw].min(CAP);
+            }
+            if row + 2 < h {
+                mag += q[p + 2 * txw].min(CAP);
             }
         }
         let mag = ((mag + 1) >> 1).min(6) as usize;
@@ -1976,8 +2376,9 @@ impl ResidualCtx<'_> {
     }
 
     /// `eob_pt_*` 的上下文：变换类不是 2D 时为 1
-    fn eob_ctx(&self, plane: u8, tx_sz: u8, x4: i32, y4: i32) -> usize {
-        usize::from(tx_class(self.compute_tx_type(plane, tx_sz, x4, y4)) != TX_CLASS_2D)
+    #[inline]
+    fn eob_ctx(class: usize) -> usize {
+        usize::from(class != TX_CLASS_2D as usize)
     }
 
     /// `coeffs( plane, startX, startY, txSz )`（规范 §5.11.39）—— 本模块的主角。
@@ -1992,6 +2393,10 @@ impl ResidualCtx<'_> {
         // 系数收集缓冲（长度 `min(w*h, MAX_TXB_COEFFS)`，**调用前已清零**）。
         quant: &mut [i32],
     ) -> Result<u32> {
+        // 诊断开关一次查完：原来逐系数调 `tr_txb` / `tr_ctxw`，
+        // 每个系数多 3~5 次 OnceLock 读取 + 分支。
+        let tr_txb = trace_txb();
+        let tr_ctxw = trace_ctxw();
         let x4 = start_x >> 2;
         let y4 = start_y >> 2;
         let w4 = (TX_WIDTH[tx_sz as usize] as i32) >> 2;
@@ -2033,7 +2438,7 @@ impl ResidualCtx<'_> {
         dec.label = "txb_skip";
         let all_zero = dec.read_symbol(&mut self.cdfs.txb_skip[tx_sz_ctx][ctx])? == 1;
         self.stats.symbols += 1;
-        if trace_txb() && self.stats.txbs < 30 {
+        if tr_txb && self.stats.txbs < 30 {
             println!(
                 "      txb#{} p={} tx={} szctx={} ctx={} all_zero={} 花了 {} 位（smb={}）",
                 self.stats.txbs,
@@ -2049,7 +2454,7 @@ impl ResidualCtx<'_> {
         if all_zero {
             self.stats.all_zero += 1;
             dec.dbg_all_zero += 1;
-            if trace_txb() && self.stats.txbs < 40 {
+            if tr_txb && self.stats.txbs < 40 {
                 println!(
                     "      txb#{:<3} p={} tx={} all_zero=1 合计 {} 位",
                     self.stats.txbs,
@@ -2068,7 +2473,7 @@ impl ResidualCtx<'_> {
             let used = (dec.consumed_bits() - pos0) as u64;
             self.stats.bits += used;
             self.stats.txb_size_histogram[tx_sz as usize][1] += used;
-            if flags::trace_ctxw() {
+            if tr_ctxw {
                 eprintln!("CTXW eob plane={plane} tx_size={tx_sz} eob=0 cul=0 dc=0");
             }
             self.publish_levels(plane, x4, y4, w4, h4, 0, 0);
@@ -2079,6 +2484,11 @@ impl ResidualCtx<'_> {
             self.transform_type(dec, x4, y4, tx_sz)?;
         }
         let plane_tx_type = self.compute_tx_type(plane, tx_sz, x4, y4);
+        let tx_cls = tx_class(plane_tx_type) as usize;
+        let base_adj = ADJUSTED_TX_SIZE[tx_sz as usize];
+        let base_bwl = TX_WIDTH_LOG2[base_adj as usize] as u32;
+        let base_w = 1usize << base_bwl;
+        let base_h = TX_HEIGHT[base_adj as usize] as usize;
         let scan = scan_for(tx_sz, plane_tx_type);
         let eob_multisize = (TX_WIDTH_LOG2[tx_sz as usize] as i32).min(5)
             + (TX_HEIGHT_LOG2[tx_sz as usize] as i32).min(5)
@@ -2098,7 +2508,7 @@ impl ResidualCtx<'_> {
             }
             _ => {
                 dec.label = "eob_pt_16..256";
-                let ctx = self.eob_ctx(plane, tx_sz, x4, y4);
+                let ctx = Self::eob_ctx(tx_cls);
                 let s = match eob_multisize {
                     0 => dec.read_symbol(&mut self.cdfs.eob_pt_16[ptype][ctx])?,
                     1 => dec.read_symbol(&mut self.cdfs.eob_pt_32[ptype][ctx])?,
@@ -2123,7 +2533,7 @@ impl ResidualCtx<'_> {
             for i in 1..(eob_pt as i32 - 2).max(0) {
                 eob_shift = (eob_pt as i32 - 2).max(0) - 1 - i;
                 dec.label = "eob_extra_bit";
-                let bit = dec.read_literal(1)?;
+                let bit = (dec.read_bool()? as u32);
                 self.stats.literals += 1;
                 self.stats.extra_bits += 1;
                 if bit == 1 {
@@ -2139,6 +2549,7 @@ impl ResidualCtx<'_> {
                 scan.len()
             )));
         }
+
 
         self.stats.bits_eob += (dec.consumed_bits() - pos0) as u64;
         // ── 清零改到"知道 eob 之后"（2026-10-05 第三十四轮）────────────────
@@ -2160,6 +2571,12 @@ impl ResidualCtx<'_> {
         // ⚠️ **最终状态与"先整块 `fill(0)`"逐位相同**：被清零的集合完全一样，
         // 而 `scan[0..eob]` 里的值随后由下面的幅度循环覆写（掩码里的洞也在
         // 同一个补集里）。这条由受控流 + dav1d 逐像素对拍钉住。
+        // 邻域幅度图（u8，值域 0..=3）：`coeff_base_ctx` 每个系数要读 5 个邻居，
+        // 直接读量化系数 i32 还得做 `abs().min(3)`；这里在写回量化系数的同时
+        // 把截断幅度记进 `mags`，context 只做 5 次 u8 load + 加法。
+        // 用 MaybeUninit 只初始化前 `n` 个位置（平均 ~75B），避免每变换块清 1KB 栈。
+        let mut mags_storage = std::mem::MaybeUninit::<[u8; MAX_TXB_COEFFS]>::uninit();
+        let mags_ptr = mags_storage.as_mut_ptr() as *mut u8;
         {
             let n = quant.len();
             let mut mx = 0usize;
@@ -2170,6 +2587,7 @@ impl ResidualCtx<'_> {
             // `mx < n ≤ MAX_TXB_COEFFS = 1024` ⇒ 16 项位图一定够用。
             if mx + 1 > n / 2 {
                 quant[..n].fill(0);
+                unsafe { std::ptr::write_bytes(mags_ptr, 0, n) };
             } else {
                 debug_assert!(mx < 1024, "系数量图必须放得下 16 × u64");
                 let mut written = [0u64; 16];
@@ -2180,39 +2598,85 @@ impl ResidualCtx<'_> {
                 for (i, slot) in quant[..=mx].iter_mut().enumerate() {
                     if written[i >> 6] & (1u64 << (i & 63)) == 0 {
                         *slot = 0;
+                        unsafe { *mags_ptr.add(i) = 0 };
                     }
                 }
                 quant[mx + 1..].fill(0);
+                unsafe { std::ptr::write_bytes(mags_ptr.add(mx + 1), 0, n - mx - 1) };
             }
         }
+
         let p_eob = dec.consumed_bits();
+        let mags = unsafe { std::slice::from_raw_parts(mags_ptr, quant.len()) };
+        let mut nz_pos_storage = std::mem::MaybeUninit::<[u16; MAX_TXB_COEFFS]>::uninit();
+        let nz_pos_ptr = nz_pos_storage.as_mut_ptr() as *mut u16;
+        let mut nz_len = 0usize;
+        let want_labels = dec.wants_labels();
+        let mut sym_delta = 0u64;
+        // 指向当前 (tx_sz_ctx, ptype) 的 coeff_base CDF 表；每符号少一层下标与边界检查。
+        let cbase_ptr = self.cdfs.coeff_base[tx_sz_ctx][ptype].as_mut_ptr() as *mut u16;
+        let cbase_eob_ptr = self.cdfs.coeff_base_eob[tx_sz_ctx][ptype].as_mut_ptr() as *mut u16;
+        let cbr_sz_ctx = tx_sz_ctx.min(TX_32X32 as usize);
+        let cbr_ptr = self.cdfs.coeff_br[cbr_sz_ctx][ptype].as_mut_ptr() as *mut u16;
+        debug_assert!(scan[..eob_usize].iter().all(|&p| usize::from(p) < quant.len()));
+        let fast_ok = dec.fast_path_ok();
+        let fast_any = !tr_txb
+            && !tr_ctxw
+            && !want_labels
+            && dec.fast_ready();
+        if fast_any {
+            let (nl, sy) = match tx_cls {
+                0 => coeff_base_loop_fast::<0>(
+                    dec, cbase_ptr, cbase_eob_ptr, cbr_ptr, tx_sz,
+                    base_bwl, base_w, base_h, scan, eob_usize, &mut *quant, nz_pos_ptr,
+                )?,
+                1 => coeff_base_loop_fast::<1>(
+                    dec, cbase_ptr, cbase_eob_ptr, cbr_ptr, tx_sz,
+                    base_bwl, base_w, base_h, scan, eob_usize, &mut *quant, nz_pos_ptr,
+                )?,
+                _ => coeff_base_loop_fast::<2>(
+                    dec, cbase_ptr, cbase_eob_ptr, cbr_ptr, tx_sz,
+                    base_bwl, base_w, base_h, scan, eob_usize, &mut *quant, nz_pos_ptr,
+                )?,
+            };
+            nz_len = nl;
+            sym_delta += sy;
+        } else {
         // 第一轮：从 EOB-1 往回读幅度
         for c in (0..eob_usize).rev() {
-            let pos = scan[c] as usize;
+            // SAFETY: 上面的 debug_assert 在 debug 下校验；扫描表对每个 txSz
+            // 由单测保证覆盖 segEob 且下标 < w*h（n = min(w*h, 1024)）。
+            let pos = unsafe { *scan.get_unchecked(c) } as usize;
             let k_sym: usize;
             let sym_val: u32;
             let mut level = if c == eob_usize - 1 {
                 // 规范：`get_coeff_base_ctx(...,1) - SIG_COEF_CONTEXTS + SIG_COEF_CONTEXTS_EOB`
                 // （前者是 38..41，所以要按**有符号**算，别在 usize 上减）
-                let raw = self.coeff_base_ctx(plane, x4, y4, tx_sz, &quant, pos, c as u32, true);
+                let raw = Self::coeff_base_ctx(
+                    tx_sz, tx_cls, base_bwl, base_w, base_h, mags, pos, c as u32, true,
+                );
                 let k = (raw as i32 - SIG_COEF_CONTEXTS as i32 + SIG_COEF_CONTEXTS_EOB as i32)
                     as usize;
-                dec.label = "coeff_base_eob";
-                let s = dec.read_symbol(&mut self.cdfs.coeff_base_eob[tx_sz_ctx][ptype][k])?;
-                self.stats.symbols += 1;
+                if want_labels { dec.label = "coeff_base_eob"; }
+                let cdf = unsafe { std::slice::from_raw_parts_mut(cbase_eob_ptr.add(k * 4), 4) };
+                let s = dec.read_symbol(cdf)?;
+                sym_delta += 1;
                 k_sym = k;
                 sym_val = s;
                 s + 1
             } else {
-                let k = self.coeff_base_ctx(plane, x4, y4, tx_sz, &quant, pos, c as u32, false);
-                dec.label = "coeff_base";
-                let s = dec.read_symbol(&mut self.cdfs.coeff_base[tx_sz_ctx][ptype][k])?;
-                self.stats.symbols += 1;
+                let k = Self::coeff_base_ctx(
+                    tx_sz, tx_cls, base_bwl, base_w, base_h, mags, pos, c as u32, false,
+                );
+                if want_labels { dec.label = "coeff_base"; }
+                let cdf = unsafe { std::slice::from_raw_parts_mut(cbase_ptr.add(k * 5), 5) };
+                let s = dec.read_symbol(cdf)?;
+                sym_delta += 1;
                 k_sym = k;
                 sym_val = s;
                 s
             };
-            if trace_txb() {
+            if tr_txb {
                 println!(
                     "        c={} pos={} k={} {}={} -> level={}",
                     c,
@@ -2224,13 +2688,13 @@ impl ResidualCtx<'_> {
                 );
             }
             if level > NUM_BASE_LEVELS {
-                let k = self.coeff_br_ctx(plane, x4, y4, tx_sz, &quant, pos);
+                let k = Self::coeff_br_ctx(tx_cls, base_bwl, base_w, base_h, &quant, pos);
                 let br_sz_ctx = tx_sz_ctx.min(TX_32X32 as usize);
                 for _ in 0..(COEFF_BASE_RANGE / (BR_CDF_SIZE - 1)) {
-                    dec.label = "coeff_br";
+                    if want_labels { dec.label = "coeff_br"; }
                     let s = dec.read_symbol(&mut self.cdfs.coeff_br[br_sz_ctx][ptype][k])?;
-                    self.stats.symbols += 1;
-                    if trace_txb() {
+                    sym_delta += 1;
+                    if tr_txb {
                         println!("        coeff_br[{}][{}][{}] = {}", br_sz_ctx, ptype, k, s);
                     }
                     level += s;
@@ -2239,8 +2703,17 @@ impl ResidualCtx<'_> {
                     }
                 }
             }
-            quant[pos] = level as i32;
+            unsafe {
+                *quant.get_unchecked_mut(pos) = level as i32;
+                *mags_ptr.add(pos) = level.min(3) as u8;
+                if level > 0 {
+                    *nz_pos_ptr.add(nz_len) = pos as u16;
+                    nz_len += 1;
+                }
+            }
         }
+        }
+
 
         self.stats.bits_base += (dec.consumed_bits() - p_eob) as u64;
         let p_base = dec.consumed_bits();
@@ -2248,99 +2721,123 @@ impl ResidualCtx<'_> {
         let dc_ctx = self.dc_sign_ctx(plane, x4, y4, w4, h4);
         let mut dc_category = 0i32;
         let mut cul_level = 0i32;
-        for c in 0..eob_usize {
-            let pos = scan[c] as usize;
-            let sign = if quant[pos] != 0 {
-                if c == 0 {
-                    dec.label = "dc_sign";
-                    if trace_txb() {
+        let mut sign_literals = 0u64;
+        let mut sign_bits_delta = 0u64;
+        let mut golomb_delta = 0u64;
+        if !tr_txb && !tr_ctxw && !want_labels && fast_ok {
+            let dc_cdf = &mut self.cdfs.dc_sign[ptype][dc_ctx];
+            let (cl, dcat, sy, lit, sb, gol) =
+                sign_loop_fast(dec, nz_pos_ptr, nz_len, quant, dc_cdf)?;
+            cul_level = cl as i32;
+            dc_category = dcat;
+            sym_delta += sy;
+            sign_literals += lit;
+            sign_bits_delta += sb;
+            golomb_delta += gol;
+        } else {
+            // 第二轮只遍历第一轮记下的非零位置（按扫描序升序）：稀疏块/稠密块
+            // 都不再为每个中间零系数空转一遍；位流读取顺序与 `scan[0..eob]` 一致。
+            for k_nz in (0..nz_len).rev() {
+                let pos = unsafe { *nz_pos_ptr.add(k_nz) } as usize;
+                let start_level = unsafe { *quant.get_unchecked(pos) };
+                let c_dbg = if tr_txb || tr_ctxw {
+                    scan[..eob_usize]
+                        .iter()
+                        .position(|&p| usize::from(p) == pos)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let sign = if pos == 0 {
+                    if want_labels { dec.label = "dc_sign"; }
+                    if tr_txb {
                         println!(
                             "      >> dc_sign 读取：txb#{} p={} eob={} c={} dc_ctx={}",
-                            self.stats.txbs, plane, eob, c, dc_ctx
+                            self.stats.txbs, plane, eob, c_dbg, dc_ctx
                         );
                     }
                     let s = dec.read_symbol(&mut self.cdfs.dc_sign[ptype][dc_ctx])?;
-                    self.stats.symbols += 1;
+                    sym_delta += 1;
                     s
                 } else {
-                    dec.label = "sign_bit";
-                    let b = dec.read_literal(1)?;
-                    self.stats.literals += 1;
-                    self.stats.sign_bits += 1;
+                    if want_labels { dec.label = "sign_bit"; }
+                    let b = dec.read_bool()? as u32;
+                    sign_literals += 1;
+                    sign_bits_delta += 1;
                     b
-                }
-            } else {
-                0
-            };
-            if quant[pos] > (NUM_BASE_LEVELS + COEFF_BASE_RANGE) as i32 {
-                // Exp-Golomb 的**长度码是一元码、且以 `1` 收尾**：
-                // 规范写的是 `do { length++; bit } while ( !bit )` ——
-                // 即"位是 0 就继续读"，所以**终止位是 1**。
-                // （这里曾经写成 `if bit == 0 { break }`，极性反了 —— 只在残差大到
-                //   进 golomb 时才会显形，所以全零残差的流看不出来。）
-                let mut length = 0u32;
-                loop {
-                    length += 1;
-                    dec.label = "golomb_len";
-                    let b = dec.read_literal(1)?;
-                    self.stats.literals += 1;
-                    if b == 1 {
-                        break;
+                };
+                let mut level_abs = start_level;
+                if level_abs > (NUM_BASE_LEVELS + COEFF_BASE_RANGE) as i32 {
+                    // Exp-Golomb 的**长度码是一元码、且以 `1` 收尾**：
+                    // 规范写的是 `do { length++; bit } while ( !bit )` ——
+                    // 即"位是 0 就继续读"，所以**终止位是 1**。
+                    let mut length = 0u32;
+                    loop {
+                        length += 1;
+                        if want_labels { dec.label = "golomb_len"; }
+                        let b = dec.read_bool()? as u32;
+                        sign_literals += 1;
+                        if b == 1 {
+                            break;
+                        }
+                        // **硬上限**：越界后归位补的全是虚拟 0 位，这个循环会永远等不到
+                        // 终止位 ⇒ 不加这道闸就是死循环（2026-09-30 真素材上原地挂了 18 分钟）。
+                        if length >= 32 {
+                            return Err(MediaError::Bitstream(
+                                "AV1 的 Exp-Golomb 长度码读了 32 位还没遇到终止位（算术流已经越界）"
+                                    .into(),
+                            ));
+                        }
                     }
-                    // **硬上限**：越界后归位补的全是虚拟 0 位，这个循环会永远等不到
-                    // 终止位 ⇒ 不加这道闸就是死循环（2026-09-30 真素材上原地挂了 18 分钟）。
-                    // 合法码流里 `length` 远小于 32（系数幅度不可能那么大）。
-                    if length >= 32 {
-                        return Err(MediaError::Bitstream(
-                            "AV1 的 Exp-Golomb 长度码读了 32 位还没遇到终止位（算术流已经越界）"
-                                .into(),
-                        ));
+                    let mut x = 1u32;
+                    let mut i = length as i32 - 2;
+                    while i >= 0 {
+                        if want_labels { dec.label = "golomb_data"; }
+                        let b = dec.read_bool()? as u32;
+                        sign_literals += 1;
+                        x = (x << 1) | b;
+                        i -= 1;
                     }
+                    golomb_delta += 1;
+                    if tr_txb {
+                        println!(
+                            "        GOLOMB c={} pos={} level={} length={} x={} -> {}",
+                            c_dbg,
+                            pos,
+                            level_abs,
+                            length,
+                            x,
+                            x + COEFF_BASE_RANGE + NUM_BASE_LEVELS
+                        );
+                    }
+                    level_abs = (x + COEFF_BASE_RANGE + NUM_BASE_LEVELS) as i32;
                 }
-                let mut x = 1u32;
-                let mut i = length as i32 - 2;
-                while i >= 0 {
-                    dec.label = "golomb_data";
-                    let b = dec.read_literal(1)?;
-                    self.stats.literals += 1;
-                    x = (x << 1) | b;
-                    i -= 1;
+                if pos == 0 && level_abs > 0 {
+                    dc_category = if sign == 1 { 1 } else { 2 };
                 }
-                self.stats.golomb += 1;
-                if trace_txb() {
-                    println!(
-                        "        GOLOMB c={} pos={} level={} length={} x={} -> {}",
-                        c,
-                        pos,
-                        quant[pos],
-                        length,
-                        x,
-                        x + COEFF_BASE_RANGE + NUM_BASE_LEVELS
-                    );
+                let masked = level_abs & 0xF_FFFF;
+                if tr_ctxw && self.stats.txbs == 1 {
+                    eprintln!("CTXL c={c_dbg} pos={pos} level={masked}");
                 }
-                quant[pos] = (x + COEFF_BASE_RANGE + NUM_BASE_LEVELS) as i32;
-            }
-            if pos == 0 && quant[pos] > 0 {
-                dc_category = if sign == 1 { 1 } else { 2 };
-            }
-            quant[pos] &= 0xF_FFFF;
-            if flags::trace_ctxw() && self.stats.txbs == 1 {
-                eprintln!("CTXL c={c} pos={pos} level={}", quant[pos]);
-            }
-            cul_level += quant[pos];
-            if sign == 1 {
-                quant[pos] = -quant[pos];
+                cul_level += masked;
+                let signed = if sign == 1 { -masked } else { masked };
+                unsafe { *quant.get_unchecked_mut(pos) = signed };
             }
         }
         let cul_level = cul_level.min(63);
+        self.stats.symbols += sym_delta;
+        self.stats.literals += sign_literals;
+        self.stats.sign_bits += sign_bits_delta;
+        self.stats.golomb += golomb_delta;
         self.stats.bits_sign += (dec.consumed_bits() - p_base) as u64;
+
         self.stats.eob_sum += eob as u64;
         self.stats.eob_max = self.stats.eob_max.max(eob);
         self.stats.nonzero_coeffs += eob as u64;
         let used = (dec.consumed_bits() - pos0) as u64;
         self.stats.bits += used;
         self.stats.txb_size_histogram[tx_sz as usize][1] += used;
-        if trace_txb() && self.stats.txbs < 40 {
+        if tr_txb && self.stats.txbs < 40 {
             println!(
                 "      txb#{:<3} p={} tx={} all_zero=0 eob={} 合计 {} 位（eob 段 {}、base 段 {}、符号段 {}）",
                 self.stats.txbs,
@@ -2353,7 +2850,7 @@ impl ResidualCtx<'_> {
                 self.stats.bits_sign - sign_mark
             );
         }
-        if trace_ctxw() {
+        if tr_ctxw {
             eprintln!("CTXW eob plane={plane} tx_size={tx_sz} eob={} cul={cul_level} dc={dc_category}", eob_usize);
         }
         self.publish_levels(plane, x4, y4, w4, h4, cul_level, dc_category);
