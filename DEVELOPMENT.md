@@ -282,7 +282,7 @@ node sdk/js/test/run.mjs --bin target/debug/zuvrust
 转换），所以它始终很小；封装器才由 `mux` 门控。
 
 ```bash
-./scripts/build-modules.sh --modules=mux --release          # 桌面端：无 net
+./scripts/build-modules.sh --modules=video,mux --release  # 桌面端：视频解码 + 转封装，无 net
 ./scripts/build-modules.sh --modules=audio,video,net --release
 ./scripts/build-modules.sh --modules=all --release
 ./scripts/build-modules.sh --modules=audio,audio   # 报错：模块重复
@@ -292,12 +292,14 @@ node sdk/js/test/run.mjs --bin target/debug/zuvrust
 
 | 应用 | 模块 | 原因 |
 |---|---|---|
-| Lerxu 桌面端 | `mux` | 播放功能暂时停用，只需要 probe / mux / remux，且只读本地文件（不带 `net`） |
+| Lerxu 桌面端 | `video,mux` | 启用视频解码/播放，同时保留 probe / mux / remux；只读本地文件（不带 `net`，暂不含 `audio`） |
 
 以后新增应用时改这一处（或矩阵里的 `modules`），产物名保持不变，宿主回填路径
 就不用跟着改。手动触发工作流可以覆盖模块组合，用于验收 `audio` / `video` /
-`net` / 全量；非默认组合的产物名会带 `-audio-video-mux-net` 这类后缀，且
-**只上传 Actions artifact、不进 Release**（Release 只收桌面端默认的 mux 产物）。
+`mux` / `net` / 全量；非默认组合的产物名会带 `-audio-video-mux-net` 这类后缀，且
+**只上传 Actions artifact、不进 Release**（Release 只收桌面端默认的 `video,mux` 产物）。
+默认组合包含 `video` 时，四个原生平台会自动通过 `scripts/build-pgo.sh` 做 PGO 发布构建；
+linux-arm64 交叉构建在 x64 runner 上无法运行训练，仍走普通构建。
 
 ### 5.2 版本入口
 

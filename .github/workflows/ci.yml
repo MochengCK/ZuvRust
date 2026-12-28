@@ -14,7 +14,7 @@ name: CI
 #   build         每个平台**原生**跑全量测试 → 通过才构建 → 冒烟 → 打包 → 上传
 #   modules-check 所有模块组合的编译门禁（不产生产物，防止 feature 开关腐烂）
 #   verify        下载**打包好的产物**，用产物本身再跑一遍验收（架构 / 模块 / 契约）
-#   release       只有上面全部绿了才动 Release（草稿；只收桌面端默认的 mux 产物）
+#   release       只有上面全部绿了才动 Release（草稿；只收桌面端默认的 video,mux 产物）
 #
 # 为什么 `verify` 不能省：`build` 验的是"这棵树"，`verify` 验的是"这个二进制"。
 # 中间隔着打包这一步（选错文件、漏拷、架构不对、tar 坏掉），而后者才是要发出去的东西。
@@ -53,7 +53,7 @@ on:
       modules:
         description: '要构建的模块（逗号分隔：audio / video / mux / net；可任意组合）'
         required: false
-        default: 'mux'
+        default: 'video,mux'
         type: string
 
 concurrency:
@@ -65,24 +65,25 @@ env:
   RUST_BACKTRACE: 1
   # ── 应用 → 模块 ───────────────────────────────────────────────────────────
   # 产物只编"这个应用真正用到的模块"。目前只有桌面端（Lerxu）在消费这些产物，
-  # 它的播放功能暂时停用（只需 probe / mux / remux）⇒ 只编 mux。
+  # 已启用视频模块（video + mux：视频解码 / 播放 + probe / mux / remux），仍不带
+  # net（只读本地文件）与 audio（音频解码暂不启用）。
   # 以后新增应用：在这里按 job/matrix 给它自己的 ENGINE_MODULES，不要把所有
-  # 模块都塞进每个产物。手动触发时可用 inputs.modules 覆盖（默认仍是 mux）。
-  ENGINE_MODULES: ${{ github.event.inputs.modules || 'mux' }}
+  # 模块都塞进每个产物。手动触发时可用 inputs.modules 覆盖（默认仍是 video,mux）。
+  ENGINE_MODULES: ${{ github.event.inputs.modules || 'video,mux' }}
 
 # ── 按应用裁剪模块 ───────────────────────────────────────────────────────────
 # 引擎支持四个可组合的模块：audio（音频解析/解码）、video（视频解析/解码）、
 # mux（音视频合并/转封装）、net（HTTP / HLS / DASH 下载与流式读取，带 TLS 栈）。
 # 发布产物只编**应用真正用到的模块**：
 #
-#   Lerxu 桌面端 → mux（**不含 net**）
-#     播放功能暂时停用（`MEDIA_PLAYER_ENABLED = false`），只调 probe / mux / remux，
-#     读的都是本地文件；net 会拖进 ureq + rustls + ring 整条网络栈（实测 ~2.6 MB），
-#     编进 audio/video 只会让每个安装包白背几 MB 解码器。
+#   Lerxu 桌面端 → video,mux（**不含 net / audio**）
+#     启用视频软解/播放与 probe / mux / remux，读的都是本地文件；net 会拖进
+#     ureq + rustls + ring 整条网络栈（实测 ~2.6 MB），audio 也暂未启用。
+#     原生平台（Linux/macOS/Windows）会在这个组合下自动走 PGO 发布构建。
 #
 # 需要完整引擎时用 Actions 的 "Run workflow"，把 modules 填成 audio,video,mux,net。
 # 非默认组合的产物名会带 `-audio-video-mux-net` 这类后缀，且只上传 Actions artifact、
-# 不进 Release（Release 只收桌面端默认的 mux 产物）。
+# 不进 Release（Release 只收桌面端默认的 video,mux 产物）。
 # 各组合的编译门禁在 `modules-check`（不产生产物）。
 #
 # 新增应用时：给它的构建 job/matrix 设置自己的 ENGINE_MODULES 与产物名，
@@ -146,7 +147,7 @@ jobs:
       - uses: actions/checkout@v5
 
       # 产物名默认与宿主回填约定一致（zuvrust-<平台>.tar.gz）；手动选了别的模块
-      # 组合时加后缀，避免把"只有音频"的包覆盖到桌面端 mux 产物上。
+      # 组合时加后缀，避免把"只有音频"的包覆盖到桌面端 video,mux 产物上。
       - name: 校验模块参数 / 计算产物名后缀
         shell: bash
         run: |
@@ -158,7 +159,7 @@ jobs:
               *) echo "::error::未知模块 $m（只认 audio / video / mux / net）"; exit 1 ;;
             esac
           done
-          if [ "$ENGINE_MODULES" = "mux" ]; then
+          if [ "$ENGINE_MODULES" = "video,mux" ]; then
             echo "ARTIFACT_SUFFIX=" >> "$GITHUB_ENV"
           else
             echo "ARTIFACT_SUFFIX=-${ENGINE_MODULES//,/-}" >> "$GITHUB_ENV"
@@ -216,13 +217,28 @@ jobs:
         run: ./scripts/check-arches.sh aarch64-unknown-linux-musl
 
       # ── 构建 ──────────────────────────────────────────────────────────────
-      - name: Build（按应用所需模块）
+      # PGO 只接在原生可运行且启用 video 模块的构建上：
+      #   · 默认发布产物 video,mux 含解码器 → 四个原生平台都走 scripts/build-pgo.sh；
+      #   · 手动裁剪成 mux / audio 等不含 video 的组合时没有解码训练收益，走普通构建；
+      #   · linux-arm64 交叉构建在 x64 runner 上跑不了训练，继续走普通构建。
+      - name: 安装 PGO 工具（启用 video 模块的原生构建）
+        if: matrix.runnable && contains(env.ENGINE_MODULES, 'video')
+        shell: bash
+        run: rustup component add llvm-tools-preview
+
+      - name: Build（按应用所需模块；原生 video 启用 PGO）
         if: matrix.target == ''
         shell: bash
         run: |
           set -euo pipefail
           EXT=; [ "$RUNNER_OS" = "Windows" ] && EXT=.exe
-          ./scripts/build-modules.sh --release --modules="$ENGINE_MODULES"
+          if printf ',%s,' "$ENGINE_MODULES" | grep -q ',video,'; then
+            echo "PGO：已启用 video 模块 → 使用 profile-guided release 构建"
+            ./scripts/build-pgo.sh --modules="$ENGINE_MODULES"
+          else
+            echo "PGO：当前模块组合不含 video（${ENGINE_MODULES}）→ 普通 release 构建"
+            ./scripts/build-modules.sh --release --modules="$ENGINE_MODULES"
+          fi
           BIN="target/release/zuvrust$EXT"
           file "$BIN"
           "$BIN" version --json
@@ -268,7 +284,7 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
-  # 模块组合门禁：产物只用一种组合（桌面端 mux），但 **feature 开关本身**要
+  # 模块组合门禁：产物只用一种组合（桌面端 video,mux），但 **feature 开关本身**要
   # 经得起所有组合。这里不产出任何东西，只回答一个问题：
   # "把不用的模块关掉之后，剩下的代码还编得过吗（包括测试目标）？"
   #
@@ -307,7 +323,7 @@ jobs:
         run: |
           set -euo pipefail
           # audio / video / mux 的 7 种组合，每种都跑「不带 net」与「带 net」两遍 ——
-          # net 现在是独立特性，桌面产物（mux）正是**不带 net** 的那一格，不能漏检。
+          # net 现在是独立特性，桌面产物（video,mux）正是**不带 net** 的那一格，不能漏检。
           for base in audio video mux audio,video audio,mux video,mux audio,video,mux; do
             for f in "$base" "$base,net"; do
               echo "=== me-cli: ${f}"
@@ -374,7 +390,7 @@ jobs:
       - name: 计算产物名后缀
         shell: bash
         run: |
-          if [ "$ENGINE_MODULES" = "mux" ]; then
+          if [ "$ENGINE_MODULES" = "video,mux" ]; then
             echo "ARTIFACT_SUFFIX=" >> "$GITHUB_ENV"
           else
             echo "ARTIFACT_SUFFIX=-${ENGINE_MODULES//,/-}" >> "$GITHUB_ENV"
@@ -419,11 +435,11 @@ jobs:
   # ---------------------------------------------------------------------------
   release:
     name: Release (草稿/不覆盖已发布)
-    # 只有默认的桌面端 mux 组合进 Release；手动构建 audio/video/full 只上传
-    # Actions artifact（供验收/分发），不碰已经发布或草稿里的桌面端产物。
+    # 只有默认的桌面端 video,mux 组合进 Release；手动构建其它组合（mux / audio /
+    # video / full 等）只上传 Actions artifact（供验收/分发），不碰已经发布或草稿里的桌面端产物。
     if: >-
       (github.event_name == 'push' && github.ref == 'refs/heads/main')
-      || (github.event_name == 'workflow_dispatch' && (github.event.inputs.modules == '' || github.event.inputs.modules == 'mux'))
+      || (github.event_name == 'workflow_dispatch' && (github.event.inputs.modules == '' || github.event.inputs.modules == 'video,mux'))
     needs: [build, verify, modules-check]
     runs-on: ubuntu-latest
     permissions:

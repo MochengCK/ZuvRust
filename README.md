@@ -158,16 +158,17 @@ reports the compiled `audio` / `video` / `mux` modules in `modules`; calling a
 command whose module was not compiled returns exit code 2 with a clear message.
 
 ```sh
-./scripts/build-modules.sh --release --modules=mux          # desktop: local files, no network stack
+./scripts/build-modules.sh --release --modules=video,mux  # desktop: video decode/playback + mux, no network stack
 ./scripts/build-modules.sh --release --modules=audio,video,net
 ./scripts/build-modules.sh --release --modules=all          # all four
 ```
 
-The default release artifacts are built with `mux` only for the Lerxu desktop
-application (its playback UI is temporarily disabled and it only reads local files,
-so it deliberately excludes `net`: the TLS/HTTP stack measured ~2.6 MB). For the
-full engine, build from source or run the CI workflow manually with
-`modules=audio,video,mux,net`.
+The default release artifacts are built with `video,mux` for the Lerxu desktop
+application (video decoding/playback plus mux, reading local files only; it
+deliberately excludes `net`: the TLS/HTTP stack measured ~2.6 MB, and `audio` is
+not enabled yet). Native builds of the default combination use PGO
+(`scripts/build-pgo.sh`). For the full engine, build from source or run the CI
+workflow manually with `modules=audio,video,mux,net`.
 
 ## Build from source
 

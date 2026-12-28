@@ -18,6 +18,9 @@
 #                              [--target=<triple>] [--zigbuild]
 #
 # `--zigbuild` 用 cargo-zigbuild 交叉到 aarch64-linux（zig 兼任 C 编译器与链接器）。
+#
+# 原生可运行且启用 video 模块时，发布构建应改用带 PGO 的入口（见 scripts/build-pgo.sh）：
+#   ./scripts/build-pgo.sh --modules=audio,video,mux
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

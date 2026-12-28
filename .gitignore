@@ -8,6 +8,8 @@
 *.m4s
 *.m4a
 !crates/**/tests/fixtures/*
+# PGO 训练流（小体积合成 AV1 样本，CI 原生构建时拿来采 profile）
+!scripts/pgo-corpus/*.mp4
 # 上面 *.ts 是给 MPEG-TS 样本用的；SDK 的 TypeScript 声明不能被它误伤。
 !sdk/**/*.ts
 
