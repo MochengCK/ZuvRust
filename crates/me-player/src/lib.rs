@@ -1602,11 +1602,13 @@ mod tests {
                 &cfg,
             )
         });
-        // 模拟 AV1：一次性到达 4 帧，PTS 间隔 33ms
+        // 模拟 AV1：一次性到达 4 帧，PTS 间隔 100ms。
+        // 不用 33ms：共享 CI runner 的线程唤醒抖动可达几十毫秒，首帧晚醒后第二帧
+        // 本就已到期，会把正常节流误判成“相邻帧过短”（macOS runner 实际踩过）。
         for i in 0..4 {
             tx.send(RunnerMessage {
                 generation: 0,
-                item: RunnerItem::Video(video(i * 33_333)),
+                item: RunnerItem::Video(video(i * 100_000)),
             })
             .unwrap();
         }
@@ -1616,10 +1618,11 @@ mod tests {
         t.join().unwrap().unwrap();
         let ev = events.lock().unwrap();
         assert_eq!(ev.len(), 4);
-        // 预缓冲结束后首帧立即出，之后相邻帧至少间隔接近 33ms（允许少量调度抖动）
-        for w in ev.windows(2) {
-            assert!(w[1].2 >= w[0].2 + 20, "相邻帧间隔过短：{ev:?}");
-        }
+        // 关键不是每一对相邻帧都严格 >= 20ms（首帧被调度器拖晚时允许追上第二帧），
+        // 而是整段不能被一次性突发吐完：4 帧跨 3 个 100ms 间隔，正常节流跨度约 300ms，
+        // 未节流时会在同一瞬间全部输出（跨度接近 0）。阈值 80ms 留足抖动余量。
+        let span_ms = ev.last().unwrap().2.saturating_sub(ev.first().unwrap().2);
+        assert!(span_ms >= 80, "节流输出应摊开帧间隔，而不是突发吐完：{ev:?}");
     }
 
     #[test]
