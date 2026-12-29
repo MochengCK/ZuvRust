@@ -474,7 +474,7 @@ pub fn decode_p_slice(
                     "mb_skip_run 越过了图末尾（addr = {addr}，图里只有 {total_mb} 个宏块）"
                 )));
             }
-            skip_macroblock(info, addr);
+            skip_macroblock(info, addr, qp_y);
             addr += 1;
         }
         if !c.more_rbsp_data() {
@@ -506,7 +506,7 @@ pub fn decode_p_slice(
 ///
 /// 跳过的宏块等价于 `P_L0_16x16` + `ref_idx = 0` + **残差全零**，
 /// 运动矢量取预测值（§8.4.1.1）。
-pub(super) fn skip_macroblock(info: &mut PictureInfo, addr: usize) {
+pub(super) fn skip_macroblock(info: &mut PictureInfo, addr: usize, qp_y: i32) {
     let (mbx, mby) = (addr % info.mb_cols, addr / info.mb_cols);
     let mvp = pskip_mv(info, mbx * 4, mby * 4);
     if trace_mb() {
@@ -538,6 +538,7 @@ pub(super) fn skip_macroblock(info: &mut PictureInfo, addr: usize) {
         mb_type: 0,
         skipped: true,
         inter: Some(inter),
+        qp_y,
         ..MbInfo::default()
     };
     mb.cbp_luma = 0;

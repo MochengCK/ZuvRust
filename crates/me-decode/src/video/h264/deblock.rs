@@ -16,12 +16,16 @@
 //! 3. **内部边的位置随 `transform_size_8x8_flag` 变**：4×4 变换时宏块内有
 //!    x = 4/8/12 三条内部竖边；8×8 变换时只剩 x = 8（x = 4、12 落在 8×8 块内部，不是边）。
 //!
-//! ## `bS` 现在只覆盖帧内
+//! ## `bS` 覆盖完整（§8.7.2.1）
 //!
-//! §8.7.2.1 的四档（4 / 3 / 2 / 1）里，前两档只要求"一侧是帧内编码"，后两档要看
-//! 非零系数、运动矢量与参考索引。引擎目前只解 I 切片（见 [`super::mod`] 抬头那张表），
-//! 所以 [`bs_for_edge`] 里后两档的分支先按"不可能发生"处理 —— **等 §8.4 接上帧间预测时
-//! 必须补齐**，否则帧间流的去块强度会算小（表现为块边缘"不够糊"）。
+//! - 宏块边：任一侧帧内 ⇒ 4；否则逐 4×4 位置算 `2 / 1 / 0`。
+//! - 内部边：帧内 ⇒ 3；帧间同样逐 4×4 位置算（同一宏块内相邻块也可能不同）。
+//! - 帧间 `bS = 2`：任一块有非零系数；`bS = 1`：参考索引不同，或 MV 任一分量差
+//!   达到 4 个 1/4 样本；否则 0。
+//! - 色度 bS 取对应亮度边；4:2:0 内部色度边 `x = 4` 对应亮度 `x = 8` 那条边，
+//!   4 个亮度 4×4 位置的 bS 各覆盖 2 个色度样本。
+//! - 跳过宏块的 `QPY` 由调用方写入当前切片 QP（不能再走 `Default` 的 26），
+//!   否则 α/β 会按 26 算、低 QP 流上过度滤波。
 
 use me_core::Result;
 
@@ -68,7 +72,8 @@ const TC0: [[i32; 52]; 3] = [
 
 /// 对一张图做去块滤波（§8.7.1 的遍历顺序 + §8.7.2 的每条边）。
 ///
-/// `info` 只用来取每宏块的 `QPY`（`I_PCM` 当 0）与 `transform_size_8x8_flag`。
+/// `info` 既提供每宏块的 `QPY` / `transform_size_8x8_flag`，也提供 §8.7.2.1
+/// 帧间 `bS` 需要的 4×4 非零系数图与运动信息。
 pub fn deblock_picture(
     frame: &mut FrameBuf,
     info: &mut PictureInfo,
@@ -88,8 +93,6 @@ pub fn deblock_picture(
     let off_b = sh.slice_beta_offset_div2 * 2;
     let mb_cols = frame.mb_cols();
     let mb_rows = frame.mb_rows();
-    let cw = frame.u.w;
-    let ch = frame.u.h;
 
     // `I_PCM` 宏块的 QP 当 0（§8.7.2 尾）
     let qp_of = |addr: usize| qp_for_deblock(info.mb[addr].is_pcm, info.mb[addr].qp_y);
@@ -103,53 +106,141 @@ pub fn deblock_picture(
 
     for addr in 0..mb_cols * mb_rows {
         let (mbx, mby) = (addr % mb_cols, addr / mb_cols);
+        let (mbx4, mby4) = ((mbx * 4) as i32, (mby * 4) as i32);
         let (x0, y0) = (mbx * 16, mby * 16);
         let t8 = info.mb[addr].transform_8x8;
+        let q_intra = info.mb[addr].is_intra();
         let left_addr = if mbx > 0 { Some(addr - 1) } else { None };
         let top_addr = if mby > 0 { Some(addr - mb_cols) } else { None };
 
+        // ── 各条边沿 4 个 4×4 块位置的 bS（§8.7.2.1） ──────────────────
+        // 宏块边：任一侧是帧内 ⇒ 4；否则逐 4×4 比非零系数 / MV / 参考索引。
+        let bs_left = left_addr.map(|l| {
+            if q_intra || info.mb[l].is_intra() {
+                [4u8; 4]
+            } else {
+                let mut b = [0u8; 4];
+                for i in 0..4 {
+                    b[i] = bs_luma_pair(info, (mbx4 - 1, mby4 + i as i32), (mbx4, mby4 + i as i32));
+                }
+                b
+            }
+        });
+        let bs_top = top_addr.map(|t| {
+            if q_intra || info.mb[t].is_intra() {
+                [4u8; 4]
+            } else {
+                let mut b = [0u8; 4];
+                for i in 0..4 {
+                    b[i] = bs_luma_pair(info, (mbx4 + i as i32, mby4 - 1), (mbx4 + i as i32, mby4));
+                }
+                b
+            }
+        });
+        // 内部边：帧内 ⇒ 3；帧间逐 4×4 算。
+        let bs_internal_v = |dx: usize| -> [u8; 4] {
+            if q_intra {
+                return [3u8; 4];
+            }
+            let c = (dx / 4) as i32;
+            let mut b = [0u8; 4];
+            for i in 0..4 {
+                b[i] = bs_luma_pair(info, (mbx4 + c - 1, mby4 + i as i32), (mbx4 + c, mby4 + i as i32));
+            }
+            b
+        };
+        let bs_internal_h = |dy: usize| -> [u8; 4] {
+            if q_intra {
+                return [3u8; 4];
+            }
+            let r = (dy / 4) as i32;
+            let mut b = [0u8; 4];
+            for i in 0..4 {
+                b[i] = bs_luma_pair(info, (mbx4 + i as i32, mby4 + r - 1), (mbx4 + i as i32, mby4 + r));
+            }
+            b
+        };
+
         // ── 亮度 ────────────────────────────────────────────────────────
-        // 左边宏块边（x = x0）：bS = 4
-        if let Some(l) = left_addr {
-            filter_edge(&mut frame.y, 4, qp_of(l), qp_of(addr), false, off_a, off_b, x0, y0, 16, true);
+        // 左边宏块边（x = x0）
+        if let (Some(l), Some(bs4)) = (left_addr, bs_left) {
+            let bs16 = expand_bs(bs4, 4);
+            filter_edge_bs(&mut frame.y, &bs16, qp_of(l), qp_of(addr), false, off_a, off_b, x0, y0, 16, true);
         }
-        // 内部竖边（x = 4/8/12；8×8 变换时只剩 8）：bS = 3
+        // 内部竖边（x = 4/8/12；8×8 变换时只剩 8）
         for dx in [4usize, 8, 12] {
             if t8 && dx != 8 {
                 continue;
             }
-            filter_edge(&mut frame.y, 3, qp_of(addr), qp_of(addr), false, off_a, off_b, x0 + dx, y0, 16, true);
+            let bs16 = expand_bs(bs_internal_v(dx), 4);
+            filter_edge_bs(&mut frame.y, &bs16, qp_of(addr), qp_of(addr), false, off_a, off_b, x0 + dx, y0, 16, true);
         }
-        // 顶部宏块边（y = y0）：bS = 4
-        if let Some(t) = top_addr {
-            filter_edge(&mut frame.y, 4, qp_of(t), qp_of(addr), false, off_a, off_b, x0, y0, 16, false);
+        // 顶部宏块边（y = y0）
+        if let (Some(t), Some(bs4)) = (top_addr, bs_top) {
+            let bs16 = expand_bs(bs4, 4);
+            filter_edge_bs(&mut frame.y, &bs16, qp_of(t), qp_of(addr), false, off_a, off_b, x0, y0, 16, false);
         }
-        // 内部横边（y = 4/8/12）：bS = 3
+        // 内部横边（y = 4/8/12）
         for dy in [4usize, 8, 12] {
             if t8 && dy != 8 {
                 continue;
             }
-            filter_edge(&mut frame.y, 3, qp_of(addr), qp_of(addr), false, off_a, off_b, x0, y0 + dy, 16, false);
+            let bs16 = expand_bs(bs_internal_h(dy), 4);
+            filter_edge_bs(&mut frame.y, &bs16, qp_of(addr), qp_of(addr), false, off_a, off_b, x0, y0 + dy, 16, false);
         }
 
         // ── 色度（4:2:0 ⇒ 一个分量 8×8，只有 x = 0 与 x = 4 两条竖边） ──────
-        // §8.7.2：色度的 bS 取**对应亮度边**的 bS（x=0 → 宏块边 4；x=4 → 内部边 3）
+        // §8.7.2：色度的 bS 取**对应亮度边**的 bS。4:2:0 下一个色度样本行对应
+        // 两个亮度行，所以 4 个亮度 4×4 块位置的 bS 各覆盖 2 个色度样本，
+        // 内部色度边 x = 4 对应亮度 x = 8 那条边（不是 x = 4）。
         let (cx0, cy0) = (mbx * 8, mby * 8);
-        if cx0 == 0 || cx0 + 8 > cw || cy0 + 8 > ch {
-            continue;
-        }
+        let bs_mid_v = expand_bs(bs_internal_v(8), 2);
+        let bs_mid_h = expand_bs(bs_internal_h(8), 2);
         for idx in 0..2usize {
-            if let Some(l) = left_addr {
-                filter_edge(plane_mut(frame, idx), 4, qpc_of(l), qpc_of(addr), true, off_a, off_b, cx0, cy0, 8, true);
+            let pl = plane_mut(frame, idx);
+            if let (Some(l), Some(bs4)) = (left_addr, bs_left) {
+                let bs8 = expand_bs(bs4, 2);
+                filter_edge_bs(pl, &bs8, qpc_of(l), qpc_of(addr), true, off_a, off_b, cx0, cy0, 8, true);
             }
-            filter_edge(plane_mut(frame, idx), 3, qpc_of(addr), qpc_of(addr), true, off_a, off_b, cx0 + 4, cy0, 8, true);
-            if let Some(t) = top_addr {
-                filter_edge(plane_mut(frame, idx), 4, qpc_of(t), qpc_of(addr), true, off_a, off_b, cx0, cy0, 8, false);
+            filter_edge_bs(pl, &bs_mid_v, qpc_of(addr), qpc_of(addr), true, off_a, off_b, cx0 + 4, cy0, 8, true);
+            if let (Some(t), Some(bs4)) = (top_addr, bs_top) {
+                let bs8 = expand_bs(bs4, 2);
+                filter_edge_bs(pl, &bs8, qpc_of(t), qpc_of(addr), true, off_a, off_b, cx0, cy0, 8, false);
             }
-            filter_edge(plane_mut(frame, idx), 3, qpc_of(addr), qpc_of(addr), true, off_a, off_b, cx0, cy0 + 4, 8, false);
+            filter_edge_bs(pl, &bs_mid_h, qpc_of(addr), qpc_of(addr), true, off_a, off_b, cx0, cy0 + 4, 8, false);
         }
     }
     Ok(())
+}
+
+/// 把 4 个 4×4 块位置的 `bS` 展开成逐样本的数组：亮度每块 4 个样本、色度每块 2 个样本。
+fn expand_bs(bs4: [u8; 4], per_block: usize) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (i, &b) in bs4.iter().enumerate() {
+        for j in 0..per_block {
+            out[i * per_block + j] = b;
+        }
+    }
+    out
+}
+
+/// §8.7.2.1 帧间相邻两个 4×4 亮度块的 `bS`（2 / 1 / 0）：
+/// 任一块有非零系数 ⇒ 2；否则参考索引不同或 MV 差超过阈值（x/y 任一分量
+/// 绝对值 ≥ 4 个 1/4 样本）⇒ 1；否则 0。
+fn bs_luma_pair(info: &PictureInfo, p: (i32, i32), q: (i32, i32)) -> u8 {
+    let nz_p = info.tc.luma_get(p.0 as usize, p.1 as usize) > 0;
+    let nz_q = info.tc.luma_get(q.0 as usize, q.1 as usize) > 0;
+    if nz_p || nz_q {
+        return 2;
+    }
+    let (Some(a), Some(b)) = (info.mv_get(p.0, p.1), info.mv_get(q.0, q.1)) else {
+        return 1;
+    };
+    if a.ref_idx != b.ref_idx || (a.mv.x - b.mv.x).abs() >= 4 || (a.mv.y - b.mv.y).abs() >= 4 {
+        1
+    } else {
+        0
+    }
 }
 
 fn plane_mut(f: &mut FrameBuf, idx: usize) -> &mut Plane {
@@ -179,7 +270,8 @@ fn put(pl: &mut Plane, x: isize, y: isize, v: i32) {
 
 /// 沿一条边**逐位置**滤波（式 8-442 ~ 8-449 + §8.7.2）。
 ///
-/// 一条边跨 `n` 个位置（亮度 16、色度 8），每个位置各有 `p0..p3` / `q0..q3`。
+/// 一条边跨 `n` 个位置（亮度 16、色度 8），每个位置各有 `p0..p3` / `q0..q3`；
+/// `bs` 给出每个位置的 `bS`（§8.7.2.1 允许同一条边上逐位置不同）。
 /// ⚠️ 这里必须按位置循环 —— 一开始写成"只取边起点那一行"，结果每个内部边只滤了
 /// 第 0 行，症状是"第 0 行全对、其余行差一两阶"，很容易被当成舍入误差。
 #[allow(clippy::too_many_arguments)]
@@ -196,19 +288,41 @@ fn filter_edge(
     n: usize,
     vertical: bool,
 ) {
-    if bs == 0 {
-        return;
-    }
+    let arr = [bs; 16];
+    filter_edge_bs(pl, &arr[..n], qp_p, qp_q, chroma, off_a, off_b, x, y, n, vertical);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_edge_bs(
+    pl: &mut Plane,
+    bs: &[u8],
+    qp_p: i32,
+    qp_q: i32,
+    chroma: bool,
+    off_a: i32,
+    off_b: i32,
+    x: usize,
+    y: usize,
+    n: usize,
+    vertical: bool,
+) {
     // §8.7.2.2 的阈值只跟 QP 有关，与位置无关 ⇒ 提到循环外算一次
     let qp_av = (qp_p + qp_q + 1) >> 1;
     let index_a = (qp_av + off_a).clamp(0, 51) as usize;
     let index_b = (qp_av + off_b).clamp(0, 51) as usize;
     let alpha = ALPHA[index_a];
     let beta = BETA[index_b];
+    if alpha == 0 || beta == 0 {
+        return;
+    }
     // 4:2:0 / 4:2:2 ⇒ ChromaArrayType != 3 ⇒ 式 (8-450) 恒为 1
     let chroma_style = chroma;
 
     for k in 0..n {
+        let bs = bs[k];
+        if bs == 0 {
+            continue;
+        }
         let (px, py) = if vertical {
             (x as isize, y as isize + k as isize)
         } else {
@@ -309,21 +423,6 @@ fn filter_edge(
                 put(pl, px, py + i, v);
             }
         }
-    }
-}
-
-/// §8.7.2.1 的 `bS`（当前只覆盖帧内；见模块抬头的说明）。
-pub fn bs_for_edge(is_mb_edge: bool, intra_p: bool, intra_q: bool) -> u8 {
-    // 帧内宏块边 ⇒ 4；帧内内部边 ⇒ 3；后面两档（2 / 1）要看非零系数与运动信息，
-    // 等 §8.4 接上帧间预测时补。
-    if intra_p || intra_q {
-        if is_mb_edge {
-            4
-        } else {
-            3
-        }
-    } else {
-        0
     }
 }
 
@@ -494,19 +593,52 @@ mod tests {
         assert_eq!(pl.data[15 * 16 + 7], 90, "最后一行同样不该动 —— 这条边跨 16 个位置");
     }
 
-    /// `bS` 的推导（§8.7.2.1）：目前只覆盖帧内，宏块边 4 / 内部边 3。
-    #[test]
-    fn bs_for_intra_edges() {
-        assert_eq!(bs_for_edge(true, true, true), 4);
-        assert_eq!(bs_for_edge(false, true, true), 3);
-        assert_eq!(bs_for_edge(true, false, true), 4);
-        assert_eq!(bs_for_edge(true, false, false), 0, "帧间边还没实现（§8.4 之后补）");
-    }
-
     /// `I_PCM` 宏块在去块时 QP 当 0。
     #[test]
     fn ipcm_macroblock_counts_as_qp_zero() {
         assert_eq!(qp_for_deblock(true, 37), 0);
         assert_eq!(qp_for_deblock(false, 37), 37);
+    }
+
+    /// §8.7.2.1 帧间 `bS` 的三档：非零系数 ⇒ 2，MV/参考索引不同 ⇒ 1，否则 0。
+    #[test]
+    fn bs_luma_pair_covers_coeff_ref_and_mv_branches() {
+        use super::super::inter::{Mv, MvInfo};
+        let mut info = PictureInfo::new(1, 1);
+        let p = (0i32, 0i32);
+        let q = (1i32, 0i32);
+        let a = MvInfo { mv: Mv::new(10, -6), ref_idx: 0 };
+        let b = MvInfo { mv: Mv::new(10, -6), ref_idx: 0 };
+        info.mv_set(0, 0, a);
+        info.mv_set(1, 0, b);
+        assert_eq!(bs_luma_pair(&info, p, q), 0, "同参考、同 MV、无系数");
+
+        // 任一块有非零系数 ⇒ 2（优先于 MV 判断）
+        info.tc.luma_set(1, 0, 3);
+        info.mv_set(1, 0, MvInfo { mv: Mv::new(0, 0), ref_idx: 0 });
+        assert_eq!(bs_luma_pair(&info, p, q), 2);
+        info.tc.luma_set(1, 0, 0);
+
+        // MV 分量差达到 4 个 1/4 样本才跳到 1；3 还不够
+        info.mv_set(1, 0, MvInfo { mv: Mv::new(13, -6), ref_idx: 0 });
+        assert_eq!(bs_luma_pair(&info, p, q), 0, "|dx| = 3 不触发 bS=1");
+        info.mv_set(1, 0, MvInfo { mv: Mv::new(14, -6), ref_idx: 0 });
+        assert_eq!(bs_luma_pair(&info, p, q), 1, "|dx| = 4 触发 bS=1");
+        info.mv_set(1, 0, MvInfo { mv: Mv::new(10, -2), ref_idx: 0 });
+        assert_eq!(bs_luma_pair(&info, p, q), 1, "|dy| = 4 触发 bS=1");
+        info.mv_set(1, 0, MvInfo { mv: Mv::new(10, -3), ref_idx: 0 });
+        assert_eq!(bs_luma_pair(&info, p, q), 0, "|dy| = 3 不触发 bS=1");
+
+        // 同 MV、参考索引不同 ⇒ 1
+        info.mv_set(1, 0, MvInfo { mv: Mv::new(10, -6), ref_idx: 1 });
+        assert_eq!(bs_luma_pair(&info, p, q), 1);
+    }
+
+    /// 4 个 `bS` 值展开到 16 个亮度/8 个色度样本的映射。
+    #[test]
+    fn expand_bs_maps_each_block_to_its_samples() {
+        let bs4 = [0, 1, 2, 3];
+        assert_eq!(expand_bs(bs4, 4), [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]);
+        assert_eq!(&expand_bs(bs4, 2)[..8], &[0, 0, 1, 1, 2, 2, 3, 3]);
     }
 }

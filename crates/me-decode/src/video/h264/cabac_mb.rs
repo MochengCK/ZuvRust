@@ -809,7 +809,7 @@ fn p_mb(
 ) -> Result<i32> {
     // 11 = mb_skip_flag 的 ctxIdxOffset
     if s.flag(11 + skip_flag_ctx(info, addr)) {
-        skip_macroblock(info, addr);
+        skip_macroblock(info, addr, s.qp_y);
         s.delta_nonzero = false;
         return Ok(s.qp_y);
     }
