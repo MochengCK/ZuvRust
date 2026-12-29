@@ -905,32 +905,112 @@ impl Demuxer for MkvDemuxer {
             self.parse_head()?;
             return Ok(0);
         }
-        self.parse_head()?;
-        let tb = self.info.tracks.first().map(|t| t.timebase).unwrap_or(Timebase::new(1000));
-        let mut landed = 0i64;
-        let dbg = std::env::var("MKV_SEEK_DEBUG").is_ok();
-        let mut kf_count = 0usize;
-        while let Some(p) = self.poll()? {
-            if !p.keyframe {
-                continue;
+
+        // 先找“目标之后的第一个关键帧”；目标落在最后一个 GOP 内时后面
+        // 已经没有关键帧了，再从头扫一遍回落到最后一个关键帧（否则尾巴
+        // 会被整段丢掉）。
+        let mut search_us = target_us;
+        loop {
+            self.parse_head()?;
+            // 主轨：优先视频。音频块的 SimpleBlock 关键帧位几乎恒为 1，
+            // 拿它当落点会停在音频包上，视频解码器拿到的第一条却是 P 帧
+            // （报“缺少关键帧”）。没有视频轨时才退回第一条轨。
+            let Some(primary_id) = self
+                .tracks
+                .iter()
+                .find(|t| t.kind == MediaKind::Video)
+                .or_else(|| self.tracks.first())
+                .map(|t| t.id)
+            else {
+                return Ok(0);
+            };
+            let timebases: HashMap<u32, Timebase> =
+                self.info.tracks.iter().map(|t| (t.id, t.timebase)).collect();
+            let primary_tb = timebases
+                .get(&primary_id)
+                .copied()
+                .unwrap_or(Timebase::new(1000));
+            let dbg = std::env::var("MKV_SEEK_DEBUG").is_ok();
+            let mut kf_count = 0usize;
+            let mut last_kf_us: Option<i64> = None;
+            let mut landed = 0i64;
+            let mut rescued: Vec<Packet> = Vec::new();
+            let mut hit = false;
+
+            while let Some(p) = self.poll()? {
+                let p_tb = timebases
+                    .get(&p.track_id)
+                    .copied()
+                    .unwrap_or(primary_tb);
+                let us = p_tb.ticks_to_us(p.pts);
+                if p.track_id == primary_id {
+                    if !p.keyframe {
+                        continue;
+                    }
+                    if dbg && kf_count < 6 {
+                        eprintln!(
+                            "[seek] keyframe track={} us={:.3}s target={:.3}s",
+                            p.track_id,
+                            us as f64 / 1e6,
+                            search_us as f64 / 1e6
+                        );
+                    }
+                    kf_count += 1;
+                    if us >= search_us {
+                        landed = us;
+                        // 扫描落点关键帧的过程中，其它轨（音频）的包可能已经
+                        // 被 poll 出来；按“结束后仍覆盖落点”的条件放回队列，
+                        // 排在关键帧后面，避免 seek 后音轨少一截。
+                        let mut queued = VecDeque::new();
+                        queued.push_back(p);
+                        for q in rescued.drain(..) {
+                            let q_tb = timebases
+                                .get(&q.track_id)
+                                .copied()
+                                .unwrap_or(primary_tb);
+                            let q_start = q_tb.ticks_to_us(q.pts);
+                            let q_end = q_start + q_tb.ticks_to_us(q.duration as i64);
+                            if q_end >= landed {
+                                queued.push_back(q);
+                            }
+                        }
+                        while let Some(q) = self.queue.pop_front() {
+                            queued.push_back(q);
+                        }
+                        self.queue = queued;
+                        hit = true;
+                        break;
+                    }
+                    last_kf_us = Some(us);
+                    landed = us;
+                } else if us >= search_us {
+                    rescued.push(p);
+                }
             }
-            let us = tb.ticks_to_us(p.pts);
-            if dbg && kf_count < 6 {
-                eprintln!("[seek] keyframe track={} us={:.3}s target={:.3}s", p.track_id, us as f64 / 1e6, target_us as f64 / 1e6);
+            if dbg {
+                eprintln!(
+                    "[seek] 结束: keyframes={} landed={:.3}s queue={}",
+                    kf_count,
+                    landed as f64 / 1e6,
+                    self.queue.len()
+                );
             }
-            kf_count += 1;
-            if us >= target_us {
-                landed = us;
-                // 把这一帧留给调用方（它是这次 seek 的落点）
-                self.queue.push_front(p);
-                break;
+            if hit {
+                return Ok(landed);
             }
-            landed = us;
+            if search_us != target_us {
+                // 第二遍也没找到（空文件/没有视频关键帧）：回到开头
+                self.parse_head()?;
+                return Ok(0);
+            }
+            match last_kf_us {
+                Some(last) => search_us = last,
+                None => {
+                    self.parse_head()?;
+                    return Ok(0);
+                }
+            }
         }
-        if dbg {
-            eprintln!("[seek] 结束: keyframes={} landed={:.3}s queue={}", kf_count, landed as f64 / 1e6, self.queue.len());
-        }
-        Ok(landed)
     }
 
     fn duration_us(&self) -> Option<i64> {
@@ -1315,5 +1395,63 @@ mod tests {
             .build();
         let d = open(bytes);
         assert_eq!(d.duration_us(), Some(2_000_000));
+    }
+
+    #[test]
+    fn seek_lands_on_video_keyframe_not_audio_block() {
+        // 音频块的 SimpleBlock 关键帧位也是 1；seek 必须落在主视频轨的关键帧上，
+        // 不能停在目标附近第一个音频包（否则视频解码器第一条拿到 P 帧）。
+        let bytes = Builder::new()
+            .track(1, 1, "V_VP8", &[])
+            .track(2, 2, "A_OPUS", &[0u8; 19])
+            .cluster(0, &[
+                block(1, 0, true, b"V0"),
+                block(2, 0, true, b"A0"),
+            ])
+            .cluster(1000, &[
+                block(1, 0, false, b"V1"),
+                block(2, 0, true, b"A1"),
+                block(2, 500, true, b"A2"),
+            ])
+            .cluster(2000, &[
+                block(1, 0, true, b"V2"),
+                block(2, 0, true, b"A3"),
+                block(2, 20, true, b"A4"),
+            ])
+            .cluster(2080, &[block(1, 0, false, b"V3")])
+            .build();
+        let mut d = open(bytes);
+        let landed = d.seek(1_500_001).expect("seek");
+        assert_eq!(landed, 2_000_000, "落到 2s 的视频关键帧，而不是 1.5s 的音频块");
+        let first = d.next_packet().expect("读采样").expect("首包");
+        assert_eq!(first.track_id, 1, "首包必须是视频轨，不能把音频包塞到最前");
+        assert_eq!(first.data, b"V2");
+        assert!(first.keyframe, "seek 后第一条视频必须是关键帧");
+        // 后续同一 GOP 的音频与视频都还在
+        let rest = drain(&mut d);
+        assert!(rest.iter().any(|p| p.data == b"A3"), "落点处的音频包不能丢");
+        assert!(rest.iter().any(|p| p.data == b"V3"), "后续视频帧不能丢");
+    }
+
+    #[test]
+    fn seek_past_last_keyframe_falls_back_to_last_keyframe() {
+        // 目标落在最后一个 GOP 内（后面没有关键帧）：不能扫到 EOF 把整段丢掉，
+        // 应回到最后一个关键帧并保留后面的包。
+        let bytes = Builder::new()
+            .track(1, 1, "V_VP8", &[])
+            .track(2, 2, "A_OPUS", &[0u8; 19])
+            .cluster(0, &[block(1, 0, true, b"V0"), block(2, 0, true, b"A0")])
+            .cluster(2000, &[block(1, 0, true, b"V2"), block(2, 0, true, b"A2")])
+            .cluster(2080, &[block(1, 0, false, b"V3"), block(2, 80, true, b"A3")])
+            .cluster(3000, &[block(1, 0, false, b"V4"), block(2, 920, true, b"A4")])
+            .build();
+        let mut d = open(bytes);
+        let landed = d.seek(2_500_000).expect("seek");
+        assert_eq!(landed, 2_000_000, "回落到最后一个视频关键帧");
+        let first = d.next_packet().expect("读采样").expect("首包");
+        assert_eq!(first.data, b"V2");
+        let rest = drain(&mut d);
+        assert!(rest.iter().any(|p| p.data == b"V3"), "关键帧后的视频帧不能丢");
+        assert!(rest.iter().any(|p| p.data == b"V4"), "片尾视频帧不能丢");
     }
 }
