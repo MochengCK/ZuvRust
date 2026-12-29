@@ -2186,13 +2186,13 @@ pub(crate) fn video_track_and_config(
         .find(|t| t.kind == MediaKind::Video)
         .ok_or_else(|| MediaError::Container(format!("{name}: 这条输入里没有视频轨")))?
         .clone();
-    if !matches!(track.codec, CodecId::H264 | CodecId::Av1 | CodecId::Vp9) {
+    if !matches!(track.codec, CodecId::H264 | CodecId::Av1 | CodecId::Vp9 | CodecId::Vp8) {
         return Err(MediaError::Unsupported(format!(
-            "{name}: 解码目前接了 H.264、AV1 与 VP9（这条轨是 {}）",
+            "{name}: 解码目前接了 H.264、AV1、VP8 与 VP9（这条轨是 {}）",
             track.codec.name()
         )));
     }
-    let config = if matches!(track.codec, CodecId::Vp9) {
+    let config = if matches!(track.codec, CodecId::Vp9 | CodecId::Vp8) {
         track.extradata.clone()
     } else if convert::looks_like_avcc(&track.codec, &track.extradata) {
         track.extradata.clone()

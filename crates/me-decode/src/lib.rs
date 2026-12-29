@@ -310,8 +310,16 @@ fn open_with_mode(mode: DecodeMode, codec: CodecId, config: &[u8]) -> Result<Box
             }
             Ok(Box::new(video::vp9::Vp9VideoDecoder::new()))
         }
+        CodecId::Vp8 => {
+            if mode == DecodeMode::Hardware {
+                return Err(MediaError::Unsupported(
+                    "解码方式是「仅硬解」，但这台机器上 VP8 没有可用的硬解".into(),
+                ));
+            }
+            Ok(Box::new(video::vp8::Vp8VideoDecoder::new()))
+        }
         other => Err(MediaError::Unsupported(format!(
-            "解码器还没接这个编码：{}（已接：H.264 硬解、AV1 硬解 + 自研软解、VP9 自研软解）",
+            "解码器还没接这个编码：{}（已接：H.264 硬解、AV1 硬解 + 自研软解、VP8/VP9 自研软解）",
             other.name()
         ))),
     }
@@ -430,13 +438,56 @@ mod tests {
 
     #[test]
     fn unsupported_codec_says_what_is_missing() {
-        // 用引擎真正没接的编码（VP8）来钉"明确报错"这条约定
-        let e = match open_video_decoder(CodecId::Vp8, &[]) {
-            Ok(_) => panic!("VP8 还没接，不该成功"),
+        // 用引擎真正没接的编码（H.265）来钉"明确报错"这条约定
+        let e = match open_video_decoder(CodecId::H265, &[]) {
+            Ok(_) => panic!("H.265 还没接，不该成功"),
             Err(e) => e,
         };
         let text = format!("{e}");
-        assert!(text.contains("vp8"), "错误里要有编码名：{text}");
+        assert!(text.contains("h265"), "错误里要有编码名：{text}");
+    }
+
+    #[test]
+    fn vp8_opens_in_software_mode() {
+        let dec = open_with_mode(DecodeMode::Software, CodecId::Vp8, &[]);
+        assert!(dec.is_ok(), "VP8 软解应可初始化：{:?}", dec.err());
+    }
+
+    #[test]
+    fn vp8_hardware_mode_reports_missing_hw() {
+        let e = match open_with_mode(DecodeMode::Hardware, CodecId::Vp8, &[]) {
+            Ok(_) => panic!("VP8 没有硬解，不该在仅硬解模式下成功"),
+            Err(e) => e,
+        };
+        let text = format!("{e}");
+        assert!(text.contains("VP8") && text.contains("仅硬解"), "{text}");
+    }
+
+    /// 最小 Profile 0 keyframe（16x16 纯灰）：跑通 `CodecId::Vp8` 分发与整帧重建。
+    #[test]
+    fn vp8_decodes_profile0_keyframe() {
+        const SAMPLE: [u8; 30] = [
+            16, 2, 0, 157, 1, 42, 16, 0, 16, 0, 0, 71, 8, 133, 133, 136, 153, 132, 136, 2, 2, 0,
+            12, 13, 96, 0, 254, 195, 224, 0,
+        ];
+        let mut dec = open_with_mode(DecodeMode::Software, CodecId::Vp8, &[])
+            .expect("VP8 软解应当能打开");
+        assert_eq!(dec.backend(), "vp8-software-self");
+        let frames = dec.decode(&SAMPLE, 1234).expect("最小 keyframe 应当能解出");
+        assert_eq!(frames.len(), 1);
+        let f = &frames[0];
+        assert_eq!((f.width, f.height, f.pts_us), (16, 16, 1234));
+        assert_eq!(f.nv12.len(), VideoFrame::expected_len(16, 16));
+        assert!(f.nv12[..256].iter().all(|&v| v == 126), "Y 平面应为 126");
+        assert!(f.nv12[256..].iter().all(|&v| v == 128), "UV 平面应为 128");
+        assert!(dec.flush().expect("flush 不该报错").is_empty());
+    }
+
+    #[test]
+    fn vp8_rejects_truncated_sample() {
+        let mut dec = open_with_mode(DecodeMode::Software, CodecId::Vp8, &[]).unwrap();
+        assert!(dec.decode(&[16, 2], 0).is_err(), "不足 3 字节应明确报错而不是 panic");
+        assert!(dec.decode(&[16, 2, 0], 0).is_err(), "关键帧头截断应报错");
     }
 
     /// 三档解码模式由两个环境变量翻出来（纯函数部分，不碰进程环境）。
