@@ -508,21 +508,9 @@ fn project_frame(
             // 目标帧的投影全是 `(0,0)`、落点也全一样。静止内容里这种格子很多，
             // 省掉 16 次 i64 乘法与 8 次取整/钳位。
             if mv[0] == 0 && mv[1] == 0 && !flags::no_mv0_fast() {
-                let Some((py, px)) = block_position(
-                    x8 as i32,
-                    y8 as i32,
-                    dst_sign,
-                    [0, 0],
-                    fh.mi_rows as i32,
-                    fh.mi_cols as i32,
-                ) else {
-                    continue;
-                };
-                let (py, px) = (py as usize, px as usize);
-                if py >= h8 || px >= w8 {
-                    continue;
-                }
-                let base = (py * w8 + px) * MF_SRC_SLOTS;
+                // 零 MV 的投影落点恒为自身格 `(y8, x8)`（`block_position` 的
+                // 边界检查在 `0 <= y8 < h8`、`0 <= x8 < w8` 时必过）。
+                let base = (y8 * w8 + x8) * MF_SRC_SLOTS;
                 field.mvs[base..base + MF_SRC_SLOTS].fill([0, 0]);
                 continue;
             }

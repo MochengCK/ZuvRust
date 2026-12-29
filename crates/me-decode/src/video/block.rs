@@ -557,6 +557,8 @@ pub struct BlockGrid {
     pub lf_tx_sizes: [Vec<u8>; 3],
     /// `DeltaLFs[row][col][k]`（去块强度用；`read_delta_lf` 的累积值按块铺开）。
     pub delta_lfs: Vec<[i32; FRAME_LF_COUNT]>,
+    /// `delta_lfs` 是否确认整张都是 0（帧级未开启 delta_lf 时可跳过逐块 stamp）。
+    pub delta_lfs_zero: bool,
     pub seg_ids: Vec<i8>,
     pub prev_seg_ids: Vec<i8>,
     pub palette_sizes: Vec<[u8; 2]>,
@@ -639,6 +641,7 @@ impl BlockGrid {
             tx_types: TxTypeGrid::empty(),
             lf_tx_sizes: [Vec::new(), Vec::new(), Vec::new()],
             delta_lfs: Vec::new(),
+            delta_lfs_zero: false,
             seg_ids: Vec::new(),
             prev_seg_ids: Vec::new(),
             palette_sizes: Vec::new(),
@@ -717,7 +720,11 @@ impl BlockGrid {
         for t in self.lf_tx_sizes.iter_mut() {
             fill_set(t, n, TX_4X4);
         }
+        let dlf_old_len = self.delta_lfs.len();
         ensure_len(&mut self.delta_lfs, n, [0; FRAME_LF_COUNT]);
+        if self.delta_lfs.len() != dlf_old_len {
+            self.delta_lfs_zero = true;
+        }
         fill_set(&mut self.seg_ids, n, 0);
         fill_set(&mut self.prev_seg_ids, n, 0);
         ensure_len(&mut self.palette_sizes, n, [0, 0]);
@@ -2367,6 +2374,7 @@ impl<'a> BlockCtx<'a> {
             let has_palette = ps != [0, 0];
             let dlf = self.delta_lfs;
             let keep = flags::no_stamp_skip();
+            let stamp_dlf = self.fh.params.delta_lf.present || keep;
             self.grid.stamp(r, c, bsize, move |g, lo, hi| {
                 fill_span(&mut g.y_modes[lo..hi], y);
                 if refs[0] == mv::INTRA_FRAME && has_chroma && (keep || uv != DC_PRED) {
@@ -2414,7 +2422,9 @@ impl<'a> BlockCtx<'a> {
                 if has_palette {
                     fill_span(&mut g.palette_colors[lo..hi], pc);
                 }
-                fill_span(&mut g.delta_lfs[lo..hi], dlf);
+                if stamp_dlf {
+                    fill_span(&mut g.delta_lfs[lo..hi], dlf);
+                }
             });
         }
 

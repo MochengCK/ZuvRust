@@ -385,6 +385,17 @@ impl Av1Decoder {
             })
             .unwrap_or_else(|| (BlockGrid::new(0, 0), MiGrid::new(0, 0)));
         block_grid.reset_all(mi_rows, mi_cols);
+        // delta_lf 帧级未开启时，每块 stamp 的都是 0；把"清零"整帧做一次，
+        // 之后块内就完全不用写 `delta_lfs`（1080p 2 MB/帧），多帧连续无 delta_lf
+        // 时第一次之后连清零也不用。
+        if !fh.params.delta_lf.present {
+            if !block_grid.delta_lfs_zero {
+                block_grid.delta_lfs.fill([0; super::params::FRAME_LF_COUNT]);
+                block_grid.delta_lfs_zero = true;
+            }
+        } else {
+            block_grid.delta_lfs_zero = false;
+        }
         mi_grid.reset_all(mi_rows, mi_cols);
         let _grid_ms = _t_setup.elapsed().as_secs_f64() * 1e3;
         block_grid.latch_prev_segment_ids();

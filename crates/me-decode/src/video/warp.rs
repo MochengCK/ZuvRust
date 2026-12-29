@@ -276,7 +276,6 @@ pub fn block_warp(
     #[cfg(target_arch = "x86_64")]
     {
         if !flags::no_simd()
-            && !ref_plane.is_u8()
             && ref_plane.bit_depth <= 10
             && inter_round0 >= 3
             && !flags::warp_reffmt()
@@ -291,7 +290,7 @@ pub fn block_warp(
             if unsafe {
                 warp_x86::block_warp(
                     dst,
-                    ref_plane.px16(),
+                    ref_plane,
                     ref_plane.stride,
                     ref_plane.w as i64 - 1,
                     ref_plane.h as i64 - 1,
@@ -569,7 +568,7 @@ fn round2_i64_to_i32_with(r2: &impl Fn(i64, u32) -> i64, x: i64, n: u32) -> i32 
 #[cfg(target_arch = "x86_64")]
 mod warp_x86 {
     use super::super::warp_tables::WARPED_FILTERS_I16;
-    use super::{WARPEDMODEL_PREC_BITS, WARPEDPIXEL_PREC_SHIFTS};
+    use super::{Plane, WARPEDMODEL_PREC_BITS, WARPEDPIXEL_PREC_SHIFTS};
     use me_core::Result;
     use std::arch::x86_64::*;
 
@@ -643,7 +642,7 @@ mod warp_x86 {
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn block_warp(
         dst: &mut [i32],
-        data: &[u16],
+        ref_plane: &Plane,
         stride: usize,
         last_x: i64,
         last_y: i64,
@@ -673,6 +672,8 @@ mod warp_x86 {
         // `packs_epi32` 之后 `i16` 通道顺序是 `[s0,s2,s4,s6,s1,s3,s5,s7]`，
         // 用 `pshufb` 摆成 `[s0..s7]`。
         let reorder = _mm_setr_epi8(0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15);
+        let data8: Option<&[u8]> = if ref_plane.is_u8() { Some(ref_plane.px8()) } else { None };
+        let data16: &[u16] = if ref_plane.is_u8() { &[] } else { ref_plane.px16() };
 
         for i8 in 0..((h - 1) >> 3) + 1 {
             for j8 in 0..((w - 1) >> 3) + 1 {
@@ -739,13 +740,30 @@ mod warp_x86 {
                         sx += i64::from(alpha);
                     }
                     let row: *const u16 = if interior {
-                        data.as_ptr()
-                            .add((iy4 - 7 + i1v) as usize * stride + (ix4 - 7) as usize)
+                        let base = (iy4 - 7 + i1v) as usize * stride + (ix4 - 7) as usize;
+                        if let Some(d8) = data8 {
+                            // 16 个 u8 → 16 个 u16：内层 8 抽头 SIMD 只吃 i16 窗口。
+                            let v = _mm_loadu_si128(d8.as_ptr().add(base) as *const __m128i);
+                            _mm256_storeu_si256(
+                                win.as_mut_ptr() as *mut __m256i,
+                                _mm256_cvtepu8_epi16(v),
+                            );
+                            win.as_ptr()
+                        } else {
+                            data16.as_ptr().add(base)
+                        }
                     } else {
                         let r = (iy4 + i1v - 7).clamp(0, last_y) as usize * stride;
-                        for t in 0..16i64 {
-                            let c = (ix4 - 7 + t).clamp(0, last_x) as usize;
-                            win[t as usize] = *data.get_unchecked(r + c);
+                        if let Some(d8) = data8 {
+                            for t in 0..16i64 {
+                                let c = (ix4 - 7 + t).clamp(0, last_x) as usize;
+                                win[t as usize] = u16::from(*d8.get_unchecked(r + c));
+                            }
+                        } else {
+                            for t in 0..16i64 {
+                                let c = (ix4 - 7 + t).clamp(0, last_x) as usize;
+                                win[t as usize] = *data16.get_unchecked(r + c);
+                            }
                         }
                         win.as_ptr()
                     };
@@ -877,15 +895,22 @@ mod tests {
             let mut ran = 0usize;
             let mut shears_ok = 0usize;
             for &(pw, ph) in &[(64usize, 48usize), (16, 16), (9, 13)] {
-                let mut plane = Plane::new(pw, ph, bd);
+              let variants: Vec<Plane> = if bd == 8 && flags::plane_u8() {
+                  vec![Plane::new(pw, ph, bd), Plane::new_u16(pw, ph, bd)]
+              } else {
+                  vec![Plane::new(pw, ph, bd)]
+              };
+              for mut plane in variants {
+                let mut s = 0x1234_5678u32;
                 if plane.is_u8() {
-                    // u8 存储的迁移还没做完；SIMD 这一路只吃 u16 平面。
-                    return;
-                }
-                {
-                    let d = plane.px16_mut();
-                    let mut s = 0x1234_5678u32;
-                    for v in d.iter_mut() {
+                    for v in plane.px8_mut().iter_mut() {
+                        s ^= s << 13;
+                        s ^= s >> 17;
+                        s ^= s << 5;
+                        *v = (s & max as u32) as u8;
+                    }
+                } else {
+                    for v in plane.px16_mut().iter_mut() {
                         s ^= s << 13;
                         s ^= s >> 17;
                         s ^= s << 5;
@@ -918,7 +943,7 @@ mod tests {
                             let ok = unsafe {
                                 warp_x86::block_warp(
                                     &mut b,
-                                    plane.px16(),
+                                    &plane,
                                     plane.stride,
                                     pw as i64 - 1,
                                     ph as i64 - 1,
@@ -948,6 +973,7 @@ mod tests {
                         }
                     }
                 }
+              }
             }
             // ⚠️ 防止"空跑"：`shear.valid` 全为假或块全被跳过时，上面的断言一次都
             // 不会执行、测试会**假绿**。这里把规模钉死。

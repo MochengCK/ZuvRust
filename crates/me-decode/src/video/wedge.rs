@@ -213,21 +213,61 @@ fn params() -> &'static [[WedgeParams; WEDGE_TYPES]; BLOCK_SIZES] {
     })
 }
 
+/// 预解析好的楔形掩码视图（表、偏移、取补标记都已就位）：逐像素查表不再
+/// 做 `OnceLock` 查询与参数拷贝。在 `blend_masked` 的色度下采样里每像素要取 4 次，
+/// 这个开销曾经占整帧 ~1%。由 [`wedge_view`] 构造一次、整块复用。
+#[derive(Clone, Copy)]
+pub struct WedgeView {
+    tbl: &'static [[[u8; MASK_MASTER_SIZE]; MASK_MASTER_SIZE]; WEDGE_DIRECTIONS],
+    dir: usize,
+    xoff: usize,
+    yoff: usize,
+    inv: bool,
+}
+
+impl WedgeView {
+    #[inline(always)]
+    pub fn at(&self, y: usize, x: usize) -> u8 {
+        // 构造时已校验窗口落在 master 内（见 `params()` 的 assert）。
+        let raw = unsafe {
+            *self
+                .tbl
+                .get_unchecked(self.dir)
+                .get_unchecked(self.yoff + y)
+                .get_unchecked(self.xoff + x)
+        };
+        if self.inv {
+            64 - raw
+        } else {
+            raw
+        }
+    }
+}
+
+/// 解析 `(bsize, sign, wedge)` → 可复用的逐像素掩码视图；非法返回 `None`。
+pub fn wedge_view(bsize: usize, sign: u8, wedge: usize) -> Option<WedgeView> {
+    if !uses_wedge(bsize) || wedge >= WEDGE_TYPES {
+        return None;
+    }
+    let p = params()[bsize][wedge];
+    Some(WedgeView {
+        tbl: master_mask(),
+        dir: p.dir,
+        xoff: p.xoff,
+        yoff: p.yoff,
+        // 规范：`[flipSign]` 存原值、`[!flipSign]` 存 `64 - 值`
+        inv: p.flip != (sign == 1),
+    })
+}
+
 /// `WedgeMasks[ bsize ][ sign ][ wedge ][ y ][ x ]` 里的一个元素（§7.11.3.11）。
 ///
 /// `sign` 是语法里的 `wedge_sign`（0 / 1）。越界的 `bsize` / `wedge` 返回 0
 /// （调用方应当先用 [`uses_wedge`] 判过）。
 pub fn wedge_mask(bsize: usize, sign: u8, wedge: usize, y: usize, x: usize) -> u8 {
-    if !uses_wedge(bsize) || wedge >= WEDGE_TYPES {
-        return 0;
-    }
-    let p = params()[bsize][wedge];
-    let raw = master_mask()[p.dir][p.yoff + y][p.xoff + x];
-    // 规范：`[flipSign]` 存原值、`[!flipSign]` 存 `64 - 值`
-    if p.flip == (sign == 1) {
-        raw
-    } else {
-        64 - raw
+    match wedge_view(bsize, sign, wedge) {
+        Some(v) => v.at(y, x),
+        None => 0,
     }
 }
 

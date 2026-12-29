@@ -606,6 +606,24 @@ mod x86 {
         let add = _mm256_set1_epi16(super::horiz_round_add(round));
         let mul128 = _mm_set1_epi16(super::horiz_round_mul(round));
         let add128 = _mm_set1_epi16(super::horiz_round_add(round));
+        let is_delta = *coef == [0, 0, 0, 128, 0, 0, 0, 0];
+        // 8 抽头相位（非 delta）的普通系数都在 i8 内；round==3 是 8bit 的唯一取值。
+        // `vpmaddubsw` 把相邻两抽头一次算成 i16，不会饱和（最坏 32640，只出现在 delta）。
+        let use_maddubs = round == 3 && !is_delta;
+        let c128 = |i: usize| {
+            _mm256_set1_epi16(i16::from_le_bytes([coef[i] as i8 as u8, coef[i + 1] as i8 as u8]))
+        };
+        let (c01, c23, c45, c67) = if use_maddubs {
+            (c128(0), c128(2), c128(4), c128(6))
+        } else {
+            (_mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256())
+        };
+        // 每 8 个输出用 16 字节窗口；两个 128 lane 重复同一组 mask（lane1 窗口起点往后 8）。
+        let sh01 = _mm256_setr_epi8(0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8);
+        let sh23 = _mm256_setr_epi8(2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10);
+        let sh45 = _mm256_setr_epi8(4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12);
+        let sh67 = _mm256_setr_epi8(6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14);
+        let bias = _mm256_set1_epi16(super::HORIZ16_BIAS);
         let mut scratch = [0u16; 136];
         for r in 0..h {
             let sy = (y0 + r as i64 - 3).clamp(0, last_y) as usize;
@@ -615,7 +633,7 @@ mod x86 {
             if interior_x {
                 // δ 相位（横向整像素）：`Round2(128·s, 3) = 16·s`（`round == 3` 是
                 // 8bit 的唯一取值；其他 round 留给下面的通用 mullo 路径）。
-                if *coef == [0, 0, 0, 128, 0, 0, 0, 0] && round == 3 {
+                if is_delta && round == 3 {
                     while c + 16 <= wu {
                         let p = row.offset(base + c as isize);
                         let s8 = _mm_loadu_si128(p as *const __m128i);
@@ -639,6 +657,92 @@ mod x86 {
                     }
                     while c < wu {
                         *out_row.add(c) = i16::from(*row.offset(base + c as isize)) << 4;
+                        c += 1;
+                    }
+                    continue;
+                }
+                if use_maddubs {
+                    // 16 个输出：lane0 窗口 p[0..15]，lane1 窗口 p[8..22]（只读有效字节，
+                    // 比旧路径多省下 8 次 load+cvt 和 8 次 vpmullw）。
+                    while c + 16 <= wu {
+                        let p = row.offset(base + c as isize - 3);
+                        let a = _mm_loadu_si128(p as *const __m128i);
+                        let b = _mm_loadl_epi64(p.add(15) as *const __m128i);
+                        let hi = _mm_srli_si128::<8>(a);
+                        let lane1 = _mm_or_si128(hi, _mm_slli_si128::<7>(b));
+                        let v = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(a), lane1);
+                        let p01 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, sh01), c01);
+                        let p23 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, sh23), c23);
+                        let p45 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, sh45), c45);
+                        let p67 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, sh67), c67);
+                        let acc = _mm256_add_epi16(
+                            bias,
+                            _mm256_add_epi16(_mm256_add_epi16(p01, p23), _mm256_add_epi16(p45, p67)),
+                        );
+                        _mm256_storeu_si256(
+                            out_row.add(c) as *mut __m256i,
+                            _mm256_add_epi16(_mm256_mulhrs_epi16(acc, mul), add),
+                        );
+                        c += 16;
+                    }
+                    let s01 = _mm256_castsi256_si128(sh01);
+                    let s23 = _mm256_castsi256_si128(sh23);
+                    let s45 = _mm256_castsi256_si128(sh45);
+                    let s67 = _mm256_castsi256_si128(sh67);
+                    let (d01, d23, d45, d67) = (
+                        _mm256_castsi256_si128(c01),
+                        _mm256_castsi256_si128(c23),
+                        _mm256_castsi256_si128(c45),
+                        _mm256_castsi256_si128(c67),
+                    );
+                    let bias128 = _mm_set1_epi16(super::HORIZ16_BIAS);
+                    // 8 个输出：窗口 p[0..14] 用两段 64bit 安全拼出（不越过行尾）。
+                    while c + 8 <= wu {
+                        let p = row.offset(base + c as isize - 3);
+                        let a = _mm_loadl_epi64(p as *const __m128i);
+                        let b = _mm_loadl_epi64(p.add(7) as *const __m128i);
+                        let v = _mm_or_si128(a, _mm_slli_si128::<7>(b));
+                        let p01 = _mm_maddubs_epi16(_mm_shuffle_epi8(v, s01), d01);
+                        let p23 = _mm_maddubs_epi16(_mm_shuffle_epi8(v, s23), d23);
+                        let p45 = _mm_maddubs_epi16(_mm_shuffle_epi8(v, s45), d45);
+                        let p67 = _mm_maddubs_epi16(_mm_shuffle_epi8(v, s67), d67);
+                        let acc = _mm_add_epi16(
+                            bias128,
+                            _mm_add_epi16(_mm_add_epi16(p01, p23), _mm_add_epi16(p45, p67)),
+                        );
+                        _mm_storeu_si128(
+                            out_row.add(c) as *mut __m128i,
+                            _mm_add_epi16(_mm_mulhrs_epi16(acc, mul128), add128),
+                        );
+                        c += 8;
+                    }
+                    // 4 个输出：窗口 p[0..10]（读 8+8 字节安全拼接）。
+                    while c + 4 <= wu {
+                        let p = row.offset(base + c as isize - 3);
+                        let a = _mm_loadl_epi64(p as *const __m128i);
+                        let b = _mm_loadl_epi64(p.add(3) as *const __m128i);
+                        let v = _mm_or_si128(a, _mm_slli_si128::<3>(b));
+                        let p01 = _mm_maddubs_epi16(_mm_shuffle_epi8(v, s01), d01);
+                        let p23 = _mm_maddubs_epi16(_mm_shuffle_epi8(v, s23), d23);
+                        let p45 = _mm_maddubs_epi16(_mm_shuffle_epi8(v, s45), d45);
+                        let p67 = _mm_maddubs_epi16(_mm_shuffle_epi8(v, s67), d67);
+                        let acc = _mm_add_epi16(
+                            bias128,
+                            _mm_add_epi16(_mm_add_epi16(p01, p23), _mm_add_epi16(p45, p67)),
+                        );
+                        _mm_storel_epi64(
+                            out_row.add(c) as *mut __m128i,
+                            _mm_add_epi16(_mm_mulhrs_epi16(acc, mul128), add128),
+                        );
+                        c += 4;
+                    }
+                    while c < wu {
+                        let bc = base + c as isize - 3;
+                        let mut s = 0i32;
+                        for (t, k) in coef.iter().enumerate() {
+                            s += *k as i32 * i32::from(*row.offset(bc + t as isize));
+                        }
+                        *out_row.add(c) = rnd_scalar(s, round) as i16;
                         c += 1;
                     }
                     continue;
@@ -705,11 +809,40 @@ mod x86 {
                 }
                 continue;
             }
-            let n = wu + 6;
+            let n = wu + 7;
             debug_assert!(n <= 136, "边界块的钳位窗口超出栈缓冲");
-            for i in 0..n {
-                let sx = (base + i as isize - 3).clamp(0, last_x as isize) as usize;
-                scratch[i] = u16::from(*row.add(sx));
+            // 钳位窗口 = `[base-3, base-3+n)` 平移到 `[0, last_x]`。中间整段是连续
+            // 区间 ⇒ 用 16/8 宽的零扩展拷贝；只有两端被钳成常量的少数样本单独填。
+            // （旧实现逐样本 `clamp` + 带断言的取址：9% 的边缘大块就吃掉整帧 ~5%。）
+            let start = base as i64 - 3;
+            let lo = start.max(0);
+            let hi = (start + n as i64).min(last_x + 1).max(lo);
+            let a = ((lo - start) as usize).min(n);
+            let len = ((hi - lo) as usize).min(n - a);
+            if a > 0 {
+                scratch[..a].fill(u16::from(*row));
+            }
+            if a + len < n {
+                scratch[a + len..n].fill(u16::from(*row.offset(last_x as isize)));
+            }
+            if len > 0 {
+                let src = row.offset(lo as isize);
+                let dst = scratch.as_mut_ptr().add(a);
+                let mut i = 0usize;
+                while i + 16 <= len {
+                    let v = _mm_loadu_si128(src.add(i) as *const __m128i);
+                    _mm256_storeu_si256(dst.add(i) as *mut __m256i, _mm256_cvtepu8_epi16(v));
+                    i += 16;
+                }
+                while i + 8 <= len {
+                    let v = _mm_loadl_epi64(src.add(i) as *const __m128i);
+                    _mm_storeu_si128(dst.add(i) as *mut __m128i, _mm_cvtepu8_epi16(v));
+                    i += 8;
+                }
+                while i < len {
+                    *dst.add(i) = u16::from(*src.add(i));
+                    i += 1;
+                }
             }
             let sc = scratch.as_ptr();
             while c + 16 <= wu {
@@ -1592,6 +1725,19 @@ mod x86 {
             let pb = b.add((by + r) * b_stride + bx);
             let pd = dst.add((dy + r) * dst_stride + dx);
             let mut c = 0usize;
+            // 两个 u8 源先按字节 `pavgb` 求平均（与 u16 的 `_mm256_avg_epu16`
+            // 逐位相同：`(a+b+1)>>1`），再零扩展成 u16 落盘：每 32 像素只要
+            // 2 次 32B 载入 + 1 avg + 2 cvt + 2 存，比原来每 16 像素两轮 cvt 快。
+            while c + 32 <= w {
+                let va = _mm256_loadu_si256(pa.add(c) as *const __m256i);
+                let vb = _mm256_loadu_si256(pb.add(c) as *const __m256i);
+                let avg = _mm256_avg_epu8(va, vb);
+                let lo = _mm256_castsi256_si128(avg);
+                let hi = _mm256_extracti128_si256::<1>(avg);
+                _mm256_storeu_si256(pd.add(c) as *mut __m256i, _mm256_cvtepu8_epi16(lo));
+                _mm256_storeu_si256(pd.add(c + 16) as *mut __m256i, _mm256_cvtepu8_epi16(hi));
+                c += 32;
+            }
             while c + 16 <= w {
                 let va = _mm256_cvtepu8_epi16(_mm_loadu_si128(pa.add(c) as *const __m128i));
                 let vb = _mm256_cvtepu8_epi16(_mm_loadu_si128(pb.add(c) as *const __m128i));

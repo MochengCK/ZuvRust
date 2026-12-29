@@ -1610,7 +1610,9 @@ fn predict_inter(
             }
             let sign = grid.wedge_signs[gi];
             let wedge = grid.wedge_idxs[gi] as usize;
-            let weight = |ly: usize, lx: usize| wedge_mask(bsize as usize, sign, wedge, ly, lx) as i32;
+            let wv = super::wedge::wedge_view(bsize as usize, sign, wedge)
+                .ok_or_else(|| MediaError::Bitstream(format!("AV1 的 wedge 参数非法：bsize={bsize} wedge={wedge}")))?;
+            let weight = move |ly: usize, lx: usize| wv.at(ly, lx) as i32;
             blend_masked(dst, preds, x, y, w, h, sub_x, sub_y, inter_post_round, max, weight);
         }
         super::block::COMPOUND_DIFFWTD => {
@@ -2133,9 +2135,11 @@ fn blend_interintra_region(
         }
         let sign = grid.wedge_signs[gi];
         let wedge = grid.wedge_idxs[gi] as usize;
+        let wv = super::wedge::wedge_view(bsize as usize, sign, wedge)
+            .ok_or_else(|| MediaError::Bitstream(format!("AV1 的 wedge 参数非法：bsize={bsize} wedge={wedge}")))?;
         blend_interintra_core(
             dst, inter, x, y, w, h, sub_x, sub_y, false, inter_post_round, bit_max,
-            |ly, lx| wedge_mask(bsize as usize, sign, wedge, ly, lx) as i32,
+            move |ly, lx| wv.at(ly, lx) as i32,
         );
     } else {
         // 非楔形（`compound_type == COMPOUND_INTRA`）：掩码按**当前平面**分辨率

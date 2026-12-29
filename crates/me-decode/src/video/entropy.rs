@@ -727,6 +727,7 @@ impl<'a> SymbolDecoder<'a> {
         if !self.trace_sym && !self.record_recent && self.update_cdf {
             match cdf.len() {
                 3 => return self.read_symbol_n2(cdf),
+                4 => return self.read_symbol_n3(cdf),
                 5 => return self.read_symbol_n4(cdf),
                 _ => {}
             }
@@ -779,6 +780,66 @@ impl<'a> SymbolDecoder<'a> {
             }
         }
         Ok(symbol)
+    }
+
+    /// `read_symbol` 的三元 CDF 快路径（n = 3，无 trace / recent 诊断）。
+    #[track_caller]
+    #[inline(always)]
+    fn read_symbol_n3(&mut self, cdf: &mut [u16]) -> Result<u32> {
+        debug_assert_eq!(cdf.len(), 4);
+        #[cfg(debug_assertions)]
+        {
+            let tail = unsafe { *cdf.get_unchecked(2) };
+            if tail as u32 != CDF_PROB_TOP {
+                return Err(Self::bad_cdf_tail(tail));
+            }
+        }
+        unsafe {
+            // 4 个 u16 连续 = 8 字节；一次读进来，CDF 更新时不再重载。
+            let raw = std::ptr::read_unaligned(cdf.as_ptr() as *const u64);
+            let (c0, c1) = (raw as u16, (raw >> 16) as u16);
+            let range = self.symbol_range;
+            let value = self.symbol_value;
+            let step = range >> 8;
+            macro_rules! calc {
+                ($c:expr, $minp:expr) => {
+                    ((step * ((CDF_PROB_TOP - $c as u32) >> EC_PROB_SHIFT))
+                        >> (7 - EC_PROB_SHIFT))
+                        + $minp
+                };
+            }
+            let cur0 = calc!(c0, 8);
+            let (symbol, new_range, new_value) = if value >= cur0 {
+                (0u32, range - cur0, value - cur0)
+            } else {
+                let cur1 = calc!(c1, 4);
+                if value >= cur1 {
+                    (1, cur0 - cur1, value - cur1)
+                } else {
+                    (2, cur1, value)
+                }
+            };
+            self.symbol_range = new_range;
+            self.symbol_value = new_value;
+            let bits = CDF_PROB_BITS - floor_log2(new_range);
+            if bits > 0 {
+                self.renorm_after(bits)?;
+            }
+            let c = *cdf.get_unchecked(3) as usize;
+            let rate = 4 + usize::from(c > 15) + usize::from(c > 31);
+            let a = c0 as i32;
+            let b = c1 as i32;
+            let up0 = (a + ((CDF_PROB_TOP as i32 - a) >> rate)) as u16;
+            let dn0 = (a - (a >> rate)) as u16;
+            let up1 = (b + ((CDF_PROB_TOP as i32 - b) >> rate)) as u16;
+            let dn1 = (b - (b >> rate)) as u16;
+            *cdf.get_unchecked_mut(0) = if symbol == 0 { up0 } else { dn0 };
+            *cdf.get_unchecked_mut(1) = if symbol <= 1 { up1 } else { dn1 };
+            if c < 32 {
+                *cdf.get_unchecked_mut(3) = (c + 1) as u16;
+            }
+            Ok(symbol)
+        }
     }
 
     /// 热路径专用：调用方保证 `update_cdf` 且不是 trace/recent 模式。

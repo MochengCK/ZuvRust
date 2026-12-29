@@ -95,16 +95,38 @@ pub fn loop_filter(
             fh.params.segmentation.enabled
         );
     }
+    // 常量强度快路径的帧级预计算（2026-12-29）：没有 delta_lf、没有 ref/mode
+    // delta、分段也不调 LF 时，每条边的 `(lvl, limit, blimit, thresh)` 只跟
+    // `(plane, pass)` 有关 —— 实测真素材每一帧都命中这一档，原来却在每次
+    // `filter_strength`（每条边 1~2 次）里重复扫 8 个分段 + 重算 `lf_derive`。
+    let seg = &fh.params.segmentation;
+    let seg_lf = seg.enabled
+        && (0..MAX_SEGMENTS).any(|s| {
+            (0..4).any(|k| seg.feature_active(s, SEG_LVL_ALT_LF_Y_V + k))
+        });
+    let fast_lf: LfFast = if !lf.delta_enabled && !fh.params.delta_lf.present && !seg_lf {
+        let mut lv = [(0, 0, 0, 0); 4];
+        for (k, slot) in lv.iter_mut().enumerate() {
+            *slot = lf_derive(lf, lf.level[k] as i32);
+        }
+        Some(lv)
+    } else {
+        None
+    };
     for plane in 0..frame.num_planes as u8 {
         // 色度平面只在有强度时过滤（亮度恒做两遍）
         if plane == 0 || lf.level[1 + plane as usize] != 0 {
             for pass in 0..2u8 {
-                run_pass(frame, plane, pass, fh, seq, grid, mi_grid)?;
+                run_pass(frame, plane, pass, fh, seq, grid, mi_grid, &fast_lf)?;
             }
         }
     }
     Ok(())
 }
+
+/// 帧级常量去块强度：`Some([(lvl,limit,blimit,thresh); 4])`，下标与
+/// `filter_strength` 的 `i = plane==0 ? pass : plane+1` 一致。
+type LfFast = Option<[(i32, i32, i32, i32); 4]>;
 
 /// 一遍滤波（`pass` = 0 滤竖边 / 1 滤横边），按**行带**或**列带**切成多线程跑。
 ///
@@ -133,6 +155,7 @@ fn run_pass(
     seq: &SequenceHeader,
     grid: &BlockGrid,
     mi_grid: &MiGrid,
+    fast_lf: &LfFast,
 ) -> Result<()> {
     let sub_x = if plane == 0 { 0 } else { i32::from(seq.color.subsampling_x) };
     let sub_y = if plane == 0 { 0 } else { i32::from(seq.color.subsampling_y) };
@@ -186,7 +209,7 @@ fn run_pass(
     if jobs.len() <= 1 {
         // 串行：一个视图覆盖整平面（`ME_THREADS=1` 走这条，用来对拍）
         let view = mk(Band::Whole);
-        run_outer(&view, pass, &outer, mi_rows, mi_cols, fh, seq, grid, mi_grid)?;
+        run_outer(&view, pass, &outer, mi_rows, mi_cols, fh, seq, grid, mi_grid, fast_lf)?;
         return Ok(());
     }
 
@@ -207,7 +230,7 @@ fn run_pass(
         .map(|(view, &(a, b, _, _))| {
             let outer = &outer;
             move || -> Result<()> {
-                run_outer(view, pass, &outer[a..b], mi_rows, mi_cols, fh, seq, grid, mi_grid)
+                run_outer(view, pass, &outer[a..b], mi_rows, mi_cols, fh, seq, grid, mi_grid, fast_lf)
             }
         })
         .collect();
@@ -230,6 +253,7 @@ fn run_line(
     seq: &SequenceHeader,
     grid: &BlockGrid,
     mi_grid: &MiGrid,
+    fast_lf: &LfFast,
 ) -> Result<()> {
     // 本平面的色度抽样（亮度为 0）—— 用来在平面格点与 mi 坐标之间换算。
     let (sub_x, sub_y) = if view.plane == 0 {
@@ -256,7 +280,7 @@ fn run_line(
         let mut col = 0i32;
         while col < mi_cols {
             let tx = table[row * cols + ((col | sub_x) >> sub_x) as usize];
-            loop_filter_edge(view, pass, o, col, tx, fh, seq, grid, mi_grid)?;
+            loop_filter_edge(view, pass, o, col, tx, fh, seq, grid, mi_grid, fast_lf)?;
             col += ((TX_WIDTH[tx as usize] as i32) >> 2) << sub_x;
         }
     } else {
@@ -264,7 +288,7 @@ fn run_line(
         let mut row = 0i32;
         while row < mi_rows {
             let tx = table[(((row | sub_y) >> sub_y) as usize) * cols + col];
-            loop_filter_edge(view, pass, row, o, tx, fh, seq, grid, mi_grid)?;
+            loop_filter_edge(view, pass, row, o, tx, fh, seq, grid, mi_grid, fast_lf)?;
             row += ((TX_HEIGHT[tx as usize] as i32) >> 2) << sub_y;
         }
     }
@@ -495,8 +519,9 @@ fn loop_filter_edge(
     seq: &SequenceHeader,
     grid: &BlockGrid,
     mi_grid: &MiGrid,
+    fast_lf: &LfFast,
 ) -> Result<()> {
-    match edge_params(view, pass, row_in, col_in, tx_sz, fh, seq, grid, mi_grid)? {
+    match edge_params(view, pass, row_in, col_in, tx_sz, fh, seq, grid, mi_grid, fast_lf)? {
         Some(job) => apply_edge(view, &job),
         None => Ok(()),
     }
@@ -519,6 +544,7 @@ fn edge_params(
     seq: &SequenceHeader,
     grid: &BlockGrid,
     mi_grid: &MiGrid,
+    fast_lf: &LfFast,
 ) -> Result<Option<EdgeJob>> {
     let plane = view.plane;
     let sub_x = if plane == 0 { 0 } else { u8::from(seq.color.subsampling_x) };
@@ -573,9 +599,9 @@ fn edge_params(
     let filter_size = if plane == 0 { 16.min(base_size) } else { 8.min(base_size) };
 
     let (mut lvl, mut limit, mut blimit, mut thresh) =
-        filter_strength(grid, fh, row, col, plane, pass);
+        filter_strength(grid, fh, row, col, plane, pass, fast_lf);
     if lvl == 0 {
-        let (l2, li2, bl2, t2) = filter_strength(grid, fh, prev_row, prev_col, plane, pass);
+        let (l2, li2, bl2, t2) = filter_strength(grid, fh, prev_row, prev_col, plane, pass, fast_lf);
         lvl = l2;
         limit = li2;
         blimit = bl2;
@@ -691,6 +717,7 @@ fn run_outer(
     seq: &SequenceHeader,
     grid: &BlockGrid,
     mi_grid: &MiGrid,
+    fast_lf: &LfFast,
 ) -> Result<()> {
     let wide = pass == 1 && !flags::no_wide_deblock();
     let mut i = 0usize;
@@ -698,12 +725,13 @@ fn run_outer(
         if wide && i + 1 < entries.len() {
             if run_line_pair(
                 view, pass, entries[i], entries[i + 1], mi_rows, mi_cols, fh, seq, grid, mi_grid,
+                fast_lf,
             )? {
                 i += 2;
                 continue;
             }
         }
-        run_line(view, pass, entries[i], mi_rows, mi_cols, fh, seq, grid, mi_grid)?;
+        run_line(view, pass, entries[i], mi_rows, mi_cols, fh, seq, grid, mi_grid, fast_lf)?;
         i += 1;
     }
     Ok(())
@@ -727,6 +755,7 @@ fn run_line_pair(
     seq: &SequenceHeader,
     grid: &BlockGrid,
     mi_grid: &MiGrid,
+    fast_lf: &LfFast,
 ) -> Result<bool> {
     debug_assert_eq!(pass, 1);
     let sub_x = if view.plane == 0 { 0 } else { i32::from(seq.color.subsampling_x) };
@@ -748,8 +777,8 @@ fn run_line_pair(
     while row < mi_rows {
         let r = ((row | sub_y) >> sub_y) as usize;
         let tx = table[r * cols + col0 as usize];
-        let j0 = edge_params(view, pass, row, o0, tx, fh, seq, grid, mi_grid)?;
-        let j1 = edge_params(view, pass, row, o1, tx, fh, seq, grid, mi_grid)?;
+        let j0 = edge_params(view, pass, row, o0, tx, fh, seq, grid, mi_grid, fast_lf)?;
+        let j1 = edge_params(view, pass, row, o1, tx, fh, seq, grid, mi_grid, fast_lf)?;
         let mut done = false;
         if let (Some(a), Some(b)) = (&j0, &j1) {
             if a.filter_size == b.filter_size
@@ -821,20 +850,15 @@ fn filter_strength(
     col: i32,
     plane: u8,
     pass: u8,
+    fast_lf: &LfFast,
 ) -> (i32, i32, i32, i32) {
     let lf = &fh.params.loop_filter;
     let i = if plane == 0 { pass as usize } else { plane as usize + 1 };
     let feature = SEG_LVL_ALT_LF_Y_V + i;
 
-    // **常量快路径**：没有 delta_lf、没有 ref/mode delta、分段也没有 LF 特征时，
-    // `lvl` 只跟 `(plane, pass)` 有关 ⇒ 连 `grid` 的四处随机读都不用做。
-    // 这是很常见的一档（分段关闭或分段不调 LF 的流），而 `filter_strength`
-    // 每条边都会调一次、lvl==0 时还要为另一侧再调一次。
-    let seg_lf = fh.params.segmentation.enabled
-        && (0..MAX_SEGMENTS)
-            .any(|s| fh.params.segmentation.feature_active(s, feature));
-    if !lf.delta_enabled && !fh.params.delta_lf.present && !seg_lf {
-        return lf_derive(lf, lf.level[i] as i32);
+    // **常量快路径**：帧级预计算过就直接取表，不再逐边扫分段/重算 lf_derive。
+    if let Some(lv) = fast_lf {
+        return lv[i];
     }
 
     let gi = grid.idx(row, col);
