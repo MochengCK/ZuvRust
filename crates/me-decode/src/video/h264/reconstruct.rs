@@ -81,15 +81,24 @@ pub fn reconstruct_picture(
     info: &mut PictureInfo,
     sps: &Sps,
     pps: &Pps,
-    refs: &[&FrameBuf],
+    refs0: &[&FrameBuf],
+    refs1: &[&FrameBuf],
     sh: &SliceHeader,
+    ref_pocs0: &[i32],
+    ref_pocs1: &[i32],
+    cur_poc: i32,
 ) -> Result<()> {
     let mut r = Recon {
         frame,
         info,
-        refs,
+        refs0,
+        refs1,
         sh,
         ws: WeightScale::new(sps, pps),
+        weighted_bipred_idc: pps.weighted_bipred_idc,
+        ref_pocs0,
+        ref_pocs1,
+        cur_poc,
         constrained: pps.constrained_intra_pred_flag,
         chroma_off: [pps.chroma_qp_index_offset, pps.second_chroma_qp_index_offset],
         modes4: vec![[0u8; 16]; sps.coded_width() as usize / 16 * (sps.coded_height() as usize / 16)],
@@ -107,11 +116,18 @@ pub fn reconstruct_picture(
 struct Recon<'a> {
     frame: &'a mut FrameBuf,
     info: &'a mut PictureInfo,
-    /// L0 参考帧（按参考帧列表顺序）。帧间宏块按 `ref_idx` 取。
-    refs: &'a [&'a FrameBuf],
+    /// L0 / L1 参考帧（按参考帧列表顺序）。帧间宏块按 `ref_idx` 取。
+    refs0: &'a [&'a FrameBuf],
+    refs1: &'a [&'a FrameBuf],
     /// 当前切片头：加权预测参数（`pred_weight_table`）在里面
     sh: &'a SliceHeader,
     ws: WeightScale,
+    /// PPS 的 weighted_bipred_idc（2 = B 切片隐式加权）
+    weighted_bipred_idc: u8,
+    /// 参考帧列表各槽的 POC（隐式加权按 POC 距离算权重）
+    ref_pocs0: &'a [i32],
+    ref_pocs1: &'a [i32],
+    cur_poc: i32,
     constrained: bool,
     /// `chroma_qp_index_offset` / `second_chroma_qp_index_offset`（PPS 给的色度 QP 偏移）
     chroma_off: [i32; 2],
@@ -314,7 +330,6 @@ impl Recon<'_> {
         let coeffs = self.info.coeffs[addr].clone();
         let qp = mb.qp_y;
         let ws = self.ws.clone();
-        let refs = self.refs;
         let inter = mb.inter.as_ref().expect("调用点已经判过 is_some");
         let (mbx, mby) = (addr % self.info.mb_cols, addr / self.info.mb_cols);
         let (x0, y0) = (mbx * 16, mby * 16);
@@ -322,19 +337,10 @@ impl Recon<'_> {
         if mb.transform_8x8 {
             for blk8 in 0..4usize {
                 let (bx, by) = blk8_xy(blk8);
-                let e = inter.mv[by / 4][bx / 4];
-                let refp = luma_ref(refs, e.ref_idx)?;
+                let e0 = inter.mv[by / 4][bx / 4];
+                let e1 = inter.mv_l1[by / 4][bx / 4];
                 let mut pred = [0u8; 64];
-                inter::predict_luma_w(
-                    refp,
-                    (x0 + bx) as i32,
-                    (y0 + by) as i32,
-                    e.mv,
-                    8,
-                    8,
-                    &mut pred,
-                    luma_weight(self.sh, e.ref_idx),
-                );
+                self.luma_block(e0, e1, (x0 + bx) as i32, (y0 + by) as i32, 8, 8, &mut pred)?;
                 let c = transform::scan_8x8(&coeffs.luma8[blk8]);
                 let d = transform::dequant_8x8(&c, qp, &ws, 1);
                 let res = transform::inverse_8x8(&d);
@@ -348,19 +354,10 @@ impl Recon<'_> {
         } else {
             for blk in 0..16usize {
                 let (bx, by) = blk4_xy(blk);
-                let e = inter.mv[by / 4][bx / 4];
-                let refp = luma_ref(refs, e.ref_idx)?;
+                let e0 = inter.mv[by / 4][bx / 4];
+                let e1 = inter.mv_l1[by / 4][bx / 4];
                 let mut pred = [0u8; 16];
-                inter::predict_luma_w(
-                    refp,
-                    (x0 + bx) as i32,
-                    (y0 + by) as i32,
-                    e.mv,
-                    4,
-                    4,
-                    &mut pred,
-                    luma_weight(self.sh, e.ref_idx),
-                );
+                self.luma_block(e0, e1, (x0 + bx) as i32, (y0 + by) as i32, 4, 4, &mut pred)?;
                 let c = transform::scan_4x4(&coeffs.luma4[blk], false);
                 let d = transform::dequant_4x4(&c, qp, &ws, 1, false);
                 let res = transform::inverse_4x4(&d);
@@ -374,6 +371,158 @@ impl Recon<'_> {
         }
         self.inter_chroma(addr, mb, &coeffs, &ws)?;
         Ok(())
+    }
+
+    /// B 切片隐式加权（`weighted_bipred_idc == 2`，§8.4.2.3）：由当前帧与
+    /// L0/L1 参考帧的 POC 距离推导双向权重，`w0 + w1 == 64`、`logWD == 5`、偏移 0。
+    fn implicit_bi_weights(&self, ref0: i8, ref1: i8) -> (inter::Weight, inter::Weight) {
+        let log = 5u32;
+        let poc0 = self
+            .ref_pocs0
+            .get(ref0.max(0) as usize)
+            .copied()
+            .unwrap_or(self.cur_poc);
+        let poc1 = self
+            .ref_pocs1
+            .get(ref1.max(0) as usize)
+            .copied()
+            .unwrap_or(self.cur_poc);
+        let mut w = 32;
+        // 只有单参考且 POC 关于当前帧对称时规范直接规定不加权（退回平均值）
+        if !(self.ref_pocs0.len() == 1
+            && self.ref_pocs1.len() == 1
+            && poc0 + poc1 == 2 * self.cur_poc)
+        {
+            let td = (poc1 - poc0).clamp(-128, 127);
+            if td != 0 {
+                let tb = (self.cur_poc - poc0).clamp(-128, 127);
+                let tx = (16384 + (td.abs() >> 1)) / td;
+                let dist_scale_factor = (tb * tx + 32) >> 8;
+                if (-64..=128).contains(&dist_scale_factor) {
+                    w = 64 - dist_scale_factor;
+                }
+            }
+        }
+        (
+            inter::Weight { w, o: 0, log_wd: log },
+            inter::Weight { w: 64 - w, o: 0, log_wd: log },
+        )
+    }
+
+    /// 双向预测的两组权重：隐式模式按 POC 推导，否则用显式 pred_weight_table。
+    fn bi_weights(
+        &self,
+        e0: inter::MvInfo,
+        e1: inter::MvInfo,
+        is_chroma: bool,
+        is_cb: bool,
+    ) -> (inter::Weight, inter::Weight) {
+        if self.weighted_bipred_idc == 2 {
+            self.implicit_bi_weights(e0.ref_idx, e1.ref_idx)
+        } else if is_chroma {
+            (
+                chroma_weight(self.sh, 0, e0.ref_idx, is_cb),
+                chroma_weight(self.sh, 1, e1.ref_idx, is_cb),
+            )
+        } else {
+            (
+                luma_weight(self.sh, 0, e0.ref_idx),
+                luma_weight(self.sh, 1, e1.ref_idx),
+            )
+        }
+    }
+
+    /// 一个亮度块的单向 / 双向预测（B 切片两个列表都可用时按式 8-276 合并）。
+    fn luma_block(
+        &self,
+        e0: inter::MvInfo,
+        e1: inter::MvInfo,
+        x: i32,
+        y: i32,
+        w: usize,
+        h: usize,
+        out: &mut [u8],
+    ) -> Result<()> {
+        let l0 = e0.ref_idx >= 0;
+        let l1 = e1.ref_idx >= 0;
+        match (l0, l1) {
+            (false, false) => Err(MediaError::Bitstream(
+                "帧间宏块的 L0/L1 都没有有效参考索引".into(),
+            )),
+            (true, false) => {
+                let p = luma_ref(self.refs0, e0.ref_idx)?;
+                inter::predict_luma_w(
+                    p, x, y, e0.mv, w, h, out, luma_weight(self.sh, 0, e0.ref_idx),
+                );
+                Ok(())
+            }
+            (false, true) => {
+                let p = luma_ref(self.refs1, e1.ref_idx)?;
+                inter::predict_luma_w(
+                    p, x, y, e1.mv, w, h, out, luma_weight(self.sh, 1, e1.ref_idx),
+                );
+                Ok(())
+            }
+            (true, true) => {
+                let p0 = luma_ref(self.refs0, e0.ref_idx)?;
+                let p1 = luma_ref(self.refs1, e1.ref_idx)?;
+                let mut a = [0i32; 64];
+                let mut b = [0i32; 64];
+                inter::predict_luma_raw(p0, x, y, e0.mv, w, h, &mut a);
+                inter::predict_luma_raw(p1, x, y, e1.mv, w, h, &mut b);
+                let (w0, w1) = self.bi_weights(e0, e1, false, false);
+                for i in 0..w * h {
+                    out[i] = inter::bipred(w0, w1, a[i], b[i]) as u8;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// 一个 2×2 色度预测块的单向 / 双向预测。
+    fn chroma_block(
+        &self,
+        e0: inter::MvInfo,
+        e1: inter::MvInfo,
+        x: i32,
+        y: i32,
+        is_cb: bool,
+        out: &mut [u8],
+    ) -> Result<()> {
+        let l0 = e0.ref_idx >= 0;
+        let l1 = e1.ref_idx >= 0;
+        match (l0, l1) {
+            (false, false) => Err(MediaError::Bitstream(
+                "帧间色度块的 L0/L1 都没有有效参考索引".into(),
+            )),
+            (true, false) => {
+                let plane = chroma_ref(self.refs0, e0.ref_idx, is_cb)?;
+                inter::predict_chroma_w(
+                    plane, x, y, e0.mv, 2, 2, out, chroma_weight(self.sh, 0, e0.ref_idx, is_cb),
+                );
+                Ok(())
+            }
+            (false, true) => {
+                let plane = chroma_ref(self.refs1, e1.ref_idx, is_cb)?;
+                inter::predict_chroma_w(
+                    plane, x, y, e1.mv, 2, 2, out, chroma_weight(self.sh, 1, e1.ref_idx, is_cb),
+                );
+                Ok(())
+            }
+            (true, true) => {
+                let p0 = chroma_ref(self.refs0, e0.ref_idx, is_cb)?;
+                let p1 = chroma_ref(self.refs1, e1.ref_idx, is_cb)?;
+                let mut a = [0i32; 4];
+                let mut b = [0i32; 4];
+                inter::predict_chroma_raw(p0, x, y, e0.mv, 2, 2, &mut a);
+                inter::predict_chroma_raw(p1, x, y, e1.mv, 2, 2, &mut b);
+                let (w0, w1) = self.bi_weights(e0, e1, true, is_cb);
+                for i in 0..4 {
+                    out[i] = inter::bipred(w0, w1, a[i], b[i]) as u8;
+                }
+                Ok(())
+            }
+        }
     }
 
     /// 帧间的色度重建：预测按 **2×2** 一块（对应一个亮度 4×4 块）做，
@@ -390,7 +539,6 @@ impl Recon<'_> {
         let qp_y = mb.qp_y;
         let qp_cb = transform::chroma_qp(qp_y + self.chroma_off[0]);
         let qp_cr = transform::chroma_qp(qp_y + self.chroma_off[1]);
-        let refs = self.refs;
         let inter = mb.inter.as_ref().expect("帧间宏块");
 
         for (is_cb, qp) in [(true, qp_cb), (false, qp_cr)] {
@@ -403,19 +551,17 @@ impl Recon<'_> {
                         // 一个色度 4×4 块 = 亮度 8×8 = 2×2 个亮度 4×4 块
                         let lx = (cblk % 2) * 2 + qx;
                         let ly = (cblk / 2) * 2 + qy;
-                        let e = inter.mv[ly][lx];
-                        let plane = chroma_ref(refs, e.ref_idx, is_cb)?;
+                        let e0 = inter.mv[ly][lx];
+                        let e1 = inter.mv_l1[ly][lx];
                         let mut tmp = [0u8; 4];
-                        inter::predict_chroma_w(
-                            plane,
+                        self.chroma_block(
+                            e0,
+                            e1,
                             cx + (bx + qx * 2) as i32,
                             cy + (by + qy * 2) as i32,
-                            e.mv,
-                            2,
-                            2,
+                            is_cb,
                             &mut tmp,
-                            chroma_weight(self.sh, e.ref_idx, is_cb),
-                        );
+                        )?;
                         for y in 0..2usize {
                             for x in 0..2usize {
                                 pred[(by + qy * 2 + y) * 8 + bx + qx * 2 + x] = tmp[y * 2 + x];
@@ -622,14 +768,6 @@ impl Recon<'_> {
         r.top_left_avail = self.avail_luma8(px - 1, py - 1, addr, blk);
         if r.top_left_avail {
             r.top_left = self.frame.y.get((px - 1) as usize, (py - 1) as usize) as i32;
-        }
-        if r.top_avail[7] && !r.top_avail[8..].iter().all(|&a| a) {
-            for x in 8..16 {
-                if !r.top_avail[x] {
-                    r.top[x] = r.top[7];
-                    r.top_avail[x] = true;
-                }
-            }
         }
         intra::filter_refs8(&r)
     }
@@ -838,28 +976,28 @@ impl Recon<'_> {
     }
 }
 
-/// 某个参考帧的亮度权重（没开加权预测时是恒等）。
-fn luma_weight(sh: &SliceHeader, idx: i8) -> inter::Weight {
+/// 某个参考帧的亮度权重（没开加权预测时是恒等）。`list`：0 = L0，1 = L1。
+fn luma_weight(sh: &SliceHeader, list: usize, idx: i8) -> inter::Weight {
     let Some(pw) = &sh.pred_weight else {
         return inter::Weight::identity();
     };
     let log = pw.luma_log2_weight_denom;
-    let (w, o) = pw
-        .l0
+    let entries = if list == 0 { &pw.l0 } else { &pw.l1 };
+    let (w, o) = entries
         .get(idx.max(0) as usize)
         .and_then(|e| e.luma)
         .unwrap_or((1 << log, 0));
     inter::Weight { w, o, log_wd: log }
 }
 
-/// 某个参考帧的色度权重（Cb / Cr 各一组）。
-fn chroma_weight(sh: &SliceHeader, idx: i8, is_cb: bool) -> inter::Weight {
+/// 某个参考帧的色度权重（Cb / Cr 各一组）。`list`：0 = L0，1 = L1。
+fn chroma_weight(sh: &SliceHeader, list: usize, idx: i8, is_cb: bool) -> inter::Weight {
     let Some(pw) = &sh.pred_weight else {
         return inter::Weight::identity();
     };
     let log = pw.chroma_log2_weight_denom;
-    let (w, o) = pw
-        .l0
+    let entries = if list == 0 { &pw.l0 } else { &pw.l1 };
+    let (w, o) = entries
         .get(idx.max(0) as usize)
         .and_then(|e| e.chroma)
         .map(|c| c[if is_cb { 0 } else { 1 }])

@@ -125,7 +125,9 @@ fn median3_i(a: i32, b: i32, c: i32) -> i32 {
 /// 于是 1/4 亮度样本 = 0.5 色度样本 = 4 个 1/8 色度样本。
 #[inline]
 pub fn chroma_mv(mv: Mv) -> Mv {
-    Mv::new(mv.x * 4, mv.y * 4)
+    // 亮度 MV 单位是 1/4 亮度样本，色度 bilinear 的单位是 1/8 色度样本；
+    // 4:2:0 下 1 色度样本 = 2 亮度样本，所以 1/8 色度 = 1/4 亮度，数值不变。
+    mv
 }
 
 /// 加权预测的权重（§8.4.2.2.3 / 表 7-23）。
@@ -163,6 +165,16 @@ impl Weight {
     }
 }
 
+/// 双向加权预测（式 8-276 / 表 7-23）。两个列表共用同一个 `log2_denom`，
+/// 偏移量相加后按 FFmpeg `biweight` 的 `((off+1)|1) << log` 取整：
+/// `Clip1((w0*p0 + w1*p1 + offset) >> (logWD+1))`。
+pub fn bipred(w0: Weight, w1: Weight, p0: i32, p1: i32) -> i32 {
+    let log = w0.log_wd;
+    let off = w0.o + w1.o;
+    let offset = ((off + 1) | 1) << log;
+    ((w0.w * p0 + w1.w * p1 + offset) >> (log + 1)).clamp(0, 255)
+}
+
 /// 6 抽头滤波系数（§8.4.2.2.1 式 8-241）。
 const TAP: [i32; 6] = [1, -5, 20, 20, -5, 1];
 
@@ -185,25 +197,53 @@ fn half_sample(plane: &Plane, x: i32, y: i32, vertical: bool) -> i32 {
 /// 半样本网格上的一个值（`x2`/`y2` 是**半样本**坐标）。
 ///
 /// `x2` 偶 = 整样本列，奇 = 该列与下一列之间；`y2` 同理。
-/// 两个方向都取半时先横后竖（可分离，顺序不影响结果）。
+/// 两个方向都为半样本时不能用两次 `half_sample` 叠起来：规范 §8.4.2.2.1
+/// 的二维 6 抽头是**先横向不取整（不裁剪），再纵向合并，最后统一 `+512 >> 10`**
+/// 且只裁剪一次；两次各自 `+16 >> 5` 会引入 1~2 级误差。
 #[inline]
-fn pel2(plane: &Plane, x2: i32, y2: i32) -> i32 {
-    let (fx, fy) = (x2 & 1 == 1, y2 & 1 == 1);
-    let (x, y) = (x2 >> 1, y2 >> 1);
-    match (fx, fy) {
-        (false, false) => plane.get_clamped(x, y) as i32,
-        (true, false) => half_sample(plane, x, y, false),
-        (false, true) => half_sample(plane, x, y, true),
-        (true, true) => {
-            // 竖向 6 抽头，每一行都先在水平方向插值 —— 与"先竖后横"等价
-            let mut acc = 0;
-            for (i, t) in TAP.iter().enumerate() {
-                let o = i as i32 - 2;
-                acc += t * half_sample(plane, x, y + o, false);
-            }
-            ((acc + 16) >> 5).clamp(0, 255)
-        }
+fn half_sample_h(plane: &Plane, x: i32, y: i32) -> i32 {
+    (half_raw_h(plane, x, y) + 16 >> 5).clamp(0, 255)
+}
+
+/// 横向 6 抽头的**未缩放**结果（增益 32，未取整、未裁剪）。
+#[inline]
+fn half_raw_h(plane: &Plane, x: i32, y: i32) -> i32 {
+    let mut acc = 0;
+    for (i, t) in TAP.iter().enumerate() {
+        acc += t * plane.get_clamped(x + i as i32 - 2, y) as i32;
     }
+    acc
+}
+
+/// 纵向 6 抽头的未缩放结果。
+#[inline]
+fn half_raw_v(plane: &Plane, x: i32, y: i32) -> i32 {
+    let mut acc = 0;
+    for (i, t) in TAP.iter().enumerate() {
+        acc += t * plane.get_clamped(x, y + i as i32 - 2) as i32;
+    }
+    acc
+}
+
+#[inline]
+fn half_sample_v(plane: &Plane, x: i32, y: i32) -> i32 {
+    ((half_raw_v(plane, x, y) + 16) >> 5).clamp(0, 255)
+}
+
+/// 半/半位置（`(x+0.5, y+0.5)`）：二维 6 抽头，单次取整 `+512 >> 10`。
+#[inline]
+fn half_sample_hv(plane: &Plane, x: i32, y: i32) -> i32 {
+    let mut acc = 0;
+    for (j, tj) in TAP.iter().enumerate() {
+        let row = half_raw_h(plane, x, y + j as i32 - 2);
+        acc += tj * row;
+    }
+    ((acc + 512) >> 10).clamp(0, 255)
+}
+
+#[inline]
+fn rnd_avg(a: i32, b: i32) -> i32 {
+    (a + b + 1) >> 1
 }
 
 /// 一个 4×4（或更大的）亮度预测块：把 `mv`（1/4 样本）作用在 `(x, y)` 上，
@@ -223,29 +263,58 @@ pub fn predict_luma_w(
     out: &mut [u8],
     weight: Weight,
 ) {
+    let mut raw = [0i32; 64];
+    predict_luma_raw(plane, x, y, mv, w, h, &mut raw);
+    for i in 0..w * h {
+        out[i] = weight.apply(raw[i]) as u8;
+    }
+}
+
+/// 不做加权裁剪的亮度预测（返回 `0..=255` 的原值），双向预测用它各自取原值后按
+/// 式 8-276 合并（不能先把两路各自加权裁剪再平均，否则舍入/偏移不同）。
+pub fn predict_luma_raw(
+    plane: &Plane,
+    x: i32,
+    y: i32,
+    mv: Mv,
+    w: usize,
+    h: usize,
+    out: &mut [i32],
+) {
     debug_assert!(out.len() >= w * h);
     for j in 0..h {
         for i in 0..w {
             let sx = (x + i as i32) * 4 + mv.x;
             let sy = (y + j as i32) * 4 + mv.y;
-            // 整样本/半样本网格坐标 + 是否需要在该轴上取平均
-            let x2 = sx >> 1;
-            let y2 = sy >> 1;
-            let avg_x = sx & 1 == 1;
-            let avg_y = sy & 1 == 1;
-            let v = match (avg_x, avg_y) {
-                (false, false) => pel2(plane, x2, y2),
-                (true, false) => (pel2(plane, x2, y2) + pel2(plane, x2 + 1, y2) + 1) >> 1,
-                (false, true) => (pel2(plane, x2, y2) + pel2(plane, x2, y2 + 1) + 1) >> 1,
-                (true, true) => {
-                    let a = pel2(plane, x2, y2);
-                    let b = pel2(plane, x2 + 1, y2);
-                    let c = pel2(plane, x2, y2 + 1);
-                    let d = pel2(plane, x2 + 1, y2 + 1);
-                    (a + b + c + d + 2) >> 2
-                }
+            // 整数基准坐标（向下取整）+ 四分之一相位 0..3
+            let bx = sx >> 2;
+            let by = sy >> 2;
+            let fx = sx & 3;
+            let fy = sy & 3;
+            let p = |xx: i32, yy: i32| plane.get_clamped(xx, yy) as i32;
+            let hx = |xx: i32, yy: i32| half_sample_h(plane, xx, yy);
+            let vx = |xx: i32, yy: i32| half_sample_v(plane, xx, yy);
+            let hv = |xx: i32, yy: i32| half_sample_hv(plane, xx, yy);
+            let v = match (fx, fy) {
+                (0, 0) => p(bx, by),
+                (0, 1) => rnd_avg(p(bx, by), vx(bx, by)),
+                (0, 2) => vx(bx, by),
+                (0, 3) => rnd_avg(p(bx, by + 1), vx(bx, by)),
+                (1, 0) => rnd_avg(p(bx, by), hx(bx, by)),
+                (2, 0) => hx(bx, by),
+                (3, 0) => rnd_avg(p(bx + 1, by), hx(bx, by)),
+                (1, 1) => rnd_avg(hx(bx, by), vx(bx, by)),
+                (3, 1) => rnd_avg(hx(bx, by), vx(bx + 1, by)),
+                (1, 3) => rnd_avg(hx(bx, by + 1), vx(bx, by)),
+                (3, 3) => rnd_avg(hx(bx, by + 1), vx(bx + 1, by)),
+                (1, 2) => rnd_avg(vx(bx, by), hv(bx, by)),
+                (3, 2) => rnd_avg(vx(bx + 1, by), hv(bx, by)),
+                (2, 1) => rnd_avg(hx(bx, by), hv(bx, by)),
+                (2, 3) => rnd_avg(hx(bx, by + 1), hv(bx, by)),
+                (2, 2) => hv(bx, by),
+                _ => unreachable!(),
             };
-            out[j * w + i] = weight.apply(v.clamp(0, 255)) as u8;
+            out[j * w + i] = v.clamp(0, 255);
         }
     }
 }
@@ -268,6 +337,23 @@ pub fn predict_chroma_w(
     out: &mut [u8],
     weight: Weight,
 ) {
+    let mut raw = [0i32; 64];
+    predict_chroma_raw(plane, x, y, mv, w, h, &mut raw);
+    for i in 0..w * h {
+        out[i] = weight.apply(raw[i]) as u8;
+    }
+}
+
+/// 不做加权裁剪的色度预测（原值），给双向预测合并用。
+pub fn predict_chroma_raw(
+    plane: &Plane,
+    x: i32,
+    y: i32,
+    mv: Mv,
+    w: usize,
+    h: usize,
+    out: &mut [i32],
+) {
     let cmv = chroma_mv(mv);
     for j in 0..h {
         for i in 0..w {
@@ -288,7 +374,7 @@ pub fn predict_chroma_w(
                 let val = a * wx1 * wy1 + b * fx * wy1 + c * wx1 * fy + d * fx * fy;
                 (val + 32) >> 6
             };
-            out[j * w + i] = weight.apply(v.clamp(0, 255)) as u8;
+            out[j * w + i] = v.clamp(0, 255);
         }
     }
 }
@@ -348,10 +434,10 @@ mod tests {
     }
 
     #[test]
-    fn chroma_mv_scales_by_four() {
-        // 1 个亮度样本（mv = 4）在色度上是 2 个色度样本 = 16 个 1/8
-        assert_eq!(chroma_mv(Mv::new(4, -4)), Mv::new(16, -16));
-        assert_eq!(chroma_mv(Mv::new(-1, 3)), Mv::new(-4, 12));
+    fn chroma_mv_is_same_units() {
+        // 1/4 亮度样本 = 1/8 色度样本（4:2:0），数值不变
+        assert_eq!(chroma_mv(Mv::new(4, -4)), Mv::new(4, -4));
+        assert_eq!(chroma_mv(Mv::new(-1, 3)), Mv::new(-1, 3));
     }
 
     fn mi(x: i32, y: i32, r: i8) -> MvInfo {

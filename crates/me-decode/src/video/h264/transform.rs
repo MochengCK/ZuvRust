@@ -345,54 +345,82 @@ pub fn inverse_4x4(d: &[i32; 16]) -> [i32; 16] {
 
 /// §8.5.13.2 反变换（8×8）：式 8-358 ~ 8-406（先横后竖，两趟一样）。
 pub fn inverse_8x8(d: &[i32; 64]) -> [i32; 64] {
-    fn pass(src: &[i32; 64], dst: &mut [i32; 64]) {
-        for i in 0..8 {
-            let o = i * 8;
-            let d0 = src[o];
-            let d1 = src[o + 1];
-            let d2 = src[o + 2];
-            let d3 = src[o + 3];
-            let d4 = src[o + 4];
-            let d5 = src[o + 5];
-            let d6 = src[o + 6];
-            let d7 = src[o + 7];
-            let e0 = d0 + d4;
-            let e1 = -d3 + d5 - d7 - (d7 >> 1);
-            let e2 = d0 - d4;
-            let e3 = d1 + d7 - d3 - (d3 >> 1);
-            let e4 = (d2 >> 1) - d6;
-            let e5 = -d1 + d7 + d5 + (d5 >> 1);
-            let e6 = d2 + (d6 >> 1);
-            let e7 = d3 + d5 + d1 + (d1 >> 1);
-            let f0 = e0 + e6;
-            let f1 = e1 + (e7 >> 2);
-            let f2 = e2 + e4;
-            let f3 = e3 + (e5 >> 2);
-            let f4 = e2 - e4;
-            let f5 = (e3 >> 2) - e5;
-            let f6 = e0 - e6;
-            let f7 = e7 - (e1 >> 2);
-            dst[o] = f0 + f7;
-            dst[o + 1] = f2 + f5;
-            dst[o + 2] = f4 + f3;
-            dst[o + 3] = f6 + f1;
-            dst[o + 4] = f6 - f1;
-            dst[o + 5] = f4 - f3;
-            dst[o + 6] = f2 - f5;
-            dst[o + 7] = f0 - f7;
+    let mut g = [0i32; 64];
+    for i in 0..8 {
+        for j in 0..8 {
+            g[i * 8 + j] = d[i * 8 + j];
         }
     }
-    let mut g = [0i32; 64];
-    pass(d, &mut g);
-    let mut t = [0i32; 64];
-    // 竖着走一趟：把列取出来当行做同样的变换
+    let mut h = [0i32; 64];
+    for i in 0..8 {
+        let o = i * 8;
+        let (e0, e1, e2, e3, e4, e5, e6, e7) = (
+            g[o] + g[o + 4],
+            -g[o + 3] + g[o + 5] - g[o + 7] - (g[o + 7] >> 1),
+            g[o] - g[o + 4],
+            g[o + 1] + g[o + 7] - g[o + 3] - (g[o + 3] >> 1),
+            (g[o + 2] >> 1) - g[o + 6],
+            -g[o + 1] + g[o + 7] + g[o + 5] + (g[o + 5] >> 1),
+            g[o + 2] + (g[o + 6] >> 1),
+            g[o + 3] + g[o + 5] + g[o + 1] + (g[o + 1] >> 1),
+        );
+        let (f0, f1, f2, f3, f4, f5, f6, f7) = (
+            e0 + e6,
+            e1 + (e7 >> 2),
+            e2 + e4,
+            e3 + (e5 >> 2),
+            e2 - e4,
+            (e3 >> 2) - e5,
+            e0 - e6,
+            e7 - (e1 >> 2),
+        );
+        h[o] = f0 + f7;
+        h[o + 1] = f2 + f5;
+        h[o + 2] = f4 + f3;
+        h[o + 3] = f6 + f1;
+        h[o + 4] = f6 - f1;
+        h[o + 5] = f4 - f3;
+        h[o + 6] = f2 - f5;
+        h[o + 7] = f0 - f7;
+    }
     let mut col = [0i32; 64];
     for i in 0..8 {
         for j in 0..8 {
-            col[j * 8 + i] = g[i * 8 + j];
+            col[j * 8 + i] = h[i * 8 + j];
         }
     }
-    pass(&col, &mut t);
+    let mut t = [0i32; 64];
+    for i in 0..8 {
+        let o = i * 8;
+        let (e0, e1, e2, e3, e4, e5, e6, e7) = (
+            col[o] + col[o + 4],
+            -col[o + 3] + col[o + 5] - col[o + 7] - (col[o + 7] >> 1),
+            col[o] - col[o + 4],
+            col[o + 1] + col[o + 7] - col[o + 3] - (col[o + 3] >> 1),
+            (col[o + 2] >> 1) - col[o + 6],
+            -col[o + 1] + col[o + 7] + col[o + 5] + (col[o + 5] >> 1),
+            col[o + 2] + (col[o + 6] >> 1),
+            col[o + 3] + col[o + 5] + col[o + 1] + (col[o + 1] >> 1),
+        );
+        let (f0, f1, f2, f3, f4, f5, f6, f7) = (
+            e0 + e6,
+            e1 + (e7 >> 2),
+            e2 + e4,
+            e3 + (e5 >> 2),
+            e2 - e4,
+            (e3 >> 2) - e5,
+            e0 - e6,
+            e7 - (e1 >> 2),
+        );
+        t[o] = f0 + f7;
+        t[o + 1] = f2 + f5;
+        t[o + 2] = f4 + f3;
+        t[o + 3] = f6 + f1;
+        t[o + 4] = f6 - f1;
+        t[o + 5] = f4 - f3;
+        t[o + 6] = f2 - f5;
+        t[o + 7] = f0 - f7;
+    }
     let mut r = [0i32; 64];
     for i in 0..8 {
         for j in 0..8 {

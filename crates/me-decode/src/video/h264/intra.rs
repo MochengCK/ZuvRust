@@ -360,20 +360,39 @@ pub fn predict_8x8(mode: u8, r: &Refs8, bit_depth: u8) -> [i32; 64] {
 
 /// `Intra_8x8` 的**参考样本低通**（§8.3.2.2.1，式 8-78 ~ 8-88）。
 ///
-/// 只对"整行/整列都可用"的那些做；`p′[-1,-1]` 单独按式 8-82 ~ 8-84 处理。
+/// 上一行样本 `p[0..7]` 与右上样本 `p[8..15]` 分开判断可用性（对应 FFmpeg
+/// `PREDICT_8X8_LOAD_TOP` / `PREDICT_8X8_LOAD_TOPRIGHT`）：右上不可用时
+/// `p′[8..15]` 直接取原始 `p[7]`，不参与滤波。
 pub fn filter_refs8(r: &Refs8) -> Refs8 {
     let mut f = *r;
+    let top_ok = r.top_avail[..8].iter().all(|&a| a);
+    let tr_ok = r.top_avail[8..16].iter().all(|&a| a);
     // 上一行：p'[x,-1]，x = 0..15
-    if r.top_avail[..16].iter().all(|&a| a) {
+    if top_ok {
         f.top[0] = if r.top_left_avail {
             (r.top_left + 2 * r.top[0] + r.top[1] + 2) >> 2
         } else {
             (3 * r.top[0] + r.top[1] + 2) >> 2
         };
-        for x in 1..15 {
+        for x in 1..7 {
             f.top[x] = (r.top[x - 1] + 2 * r.top[x] + r.top[x + 1] + 2) >> 2;
         }
-        f.top[15] = (r.top[14] + 3 * r.top[15] + 2) >> 2;
+        f.top[7] = if tr_ok {
+            (r.top[6] + 2 * r.top[7] + r.top[8] + 2) >> 2
+        } else {
+            (r.top[6] + 3 * r.top[7] + 2) >> 2
+        };
+        if tr_ok {
+            f.top[8] = (r.top[7] + 2 * r.top[8] + r.top[9] + 2) >> 2;
+            for x in 9..15 {
+                f.top[x] = (r.top[x - 1] + 2 * r.top[x] + r.top[x + 1] + 2) >> 2;
+            }
+            f.top[15] = (r.top[14] + 3 * r.top[15] + 2) >> 2;
+        } else {
+            for x in 8..16 {
+                f.top[x] = r.top[7];
+            }
+        }
     }
     // 左一列：p'[-1,y]，y = 0..7
     if r.left_avail.iter().all(|&a| a) {
@@ -545,11 +564,15 @@ pub fn predict_chroma(
             // 式 8-144 ~ 8-149：4:2:0 时 xCF = 0、yCF = 0
             let mut h = 0i32;
             for x in 0..4i32 {
-                h += (x + 1) * (top[(o as i32 - 1 + x) as usize] - top[(o as i32 - 1 - x) as usize]);
+                // 式 8-144：`p[x'+4, -1] - p[2-x', -1]`（x'=0..3，权重 x'+1）。
+                // 不是 `p[x',-1] - p[-1-x',-1]`：色度 4:2:0 的 `xCF=0`，参考样本取右半 + 左侧扩展。
+                h += (x + 1)
+                    * (top[(o as i32 + 4 + x) as usize] - top[(o as i32 + 2 - x) as usize]);
             }
             let mut v = 0i32;
             for y in 0..4i32 {
-                v += (y + 1) * (left[(o as i32 - 1 + y) as usize] - left[(o as i32 - 1 - y) as usize]);
+                v += (y + 1)
+                    * (left[(o as i32 + 4 + y) as usize] - left[(o as i32 + 2 - y) as usize]);
             }
             // p[-1,7] 与 p[7,-1]
             let a = 16 * (left[o + 7] + top[o + 7]);
@@ -721,6 +744,32 @@ mod tests {
         assert_eq!(f.top_left, 77);
     }
 
+    /// 8×8 的参考样本滤波：右上样本不可用时 `p′[8..15]` 直接沿用原始 `p[7]`，
+    /// 而 `p′[7]` 用边界公式 `(p6 + 3p7 + 2) >> 2`。
+    #[test]
+    fn refs8_filter_without_topright_uses_raw_p7() {
+        let mut top = [0i32; 16];
+        for x in 0..8 {
+            top[x] = 50 + x as i32;
+        }
+        top[8..].fill(999);
+        let mut avail = [false; 16];
+        avail[..8].fill(true);
+        let r = Refs8 {
+            top,
+            left: [20; 8],
+            top_left: 10,
+            top_avail: avail,
+            left_avail: [true; 8],
+            top_left_avail: true,
+        };
+        let f = filter_refs8(&r);
+        assert_eq!(f.top[0], (10 + 2 * 50 + 51 + 2) >> 2);
+        assert_eq!(f.top[6], (55 + 2 * 56 + 57 + 2) >> 2);
+        assert_eq!(f.top[7], (56 + 3 * 57 + 2) >> 2);
+        assert!(f.top[8..16].iter().all(|&v| v == 57));
+    }
+
     /// 色度 V/H 就是照抄；色度 DC 在四边都可用时是 4×4 子块的 `(上四+左四+4)>>3`。
     #[test]
     fn chroma_modes_copy_and_dc() {
@@ -754,14 +803,19 @@ mod tests {
         let left = [2i32, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
         let avail = [true; CHROMA_REF_LEN];
         let p = predict_chroma(3, &top, &left, avail, avail, 8);
-        // 手算一遍：H = Σ(x'+1)*(top[3+x'] - top[3-x'])
+        // 手算一遍（式 8-144）：H = Σ(x'+1)*(p[x'+4,-1] - p[2-x',-1])。
+        // 这里的数组布局是 0..4 = p[-4..-1]、4..12 = p[0..7]，
+        // 所以 p[x'+4] → top[4 + (x'+4)] = top[8+x']，p[2-x'] → top[4+(2-x')]。
+        let o = CHROMA_EXT as i32;
         let mut h = 0i32;
         for x in 0..4i32 {
-            h += (x + 1) * (top[(3 + x) as usize] - top[(3 - x) as usize]);
+            h += (x + 1)
+                * (top[(o + 4 + x) as usize] - top[(o + 2 - x) as usize]);
         }
         let mut v = 0i32;
         for y in 0..4i32 {
-            v += (y + 1) * (left[(3 + y) as usize] - left[(3 - y) as usize]);
+            v += (y + 1)
+                * (left[(o + 4 + y) as usize] - left[(o + 2 - y) as usize]);
         }
         let a = 16 * (left[11] + top[11]);
         let b = (34 * h + 32) >> 6;

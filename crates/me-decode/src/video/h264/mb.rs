@@ -114,11 +114,41 @@ pub struct MbInfo {
 /// 一个帧间宏块的运动信息。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InterMb {
-    /// 16 个 4×4 亮度块的 MV / 参考索引，按 **`[y4][x4]`** 排
+    /// 16 个 4×4 亮度块的 L0 MV / 参考索引，按 **`[y4][x4]`** 排
     pub mv: [[MvInfo; 4]; 4],
+    /// 16 个 4×4 亮度块的 L1 MV / 参考索引（仅 B 切片用；`ref_idx < 0` = 不用 L1）
+    pub mv_l1: [[MvInfo; 4]; 4],
     /// 这个宏块有几个"分区"（`P_8x8` 的四个子宏块各算一个）——
     /// 目前只有诊断与去块滤波的 `partition` 判断会用
     pub parts: u8,
+}
+
+/// 一张已解码参考帧的运动信息快照（B 切片的 direct 模式要读同位帧的 MV）。
+#[derive(Debug, Clone, Default)]
+pub struct MotionSnapshot {
+    pub cols4: usize,
+    pub rows4: usize,
+    pub mv_l0: Vec<MvInfo>,
+    pub mv_l1: Vec<MvInfo>,
+    pub mb_cols: usize,
+    pub mb_intra: Vec<bool>,
+}
+
+impl MotionSnapshot {
+    #[inline]
+    pub fn get(&self, list: usize, x4: i32, y4: i32) -> Option<MvInfo> {
+        if x4 < 0 || y4 < 0 || x4 as usize >= self.cols4 || y4 as usize >= self.rows4 {
+            return None;
+        }
+        let m = if list == 0 {
+            self.mv_l0[y4 as usize * self.cols4 + x4 as usize]
+        } else {
+            self.mv_l1[y4 as usize * self.cols4 + x4 as usize]
+        };
+        (m.ref_idx != -1).then_some(m)
+    }
+
+
 }
 
 impl Default for MbInfo {
@@ -289,9 +319,15 @@ pub struct PictureInfo {
     /// 每个 4×4 亮度块的帧间信息（L0）。`ref_idx < 0` = 不可用（帧内宏块、
     /// 或还没解到的邻居）。运动矢量预测（§8.4.1.3）与去块滤波的 `bS` 都读它。
     mv_l0: Vec<MvInfo>,
+    /// 每个 4×4 亮度块的 L1 运动信息（只用于 B 切片；`ref_idx < 0` = 不用）
+    mv_l1: Vec<MvInfo>,
     /// 每个 4×4 亮度块的 **|mvd|**（CABAC 的 `mvd` 上下文要用）。
     /// CAVLC 不读它；CABAC 每解一个分区就往这格里按 4×4 铺一份。
     mvd_abs: Vec<[i32; 2]>,
+    /// 每个 4×4 亮度块属于 L1 的 `|mvd|`（CABAC B 切片用；与 L0 分开存）
+    mvd_abs_l1: Vec<[i32; 2]>,
+    /// 每个 4×4 亮度块是不是 B direct 子块（CABAC 的 ref_idx 上下文要排除）。
+    direct: Vec<bool>,
     /// 哪些宏块已经解过（CABAC 的"邻居可用性"与 `nC` 都靠它）。
     /// 切片可以从图中间开始，所以不能用"地址 < 当前"来判断。
     pub decoded: Vec<bool>,
@@ -309,7 +345,10 @@ impl PictureInfo {
             coeffs: vec![MbCoeffs::default(); mb_cols * mb_rows],
             tc: TcMap::new(mb_cols, mb_rows),
             mv_l0: vec![MvInfo::default(); mb_cols * 4 * mb_rows * 4],
+            mv_l1: vec![MvInfo::default(); mb_cols * 4 * mb_rows * 4],
             mvd_abs: vec![[0; 2]; mb_cols * 4 * mb_rows * 4],
+            mvd_abs_l1: vec![[0; 2]; mb_cols * 4 * mb_rows * 4],
+            direct: vec![false; mb_cols * 4 * mb_rows * 4],
             decoded: vec![false; mb_cols * mb_rows],
             mv_cols4: mb_cols * 4,
             pic_index: 0,
@@ -319,10 +358,16 @@ impl PictureInfo {
     /// 取 4×4 亮度块的 `|mvd|`；不可用（画面外 / 没解到）按 0 算 —— §9.3.3.1.1.7
     /// 的 `condTermFlag` 就是"不可用 → 0"。
     pub fn mvd_abs_get(&self, x4: i32, y4: i32, cur_addr: usize) -> [i32; 2] {
+        self.mvd_abs_get_list(0, x4, y4, cur_addr)
+    }
+
+    /// 指定列表的 4×4 `|mvd|`（0 = L0，1 = L1）。
+    pub fn mvd_abs_get_list(&self, list: usize, x4: i32, y4: i32, cur_addr: usize) -> [i32; 2] {
         if x4 < 0 || y4 < 0 || x4 as usize >= self.mv_cols4 {
             return [0; 2];
         }
-        let rows = self.mvd_abs.len() / self.mv_cols4;
+        let grid = if list == 0 { &self.mvd_abs } else { &self.mvd_abs_l1 };
+        let rows = grid.len() / self.mv_cols4;
         if y4 as usize >= rows {
             return [0; 2];
         }
@@ -332,30 +377,134 @@ impl PictureInfo {
         if !self.decoded[mb_addr] && mb_addr != cur_addr {
             return [0; 2];
         }
-        self.mvd_abs[y4 as usize * self.mv_cols4 + x4 as usize]
+        grid[y4 as usize * self.mv_cols4 + x4 as usize]
     }
 
     pub fn mvd_abs_set(&mut self, x4: usize, y4: usize, v: [i32; 2]) {
-        let cols = self.mv_cols4;
-        self.mvd_abs[y4 * cols + x4] = v;
+        self.mvd_abs_set_list(0, x4, y4, v);
     }
 
-    /// 取 4×4 网格上的 MV 信息；画面外返回 `None`（= 不可用）。
+    pub fn mvd_abs_set_list(&mut self, list: usize, x4: usize, y4: usize, v: [i32; 2]) {
+        let cols = self.mv_cols4;
+        let idx = y4 * cols + x4;
+        if list == 0 {
+            self.mvd_abs[idx] = v;
+        } else {
+            self.mvd_abs_l1[idx] = v;
+        }
+    }
+
+    /// 这个 4×4 块是不是当前图里某个宏块的 direct 子块（画面外/未解码按 false）。
+    pub fn direct_get(&self, x4: i32, y4: i32) -> bool {
+        if x4 < 0 || y4 < 0 || x4 as usize >= self.mv_cols4 {
+            return false;
+        }
+        let rows = self.direct.len() / self.mv_cols4;
+        if y4 as usize >= rows {
+            return false;
+        }
+        self.direct[y4 as usize * self.mv_cols4 + x4 as usize]
+    }
+
+    pub(super) fn direct_set(&mut self, x4: usize, y4: usize, v: bool) {
+        let cols = self.mv_cols4;
+        self.direct[y4 * cols + x4] = v;
+    }
+
+    /// 清掉当前宏块整块的 direct 标记（开始解新宏块时调用）。
+    pub(super) fn clear_direct_mb(&mut self, x4_0: usize, y4_0: usize) {
+        for dy in 0..4 {
+            for dx in 0..4 {
+                self.direct_set(x4_0 + dx, y4_0 + dy, false);
+            }
+        }
+    }
+
+    /// 取 4×4 网格上的 L0 MV 信息；画面外返回 `None`（= 不可用）。
     #[inline]
     pub fn mv_get(&self, x4: i32, y4: i32) -> Option<MvInfo> {
+        self.mv_get_list(0, x4, y4)
+    }
+
+    /// 取指定列表（0 = L0，1 = L1）4×4 网格上的 MV 信息。
+    #[inline]
+    pub fn mv_get_list(&self, list: usize, x4: i32, y4: i32) -> Option<MvInfo> {
         if x4 < 0 || y4 < 0 || x4 as usize >= self.mv_cols4 || y4 as usize >= self.mv_l0.len() / self.mv_cols4 {
             return None;
         }
-        let m = self.mv_l0[y4 as usize * self.mv_cols4 + x4 as usize];
+        let idx = y4 as usize * self.mv_cols4 + x4 as usize;
+        let m = if list == 0 { self.mv_l0[idx] } else { self.mv_l1[idx] };
         // `-1` = 真的没有（画面外/还没解到）；`-2` = 有宏块但它是帧内的（要走
         // 不同的推导分支），所以不能一律按"没有"处理
         (m.ref_idx != -1).then_some(m)
     }
 
+    /// 预测运动矢量 / direct 用的邻居读取：**块存在就返回 `Some`**，即使该列表
+    /// 没有运动（`ref_idx == -1` 也照样作为邻居参与预测，MV 按 0 算）。
+    /// 只有画面外、还没解到的宏块、或不属于当前/已解宏块才返回 `None`
+    /// （= 规范里的 neighbour 不可用）。`cur_addr` 是正在解的这个宏块的地址。
+    pub fn mv_neighbor_list(
+        &self,
+        list: usize,
+        x4: i32,
+        y4: i32,
+        cur_addr: usize,
+    ) -> Option<MvInfo> {
+        if x4 < 0 || y4 < 0 || x4 as usize >= self.mv_cols4 {
+            return None;
+        }
+        let rows = self.mv_l0.len() / self.mv_cols4;
+        if y4 as usize >= rows {
+            return None;
+        }
+        let mbx = x4 as usize / 4;
+        let mby = y4 as usize / 4;
+        let mb_addr = mby * self.mb_cols + mbx;
+        if !self.decoded[mb_addr] && mb_addr != cur_addr {
+            return None;
+        }
+        let idx = y4 as usize * self.mv_cols4 + x4 as usize;
+        let m = if list == 0 { self.mv_l0[idx] } else { self.mv_l1[idx] };
+        Some(if m.ref_idx == -1 { MvInfo::default() } else { m })
+    }
     #[inline]
     pub(super) fn mv_set(&mut self, x4: usize, y4: usize, v: MvInfo) {
+        self.mv_set_list(0, x4, y4, v);
+    }
+
+    #[inline]
+    pub(super) fn mv_set_list(&mut self, list: usize, x4: usize, y4: usize, v: MvInfo) {
         let cols = self.mv_cols4;
-        self.mv_l0[y4 * cols + x4] = v;
+        let idx = y4 * cols + x4;
+        if list == 0 {
+            self.mv_l0[idx] = v;
+        } else {
+            self.mv_l1[idx] = v;
+        }
+    }
+
+    /// 把当前图的运动信息（参考帧管理用，B 切片 direct 要读同位帧）拷一份快照。
+    pub fn motion_snapshot(&self) -> MotionSnapshot {
+        MotionSnapshot {
+            cols4: self.mv_cols4,
+            rows4: self.mv_l0.len() / self.mv_cols4,
+            mv_l0: self.mv_l0.clone(),
+            mv_l1: self.mv_l1.clone(),
+            mb_cols: self.mb_cols,
+            mb_intra: self.mb.iter().map(|m| m.is_intra()).collect(),
+        }
+    }
+
+    /// 帧内宏块在运动网格里占位：L0 / L1 都标 `-2`（区分"帧内"与"没有"）。
+    pub(super) fn mark_intra_motion(&mut self, x4_0: usize, y4_0: usize) {
+        let slot = MvInfo { mv: Mv::ZERO, ref_idx: -2 };
+        for dy in 0..4 {
+            for dx in 0..4 {
+                self.mv_set_list(0, x4_0 + dx, y4_0 + dy, slot);
+                self.mv_set_list(1, x4_0 + dx, y4_0 + dy, slot);
+                self.direct_set(x4_0 + dx, y4_0 + dy, false);
+            }
+        }
     }
 
     #[inline]
@@ -558,11 +707,12 @@ pub(super) fn skip_macroblock(info: &mut PictureInfo, addr: usize, qp_y: i32) {
 ///    邻居的 MV 一路带走，画面越拖越偏）。
 fn pskip_mv(info: &PictureInfo, x4: usize, y4: usize) -> Mv {
     let (xi, yi) = (x4 as i32, y4 as i32);
-    let left = info.mv_get(xi - 1, yi);
-    let top = info.mv_get(xi, yi - 1);
+    let cur_addr = (y4 / 4) * info.mb_cols + x4 / 4;
+    let left = info.mv_neighbor_list(0, xi - 1, yi, cur_addr);
+    let top = info.mv_neighbor_list(0, xi, yi - 1, cur_addr);
     let c = info
-        .mv_get(xi + 4, yi - 1)
-        .or_else(|| info.mv_get(xi - 1, yi - 1));
+        .mv_neighbor_list(0, xi + 4, yi - 1, cur_addr)
+        .or_else(|| info.mv_neighbor_list(0, xi - 1, yi - 1, cur_addr));
     if left.is_none() || top.is_none() {
         return Mv::ZERO;
     }
@@ -576,20 +726,24 @@ fn pskip_mv(info: &PictureInfo, x4: usize, y4: usize) -> Mv {
 }
 
 /// §8.4.1.3 的邻居选择：A（左）、B（上）、C（右上，不可用则退到左上 D）。
-pub(super) fn predict_partition_mv(
+///
+/// `shape`：0 = 普通（16×16 / 子分区），1 = 16×8 分区，2 = 8×16 分区。
+pub(super) fn predict_partition_mv_shape(
     info: &PictureInfo,
+    list: usize,
     x4: usize,
     y4: usize,
     w4: usize,
     ref_idx: i8,
-    mb_type: u8,
+    shape: u8,
 ) -> Mv {
     let (x4, y4) = (x4 as i32, y4 as i32);
-    let a = info.mv_get(x4 - 1, y4);
-    let b = info.mv_get(x4, y4 - 1);
+    let cur_addr = (y4 as usize / 4) * info.mb_cols + (x4 as usize / 4);
+    let a = info.mv_neighbor_list(list, x4 - 1, y4, cur_addr);
+    let b = info.mv_neighbor_list(list, x4, y4 - 1, cur_addr);
     let c = info
-        .mv_get(x4 + w4 as i32, y4 - 1)
-        .or_else(|| info.mv_get(x4 - 1, y4 - 1));
+        .mv_neighbor_list(list, x4 + w4 as i32, y4 - 1, cur_addr)
+        .or_else(|| info.mv_neighbor_list(list, x4 - 1, y4 - 1, cur_addr));
 
     // §8.4.1.3.2：16×8 / 8×16 的分区预测不是直接取中位数，而是先看
     // 方向邻居：16×8 上块看正上方、下块看正左方；8×16 左块看正左方、
@@ -598,7 +752,7 @@ pub(super) fn predict_partition_mv(
     let match_mv = |m: Option<MvInfo>| -> Option<Mv> {
         m.filter(|v| v.ref_idx == ref_idx).map(|v| v.mv)
     };
-    if mb_type == 2 {
+    if shape == 2 {
         if x4 % 4 == 0 {
             if let Some(mv) = match_mv(a) {
                 return mv;
@@ -606,16 +760,205 @@ pub(super) fn predict_partition_mv(
         } else if let Some(mv) = match_mv(c) {
             return mv;
         }
-    } else if mb_type == 1 {
+    } else if shape == 1 {
         if y4 % 4 == 0 {
             if let Some(mv) = match_mv(b) {
                 return mv;
             }
-        } else if let Some(mv) = match_mv(info.mv_get(x4 - 1, y4)) {
+        } else if let Some(mv) = match_mv(info.mv_neighbor_list(list, x4 - 1, y4, cur_addr)) {
             return mv;
         }
     }
     inter::predict_mv(ref_idx, a, b, c)
+}
+
+/// P 切片的版本（只走 L0；`mb_type` 1/2 就是 16×8 / 8×16）。
+pub(super) fn predict_partition_mv(
+    info: &PictureInfo,
+    x4: usize,
+    y4: usize,
+    w4: usize,
+    ref_idx: i8,
+    mb_type: u8,
+) -> Mv {
+    let shape = if mb_type == 1 || mb_type == 2 { mb_type } else { 0 };
+    predict_partition_mv_shape(info, 0, x4, y4, w4, ref_idx, shape)
+}
+
+/// B 切片 direct 模式用的 MB 级基准（由邻近的 A/B/C 三个 4×4 块推出）。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BDirectBase {
+    pub ref0: i8,
+    pub mv0: Mv,
+    pub ref1: i8,
+    pub mv1: Mv,
+}
+
+/// §8.4.1.2.2 空间 direct：取 A/B/C 三个邻居各自列表的**最小非负参考索引**，
+/// 再按参考索引匹配个数预测该列表的 MV。两个列表都没有可用邻居 ⇒ 都用 ref 0 + 零 MV。
+///
+/// ⚠️ 只实现 `direct_spatial_mv_pred_flag == 1`（x264 默认 `direct=spatial`）。
+/// 时间 direct 需要缩放同位帧 MV，等真碰到 `direct=temporal` 的流再补。
+pub(super) fn b_direct_base(info: &PictureInfo, addr: usize) -> BDirectBase {
+    let mbx = addr % info.mb_cols;
+    let mby = addr / info.mb_cols;
+    let (x4, y4) = ((mbx * 4) as i32, (mby * 4) as i32);
+    let mut out = BDirectBase {
+        ref0: -1,
+        mv0: Mv::ZERO,
+        ref1: -1,
+        mv1: Mv::ZERO,
+    };
+    for list in 0..2usize {
+        let a = info.mv_neighbor_list(list, x4 - 1, y4, addr);
+        let b = info.mv_neighbor_list(list, x4, y4 - 1, addr);
+        let c = info
+            .mv_neighbor_list(list, x4 + 4, y4 - 1, addr)
+            .or_else(|| info.mv_neighbor_list(list, x4 - 1, y4 - 1, addr));
+        let min_ref = [a, b, c]
+            .iter()
+            .filter_map(|m| m.map(|v| v.ref_idx).filter(|&r| r >= 0))
+            .min()
+            .unwrap_or(-1);
+        let (mv, r) = if min_ref >= 0 {
+            (inter::predict_mv(min_ref, a, b, c), min_ref)
+        } else {
+            (Mv::ZERO, -1)
+        };
+        if list == 0 {
+            out.ref0 = r;
+            out.mv0 = mv;
+        } else {
+            out.ref1 = r;
+            out.mv1 = mv;
+        }
+    }
+    if out.ref0 < 0 && out.ref1 < 0 {
+        out.ref0 = 0;
+        out.ref1 = 0;
+        out.mv0 = Mv::ZERO;
+        out.mv1 = Mv::ZERO;
+    }
+    out
+}
+
+/// direct 的 `colZeroFlag`：同位帧对应块非帧内、且其 L0 参考索引为 0、MV 两个分量
+/// 绝对值都 ≤ 1（1/4 样本）。若同位块 L0 未用而 L1 ref=0 同条件，也按 FFmpeg
+/// 对 x264 流的兼容口径视为 true。
+pub(super) fn b_col_zero(ctx_col: Option<&MotionSnapshot>, addr: usize, bx4: usize, by4: usize) -> bool {
+    let Some(snap) = ctx_col else { return false };
+    let mb_cols = snap.mb_cols;
+    if *snap.mb_intra.get(addr).unwrap_or(&false) {
+        return false;
+    }
+    let mbx = addr % mb_cols;
+    let mby = addr / mb_cols;
+    let x4 = (mbx * 4 + bx4) as i32;
+    let y4 = (mby * 4 + by4) as i32;
+    let small = |m: MvInfo| m.mv.x.abs() <= 1 && m.mv.y.abs() <= 1;
+    let m0 = snap.get(0, x4, y4).unwrap_or_default();
+    if m0.ref_idx == 0 && small(m0) {
+        return true;
+    }
+    if m0.ref_idx < 0 {
+        let m1 = snap.get(1, x4, y4).unwrap_or_default();
+        return m1.ref_idx == 0 && small(m1);
+    }
+    false
+}
+
+/// 把 direct 基准（含 colZero 归零规则）写进 `info` 的 4×4 MV 网格的一个矩形区域。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn b_direct_fill_rect(
+    info: &mut PictureInfo,
+    addr: usize,
+    bx4: usize,
+    by4: usize,
+    w4: usize,
+    h4: usize,
+    base: BDirectBase,
+    col_zero: bool,
+) {
+    let mbx = addr % info.mb_cols;
+    let mby = addr / info.mb_cols;
+    let (x4, y4) = (mbx * 4 + bx4, mby * 4 + by4);
+    let m0 = if col_zero && base.ref0 == 0 { Mv::ZERO } else { base.mv0 };
+    let m1 = if col_zero && base.ref1 == 0 { Mv::ZERO } else { base.mv1 };
+    let s0 = if base.ref0 >= 0 { MvInfo { mv: m0, ref_idx: base.ref0 } } else { MvInfo::default() };
+    let s1 = if base.ref1 >= 0 { MvInfo { mv: m1, ref_idx: base.ref1 } } else { MvInfo::default() };
+    for dy in 0..h4 {
+        for dx in 0..w4 {
+            info.mv_set_list(0, x4 + dx, y4 + dy, s0);
+            info.mv_set_list(1, x4 + dx, y4 + dy, s1);
+            info.direct_set(x4 + dx, y4 + dy, true);
+        }
+    }
+}
+
+/// 把 `info` 里当前宏块的 4×4 网格抄成 [`InterMb`]（重建与去块读它）。
+pub(super) fn inter_from_grid(info: &PictureInfo, addr: usize, parts: u8) -> InterMb {
+    let mut inter = InterMb { parts, ..InterMb::default() };
+    let mbx = addr % info.mb_cols;
+    let mby = addr / info.mb_cols;
+    for dy in 0..4 {
+        for dx in 0..4 {
+            let (x4, y4) = ((mbx * 4 + dx) as i32, (mby * 4 + dy) as i32);
+            inter.mv[dy][dx] = info.mv_get_list(0, x4, y4).unwrap_or_default();
+            inter.mv_l1[dy][dx] = info.mv_get_list(1, x4, y4).unwrap_or_default();
+        }
+    }
+    inter
+}
+
+/// 整个宏块填 `B_Direct_16x16` 的预测（只写 4×4 网格，不写 `MbInfo`；显式
+/// `B_Direct` 宏块后面还要读 cbp / 残差，skip 则由 [`b_direct_macroblock`] 收尾）。
+pub(super) fn b_direct_fill_mb(
+    info: &mut PictureInfo,
+    addr: usize,
+    col: Option<&MotionSnapshot>,
+) -> InterMb {
+    let base = b_direct_base(info, addr);
+    let cz = b_col_zero(col, addr, 0, 0);
+    b_direct_fill_rect(info, addr, 0, 0, 4, 4, base, cz);
+    inter_from_grid(info, addr, 1)
+}
+
+/// 整个宏块都用 `B_Direct_16x16`（B 切片的 skip）。
+pub(super) fn b_direct_macroblock(
+    info: &mut PictureInfo,
+    addr: usize,
+    qp_y: i32,
+    col: Option<&MotionSnapshot>,
+    skipped: bool,
+) {
+    let inter = b_direct_fill_mb(info, addr, col);
+    let mb = MbInfo {
+        mb_type: 0,
+        inter: Some(inter),
+        qp_y,
+        skipped,
+        ..MbInfo::default()
+    };
+    let (slot, _) = info.mb_at(addr);
+    *slot = mb;
+}
+
+/// CAVLC 的 `ref_idx`（§7.3.5.1 / 9.1.1）：`num_ref_idx_active == 2` 用的是
+/// 截短的 1 bit（0→1、1→0，FFmpeg 写作 `get_bits1() ^ 1`），不是 Exp-Golomb。
+fn cavlc_ref_idx(c: &mut Cavlc<'_>, nref: u32) -> Result<i8> {
+    if nref <= 1 {
+        Ok(0)
+    } else if nref == 2 {
+        Ok((c.u(1)? ^ 1) as i8)
+    } else {
+        let v = c.ue()?;
+        if v >= nref {
+            return Err(MediaError::Bitstream(format!(
+                "ref_idx = {v} 越界（只有 {nref} 个参考帧）"
+            )));
+        }
+        Ok(v as i8)
+    }
 }
 
 /// P 切片的宏块层（表 7-13）；返回这个宏块之后的 `QPY`。
@@ -636,38 +979,46 @@ fn macroblock_layer_p(
     let (mbx, mby) = (addr % info.mb_cols, addr / info.mb_cols);
 
     // ── 分区表 ────────────────────────────────────────────────────────────
-    // `(x, y, w, h)`（宏块内像素）。`P_8x8` 要先读四个 `sub_mb_type` 再展开。
-    let mut parts: Vec<(usize, usize, usize, usize)> = Vec::new();
+    // `(x, y, w, h, ref_slot)`（宏块内像素）。`P_8x8` 要先读四个 `sub_mb_type` 再展开，
+    // ref_idx 按 **8×8 子宏块** 读一次（四个子分区共用），不是按子分区逐个读。
+    let mut parts: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+    let is_p8x8 = mb_type == 3 || mb_type == 4;
+    // P_8x8 只有在四个 sub_mb_type 全是 8×8（st == 0）时才允许 8×8 变换；
+    // 其它 P 宏块（16×16 / 16×8 / 8×16）都允许（只要 PPS 开了 8×8 模式）。
+    // 非 P_8x8 恒允许；P_8x8 在下面读到任意非 8×8 子类型时置 false。
+    let mut allow_t8 = true;
     match mb_type {
-        0 => parts.push((0, 0, 16, 16)),
+        0 => parts.push((0, 0, 16, 16, 0)),
         1 => {
-            parts.push((0, 0, 16, 8));
-            parts.push((0, 8, 16, 8));
+            parts.push((0, 0, 16, 8, 0));
+            parts.push((0, 8, 16, 8, 1));
         }
         2 => {
-            parts.push((0, 0, 8, 16));
-            parts.push((8, 0, 8, 16));
+            parts.push((0, 0, 8, 16, 0));
+            parts.push((8, 0, 8, 16, 1));
         }
         _ => {
-            // 3 = P_8x8、4 = P_8x8ref0（后者 ref_idx 恒为 0，不读）
             for q in 0..4usize {
                 let st = c.ue()?;
+                if st != 0 {
+                    allow_t8 = false;
+                }
                 let (qx, qy) = ((q % 2) * 8, (q / 2) * 8);
                 match st {
-                    0 => parts.push((qx, qy, 8, 8)),
+                    0 => parts.push((qx, qy, 8, 8, q)),
                     // 表 7-14：sub_mb_type 1 = 两个 8×4 上下叠（**不是** 8 宽 16 高）
                     1 => {
-                        parts.push((qx, qy, 8, 4));
-                        parts.push((qx, qy + 4, 8, 4));
+                        parts.push((qx, qy, 8, 4, q));
+                        parts.push((qx, qy + 4, 8, 4, q));
                     }
                     // 2 = 两个 4×8 左右并排
                     2 => {
-                        parts.push((qx, qy, 4, 8));
-                        parts.push((qx + 4, qy, 4, 8));
+                        parts.push((qx, qy, 4, 8, q));
+                        parts.push((qx + 4, qy, 4, 8, q));
                     }
                     3 => {
                         for k in 0..4 {
-                            parts.push((qx + (k % 2) * 4, qy + (k / 2) * 4, 4, 4));
+                            parts.push((qx + (k % 2) * 4, qy + (k / 2) * 4, 4, 4, q));
                         }
                     }
                     other => {
@@ -681,25 +1032,35 @@ fn macroblock_layer_p(
     }
 
     // ── ref_idx 与 mvd ────────────────────────────────────────────────────
+    // 顺序按 §7.3.5.1：先把所有 ref_idx 读完（P_8x8 / P_8x8ref0 是四个 8×8
+    // 各一个，其它按分区），再逐个分区读 mvd（se, se）。
     let nref = header.num_ref_idx_l0_active;
+    let ref_slots = if is_p8x8 { 4 } else { parts.len() };
+    let mut refs = vec![0i8; ref_slots];
+    if nref > 1 && mb_type != 4 {
+        for slot in 0..ref_slots {
+            refs[slot] = cavlc_ref_idx(c, nref)?;
+        }
+    }
+    // 先把 ref 铺到 4×4 网格（MV=0），后面同一宏块内/相邻分区的 MVP 才能看到正确的 ref
+    for &(px, py, pw, ph, slot) in &parts {
+        let (x4, y4) = (mbx * 4 + px / 4, mby * 4 + py / 4);
+        let placeholder = MvInfo { mv: Mv::ZERO, ref_idx: refs[slot] };
+        for dy in 0..ph / 4 {
+            for dx in 0..pw / 4 {
+                info.mv_set(x4 + dx, y4 + dy, placeholder);
+            }
+        }
+    }
     let mut inter = InterMb {
         parts: parts.len() as u8,
         ..InterMb::default()
     };
-    for &(px, py, pw, ph) in &parts {
-        let ref_idx: i8 = if mb_type != 4 && nref > 1 {
-            c.ue()? as i8
-        } else {
-            0
-        };
-        if ref_idx as u32 >= nref {
-            return Err(MediaError::Bitstream(format!(
-                "ref_idx_l0 = {ref_idx} 越界（只有 {nref} 个参考帧）"
-            )));
-        }
-        let mvd = Mv::new(c.se()?, c.se()?);
+    for &(px, py, pw, ph, slot) in &parts {
+        let ref_idx = refs[slot];
         let (x4, y4) = (mbx * 4 + px / 4, mby * 4 + py / 4);
         let mvp = predict_partition_mv(info, x4, y4, pw / 4, ref_idx, mb_type as u8);
+        let mvd = Mv::new(c.se()?, c.se()?);
         let mv = Mv::new(mvp.x + mvd.x, mvp.y + mvd.y);
         if trace_mvp() {
             let a = info.mv_get(x4 as i32 - 1, y4 as i32).map(|m| m.mv);
@@ -713,11 +1074,11 @@ fn macroblock_layer_p(
                 info.pic_index
             );
         }
-        let slot = MvInfo { mv, ref_idx };
+        let s = MvInfo { mv, ref_idx };
         for dy in 0..ph / 4 {
             for dx in 0..pw / 4 {
-                info.mv_set(x4 + dx, y4 + dy, slot);
-                inter.mv[py / 4 + dy][px / 4 + dx] = slot;
+                info.mv_set(x4 + dx, y4 + dy, s);
+                inter.mv[py / 4 + dy][px / 4 + dx] = s;
             }
         }
     }
@@ -738,6 +1099,11 @@ fn macroblock_layer_p(
     let cbp = CODED_BLOCK_PATTERN_INTER[code_num];
     mb.cbp_luma = (cbp % 16) as u32;
     mb.cbp_chroma = (cbp / 16) as u32;
+    // §7.3.5.1：CBP 之后、mb_qp_delta 之前读 transform_size_8x8_flag
+    // （CAVLC 只读这一位；残差仍按 4×4 读，重建时才拼成 8×8）。
+    if pps.transform_8x8_mode_flag && mb.cbp_luma != 0 && allow_t8 {
+        mb.transform_8x8 = c.u(1)? == 1;
+    }
 
     let mut qp_y = qp_y;
     if mb.cbp_luma > 0 || mb.cbp_chroma > 0 {
@@ -752,10 +1118,11 @@ fn macroblock_layer_p(
     }
     if trace_mb() {
         eprintln!(
-            "MB {addr}: type={mb_type} 帧间 分区={} cbp=({:x},{}) qp={qp_y} mv={:?}",
+            "MB {addr}: type={mb_type} 帧间 分区={} cbp=({:x},{}) t8={} qp={qp_y} mv={:?}",
             mb.inter.as_ref().map(|i| i.parts).unwrap_or(0),
             mb.cbp_luma,
             mb.cbp_chroma,
+            mb.transform_8x8,
             mb.inter.as_ref().map(|i| i.mv[0][0].mv),
         );
     }
@@ -947,17 +1314,407 @@ fn macroblock_intra(
     }
     // 帧内宏块也要"占住" MV 网格：邻居读到这里要能区分"帧内"与"不可用" ——
     // 跳过宏块的推导里两者待遇完全不同（帧内按 0 参与，不可用直接整体归零）。
-    for dy in 0..4 {
-        for dx in 0..4 {
-            info.mv_set(x4_0 + dx, y4_0 + dy, MvInfo {
-                mv: Mv::ZERO,
-                ref_idx: -2,
-            });
-        }
-    }
+    info.mark_intra_motion(x4_0, y4_0);
     let (mb_slot, _) = info.mb_at(addr);
     *mb_slot = mb;
     Ok(qp_y)
+}
+
+
+/// B 切片 `mb_type`（表 7-14）里 `1..=21` 的 (分区形状, 两个分区的预测模式)：
+/// 模式 0 = L0、1 = L1、2 = Bi；形状 0 = 16×16、1 = 16×8、2 = 8×16。
+pub(super) fn b_mb_type_spec(raw: u32) -> Option<(u8, [u8; 2])> {
+    Some(match raw {
+        1 => (0, [0, 0]),
+        2 => (0, [1, 1]),
+        3 => (0, [2, 2]),
+        4 => (1, [0, 0]),
+        5 => (2, [0, 0]),
+        6 => (1, [1, 1]),
+        7 => (2, [1, 1]),
+        8 => (1, [0, 1]),
+        9 => (2, [0, 1]),
+        10 => (1, [1, 0]),
+        11 => (2, [1, 0]),
+        12 => (1, [0, 2]),
+        13 => (2, [0, 2]),
+        14 => (1, [1, 2]),
+        15 => (2, [1, 2]),
+        16 => (1, [2, 0]),
+        17 => (2, [2, 0]),
+        18 => (1, [2, 1]),
+        19 => (2, [2, 1]),
+        20 => (1, [2, 2]),
+        21 => (2, [2, 2]),
+        _ => return None,
+    })
+}
+
+/// B_8x8 的 `sub_mb_type`（表 7-17）：形状列表里每项是 `(dx, dy, w, h, 模式)`。
+/// `None` = `B_Direct_8x8`（不走显式 ref/mvd 语法）。
+pub(super) fn b_sub_mb_type_parts(st: u32) -> Option<Vec<(usize, usize, usize, usize, u8)>> {
+    Some(match st {
+        1 => vec![(0, 0, 8, 8, 0)],
+        2 => vec![(0, 0, 8, 8, 1)],
+        3 => vec![(0, 0, 8, 8, 2)],
+        4 => vec![(0, 0, 8, 4, 0), (0, 4, 8, 4, 0)],
+        5 => vec![(0, 0, 4, 8, 0), (4, 0, 4, 8, 0)],
+        6 => vec![(0, 0, 8, 4, 1), (0, 4, 8, 4, 1)],
+        7 => vec![(0, 0, 4, 8, 1), (4, 0, 4, 8, 1)],
+        8 => vec![(0, 0, 8, 4, 2), (0, 4, 8, 4, 2)],
+        9 => vec![(0, 0, 4, 8, 2), (4, 0, 4, 8, 2)],
+        10 => vec![(0, 0, 4, 4, 0), (4, 0, 4, 4, 0), (0, 4, 4, 4, 0), (4, 4, 4, 4, 0)],
+        11 => vec![(0, 0, 4, 4, 1), (4, 0, 4, 4, 1), (0, 4, 4, 4, 1), (4, 4, 4, 4, 1)],
+        12 => vec![(0, 0, 4, 4, 2), (4, 0, 4, 4, 2), (0, 4, 4, 4, 2), (4, 4, 4, 4, 2)],
+        _ => return None,
+    })
+}
+
+/// 把 B 的 `InterMb` 从 `info` 网格抄好，并检查 cbp / 残差、写回 `MbInfo`。
+#[allow(clippy::too_many_arguments)]
+fn finish_b_mb(
+    c: &mut Cavlc<'_>,
+    _header: &SliceHeader,
+    sps: &Sps,
+    pps: &Pps,
+    info: &mut PictureInfo,
+    addr: usize,
+    qp_y_in: i32,
+    mb_type_raw: u32,
+    inter: Option<InterMb>,
+    allow_t8: bool,
+) -> Result<i32> {
+    let mut mb = MbInfo {
+        mb_type: mb_type_raw,
+        inter,
+        qp_y: qp_y_in,
+        ..MbInfo::default()
+    };
+    let code_num = c.ue()? as usize;
+    if code_num >= 48 {
+        return Err(MediaError::Bitstream(format!(
+            "coded_block_pattern 的 codeNum = {code_num} 越界（0..47）"
+        )));
+    }
+    let cbp = CODED_BLOCK_PATTERN_INTER[code_num];
+    mb.cbp_luma = (cbp % 16) as u32;
+    mb.cbp_chroma = (cbp / 16) as u32;
+    if pps.transform_8x8_mode_flag && mb.cbp_luma != 0 && allow_t8 {
+        mb.transform_8x8 = c.u(1)? == 1;
+    }
+    let mut qp_y = qp_y_in;
+    if mb.cbp_luma > 0 || mb.cbp_chroma > 0 {
+        qp_y += c.se()?;
+        if !(0..=51).contains(&qp_y) {
+            return Err(MediaError::Bitstream(format!(
+                "这个宏块的 QPY = {qp_y} 越界（0..51）—— 多半是语法错位"
+            )));
+        }
+        mb.qp_y = qp_y;
+        residual(c, sps, pps, info, addr, &mb)?;
+    }
+    if trace_mb() {
+        eprintln!(
+            "MB {addr}: type={mb_type_raw} B帧间 分区={} cbp=({:x},{}) t8={} qp={qp_y}",
+            mb.inter.as_ref().map(|i| i.parts).unwrap_or(0),
+            mb.cbp_luma,
+            mb.cbp_chroma,
+            mb.transform_8x8,
+        );
+    }
+    let (slot_mb, _) = info.mb_at(addr);
+    *slot_mb = mb;
+    Ok(qp_y)
+}
+
+/// B 切片的宏块层（表 7-14，CAVLC）。
+#[allow(clippy::too_many_arguments)]
+fn macroblock_layer_b(
+    c: &mut Cavlc<'_>,
+    header: &SliceHeader,
+    sps: &Sps,
+    pps: &Pps,
+    info: &mut PictureInfo,
+    addr: usize,
+    qp_y: i32,
+    col: Option<&MotionSnapshot>,
+) -> Result<i32> {
+    let raw = c.ue()?;
+    if raw >= 23 {
+        return macroblock_intra(c, sps, pps, info, addr, qp_y, raw - 23);
+    }
+    let (mbx, mby) = (addr % info.mb_cols, addr / info.mb_cols);
+    let n0 = header.num_ref_idx_l0_active;
+    let n1 = header.num_ref_idx_l1_active;
+
+    // B_Direct_16x16（显式，非 skip）
+    if raw == 0 {
+        let inter = b_direct_fill_mb(info, addr, col);
+        let t8_ok = sps.direct_8x8_inference_flag;
+        return finish_b_mb(c, header, sps, pps, info, addr, qp_y, raw, Some(inter), t8_ok);
+    }
+
+    if raw <= 21 {
+        let (shape, modes) = b_mb_type_spec(raw).ok_or_else(|| {
+            MediaError::Bitstream(format!("B mb_type = {raw} 不在表 7-14 里"))
+        })?;
+        let parts_xy: [(usize, usize, usize, usize); 2] = if shape == 0 {
+            [(0, 0, 4, 4), (0, 0, 0, 0)]
+        } else if shape == 1 {
+            [(0, 0, 4, 2), (0, 2, 4, 2)]
+        } else {
+            [(0, 0, 2, 4), (2, 0, 2, 4)]
+        };
+        let nparts = if shape == 0 { 1 } else { 2 };
+        let mut parts = Vec::new();
+        for i in 0..nparts {
+            let m = modes[i];
+            parts.push((parts_xy[i].0, parts_xy[i].1, parts_xy[i].2, parts_xy[i].3, m));
+        }
+        let uses = |m: u8, list: usize| if list == 0 { m != 1 } else { m != 0 };
+        // ref_idx：先整个 L0，再整个 L1（§7.3.5.1）
+        let mut refs0 = vec![0i8; nparts];
+        let mut refs1 = vec![0i8; nparts];
+        for list in 0..2usize {
+            let nref = if list == 0 { n0 } else { n1 };
+            let refs = if list == 0 { &mut refs0 } else { &mut refs1 };
+            for i in 0..nparts {
+                if !uses(parts[i].4, list) {
+                    continue;
+                }
+                let r: i8 = if nref > 1 {
+                    let v = cavlc_ref_idx(c, nref)?;
+                    if v as u32 >= nref {
+                        return Err(MediaError::Bitstream(format!(
+                            "B 切片的 ref_idx_l{list} = {v} 越界（只有 {nref} 个参考帧）"
+                        )));
+                    }
+                    v
+                } else {
+                    0
+                };
+                refs[i] = r;
+                // 先铺 ref 占位（MV=0），后面 MVD 循环按分区顺序覆盖
+                let (px, py, pw, ph, _) = parts[i];
+                let (x4, y4) = (mbx * 4 + px, mby * 4 + py);
+                for dy in 0..ph {
+                    for dx in 0..pw {
+                        info.mv_set_list(list, x4 + dx, y4 + dy, MvInfo { mv: Mv::ZERO, ref_idx: r });
+                    }
+                }
+            }
+        }
+        // mvd：先 L0 所有分区，再 L1 所有分区
+        for list in 0..2usize {
+            for i in 0..nparts {
+                if !uses(parts[i].4, list) {
+                    continue;
+                }
+                let (px, py, pw, ph, _) = parts[i];
+                let (x4, y4) = (mbx * 4 + px, mby * 4 + py);
+                let ref_idx = if list == 0 { refs0[i] } else { refs1[i] };
+                let mvp = predict_partition_mv_shape(info, list, x4, y4, pw, ref_idx, shape);
+                let mvd = Mv::new(c.se()?, c.se()?);
+                let mv = Mv::new(mvp.x + mvd.x, mvp.y + mvd.y);
+                let slot = MvInfo { mv, ref_idx };
+                for dy in 0..ph {
+                    for dx in 0..pw {
+                        info.mv_set_list(list, x4 + dx, y4 + dy, slot);
+                    }
+                }
+            }
+        }
+        let inter = inter_from_grid(info, addr, nparts as u8);
+        return finish_b_mb(c, header, sps, pps, info, addr, qp_y, raw, Some(inter), true);
+    }
+
+    // raw == 22: B_8x8
+    if raw != 22 {
+        return Err(MediaError::Bitstream(format!("B mb_type = {raw} 不在表 7-14 里")));
+    }
+    let mut subs: Vec<Option<Vec<(usize, usize, usize, usize, u8)>>> = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let st = c.ue()?;
+        if st == 0 {
+            subs.push(None);
+        } else {
+            let p = b_sub_mb_type_parts(st).ok_or_else(|| {
+                MediaError::Bitstream(format!("B 的 sub_mb_type = {st} 不在表 7-17 里"))
+            })?;
+            subs.push(Some(p));
+        }
+    }
+    let any_direct = subs.iter().any(|s| s.is_none());
+    let mut allow_t8 = true;
+    if any_direct {
+        // direct 子块的基准用宏块外面的邻居，必须在任何本宏块写入之前算好
+        let base = b_direct_base(info, addr);
+        for q in 0..4usize {
+            if subs[q].is_none() {
+                let (qx, qy) = ((q % 2) * 8, (q / 2) * 8);
+                if sps.direct_8x8_inference_flag {
+                    let cz = b_col_zero(col, addr, qx / 4, qy / 4);
+                    b_direct_fill_rect(info, addr, qx / 4, qy / 4, 2, 2, base, cz);
+                } else {
+                    allow_t8 = false;
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let cz = b_col_zero(col, addr, qx / 4 + dx, qy / 4 + dy);
+                            b_direct_fill_rect(info, addr, qx / 4 + dx, qy / 4 + dy, 1, 1, base, cz);
+                        }
+                    }
+                }
+            }
+        }
+    } else if !sps.direct_8x8_inference_flag {
+        // 没有 direct 子块时 direct_8x8_inference 不影响 t8
+    }
+    // 判断是否四个子宏块都是 8×8 形状（决定能不能读 transform_size_8x8_flag）
+    for q in 0..4usize {
+        match &subs[q] {
+            None => {}
+            Some(parts) => {
+                if parts.len() != 1 || parts[0].2 != 8 || parts[0].3 != 8 {
+                    allow_t8 = false;
+                }
+            }
+        }
+    }
+
+    // ref_idx 与占位：先 L0 四个子宏块，再 L1 四个子宏块
+    let mut refs0 = [0i8; 4];
+    let mut refs1 = [0i8; 4];
+    for list in 0..2usize {
+        let nref = if list == 0 { n0 } else { n1 };
+        let refs = if list == 0 { &mut refs0 } else { &mut refs1 };
+        for q in 0..4usize {
+            let Some(parts) = &subs[q] else { continue }; // direct 子块跳过
+            let uses_list = parts.iter().any(|p| if list == 0 { p.4 != 1 } else { p.4 != 0 });
+            if !uses_list {
+                continue;
+            }
+            let r: i8 = if nref > 1 {
+                let v = cavlc_ref_idx(c, nref)?;
+                if v as u32 >= nref {
+                    return Err(MediaError::Bitstream(format!(
+                        "B_8x8 的 ref_idx_l{list} = {v} 越界（只有 {nref} 个参考帧）"
+                    )));
+                }
+                v
+            } else {
+                0
+            };
+            refs[q] = r;
+            let (qx, qy) = ((q % 2) * 8, (q / 2) * 8);
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    info.mv_set_list(list, mbx * 4 + qx / 4 + dx, mby * 4 + qy / 4 + dy,
+                        MvInfo { mv: Mv::ZERO, ref_idx: r });
+                }
+            }
+        }
+    }
+    // mvd：先 L0 所有子分区，再 L1 所有子分区
+    for list in 0..2usize {
+        for q in 0..4usize {
+            let Some(parts) = &subs[q] else { continue };
+            let uses_list = parts.iter().any(|p| if list == 0 { p.4 != 1 } else { p.4 != 0 });
+            if !uses_list {
+                continue;
+            }
+            let ref_idx = if list == 0 { refs0[q] } else { refs1[q] };
+            let (qx, qy) = ((q % 2) * 8, (q / 2) * 8);
+            for &(dx, dy, pw, ph, m) in parts {
+                if !(if list == 0 { m != 1 } else { m != 0 }) {
+                    continue;
+                }
+                let (px, py) = (qx + dx, qy + dy);
+                let (x4, y4) = (mbx * 4 + px / 4, mby * 4 + py / 4);
+                let mvp = predict_partition_mv_shape(info, list, x4, y4, pw / 4, ref_idx, 0);
+                let mvd = Mv::new(c.se()?, c.se()?);
+                let mv = Mv::new(mvp.x + mvd.x, mvp.y + mvd.y);
+                let slot = MvInfo { mv, ref_idx };
+                for yy in 0..ph / 4 {
+                    for xx in 0..pw / 4 {
+                        info.mv_set_list(list, x4 + xx, y4 + yy, slot);
+                    }
+                }
+            }
+        }
+    }
+    let inter = inter_from_grid(info, addr, 4);
+    finish_b_mb(c, header, sps, pps, info, addr, qp_y, raw, Some(inter), allow_t8)
+}
+
+/// 解一条 **B 切片**的数据部分（CAVLC）。
+pub fn decode_b_slice(
+    header: &SliceHeader,
+    sps: &Sps,
+    pps: &Pps,
+    raw: &[u8],
+    info: &mut PictureInfo,
+    col: Option<&MotionSnapshot>,
+) -> Result<()> {
+    if !header.is_b() {
+        return Err(MediaError::Unsupported(format!(
+            "decode_b_slice 只接 B 切片（这条是 slice_type = {}）",
+            header.slice_type
+        )));
+    }
+    let mut c = Cavlc::new(raw, header.slice_data_bit_offset)?;
+    let total_mb = info.mb_cols * info.mb_rows;
+    let mut addr = header.first_mb_in_slice as usize;
+    if addr >= total_mb {
+        return Err(MediaError::Bitstream(format!(
+            "first_mb_in_slice = {} 超过了这张图的宏块数 {total_mb}",
+            header.first_mb_in_slice
+        )));
+    }
+    let mut qp_y = 26 + pps.pic_init_qp_minus26 + header.slice_qp_delta;
+    if trace_mb() {
+        eprintln!("B 切片起点 first_mb={} 共 {total_mb} 个宏块", header.first_mb_in_slice);
+    }
+    loop {
+        if addr >= total_mb {
+            break;
+        }
+        let skip_run = c.ue()? as usize;
+        if trace_mb() {
+            eprintln!("  mb_skip_run={skip_run} @addr={addr} 位={}", c.position_bits());
+        }
+        for _ in 0..skip_run {
+            if addr >= total_mb {
+                return Err(MediaError::Bitstream(format!(
+                    "mb_skip_run 越过了图末尾（addr = {addr}，图里只有 {total_mb} 个宏块）"
+                )));
+            }
+            b_direct_macroblock(info, addr, qp_y, col, true);
+            info.decoded[addr] = true;
+            addr += 1;
+        }
+        if !c.more_rbsp_data() {
+            break;
+        }
+        if addr >= total_mb {
+            return Err(MediaError::Bitstream(format!(
+                "宏块还没解完就到了图末尾（已解 {addr} 个，图里只有 {total_mb} 个）—— 多半是语法错位"
+            )));
+        }
+        qp_y = macroblock_layer_b(&mut c, header, sps, pps, info, addr, qp_y, col)
+            .map_err(|e| MediaError::Bitstream(format!("B 切片(MB {addr}): {e}")))?;
+        info.decoded[addr] = true;
+        addr += 1;
+    }
+    if trace_mb() {
+        eprintln!(
+            "B 切片解完：first_mb={} 到 addr={addr}（图共 {total_mb} 个宏块），位位置 {}",
+            header.first_mb_in_slice,
+            c.position_bits()
+        );
+    }
+    c.check_rbsp_trailing()
+        .map_err(|e| MediaError::Bitstream(format!("B 切片（first_mb={}）：{e}", header.first_mb_in_slice)))?;
+    Ok(())
 }
 
 /// §7.3.5.3 `residual(0, 15)`。
@@ -1243,7 +2000,11 @@ mod tests {
                 &sps,
                 &pps,
                 &no_refs,
+                &no_refs,
                 &header,
+                &[],
+                &[],
+                0,
             )?;
             // §8.7：去块在整图重建之后做，参考帧也是**含去块**的
             crate::video::h264::deblock::deblock_picture(&mut frame, &mut info, &pps, &header)?;

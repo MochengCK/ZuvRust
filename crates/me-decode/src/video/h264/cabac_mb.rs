@@ -60,7 +60,7 @@ const LAST_BASE: [usize; 6] = [166, 181, 195, 210, 213, 417];
 /// 表 9-43：`coeff_abs_level_minus1` 的 `ctxIdxOffset`。
 const ABS_BASE: [usize; 6] = [227, 237, 247, 257, 266, 426];
 /// 表 9-43：`coded_block_flag` 的 `ctxIdxOffset`。
-const CBF_BASE: [usize; 6] = [85, 89, 93, 97, 101, 460];
+const CBF_BASE: [usize; 6] = [85, 89, 93, 97, 101, 1012];
 
 /// §9.3.3.1.1.10：节点上下文 → 第一层（`level == 1`）用哪个上下文。
 const LEVEL1_CTX: [usize; 8] = [1, 2, 3, 4, 0, 0, 0, 0];
@@ -214,10 +214,15 @@ fn decode_block(
         levels: [0; 64],
         nnz: 0,
     };
-    // coded_block_flag
-    let cbf = CBF_BASE[cat] + nza as usize + 2 * nzb as usize;
-    if s.bin(cbf) == 0 {
-        return Ok(out);
+    // coded_block_flag：
+    // ⚠️ `cat == CAT_LUMA8`（4:2:0 的 8×8 亮度块）**不读这个 bin**！
+    // CBP 的亮度位已经说明该 8×8 块有系数，规范/FFmpeg 都直接进入显著系数图；
+    // 多读一位会让 CABAC 从这里整段错位（表现是帧内 8×8 整帧全花）。
+    if cat != CAT_LUMA8 {
+        let cbf = CBF_BASE[cat] + nza as usize + 2 * nzb as usize;
+        if s.bin(cbf) == 0 {
+            return Ok(out);
+        }
     }
 
     // ── 显著系数图：正着扫 ────────────────────────────────────────────────
@@ -545,13 +550,14 @@ fn read_i16_mb_type(
     info: &PictureInfo,
     addr: usize,
     intra_slice: bool,
+    base: usize,
 ) -> u32 {
     if intra_slice {
         let ctx = 3 + i16_neighbour_ctx(info, addr, true);
         if s.bin(ctx) == 0 {
             return 0; // I_NxN
         }
-    } else if s.bin(17) == 0 {
+    } else if s.bin(base) == 0 {
         return 0; // P/B 切片里的 I_NxN
     }
     if s.c.terminate() {
@@ -567,12 +573,12 @@ fn read_i16_mb_type(
         t += 2 * s.bin(9);
         t += s.bin(10);
     } else {
-        t += 12 * s.bin(18);
-        if s.bin(19) == 1 {
-            t += 4 + 4 * s.bin(19);
+        t += 12 * s.bin(base + 1);
+        if s.bin(base + 2) == 1 {
+            t += 4 + 4 * s.bin(base + 2);
         }
-        t += 2 * s.bin(20);
-        t += s.bin(20);
+        t += 2 * s.bin(base + 3);
+        t += s.bin(base + 3);
     }
     t
 }
@@ -613,14 +619,7 @@ fn intra_body(
                 info.tc.chroma_put(1, mbx * 2 + dx, mby * 2 + dy, 16);
             }
         }
-        for dy in 0..4 {
-            for dx in 0..4 {
-                info.mv_set(x4_0 + dx, y4_0 + dy, MvInfo {
-                    mv: Mv::ZERO,
-                    ref_idx: -2,
-                });
-            }
-        }
+        info.mark_intra_motion(x4_0, y4_0);
         let (slot_mb, slot_c) = info.mb_at(addr);
         *slot_mb = mb;
         *slot_c = coeffs;
@@ -719,40 +718,41 @@ fn intra_body(
             mb.qp_y
         );
     }
-    for dy in 0..4 {
-        for dx in 0..4 {
-            info.mv_set(x4_0 + dx, y4_0 + dy, MvInfo {
-                mv: Mv::ZERO,
-                ref_idx: -2,
-            });
-        }
-    }
+    info.mark_intra_motion(x4_0, y4_0);
     let (slot_mb, _) = info.mb_at(addr);
     *slot_mb = mb;
     Ok(s.qp_y)
 }
 
-/// `ref_idx_l0`（§9.3.3.1.1.6）：`ctxIdxOffset = 54`。
+/// `ref_idx_l0/l1`（§9.3.3.1.1.6）：`ctxIdxOffset = 54`，两个列表共用。
+/// B 切片里 direct 邻居不算 `ref > 0` 的条件项（FFmpeg `direct_cache` 判断）。
 fn ref_idx_cabac(
     s: &mut SliceCabac<'_>,
     info: &PictureInfo,
+    list: usize,
     x4: i32,
     y4: i32,
     nref: u32,
+    is_b: bool,
 ) -> Result<i8> {
-    let a = info
-        .mv_get(x4 - 1, y4)
-        .is_some_and(|m| m.ref_idx > 0) as usize;
-    let b = info
-        .mv_get(x4, y4 - 1)
-        .is_some_and(|m| m.ref_idx > 0) as usize;
+    let cond = |m: Option<MvInfo>, direct: bool| {
+        m.is_some_and(|v| v.ref_idx > 0) && !(is_b && direct)
+    };
+    let a = cond(
+        info.mv_get_list(list, x4 - 1, y4),
+        info.direct_get(x4 - 1, y4),
+    ) as usize;
+    let b = cond(
+        info.mv_get_list(list, x4, y4 - 1),
+        info.direct_get(x4, y4 - 1),
+    ) as usize;
     let mut ctx = a + 2 * b;
     let mut r = 0i8;
     while s.bin(54 + ctx) == 1 {
         r += 1;
         if r as u32 >= nref {
             return Err(MediaError::Bitstream(format!(
-                "CABAC 的 ref_idx_l0 = {r} 越界（只有 {nref} 个参考帧）"
+                "CABAC 的 ref_idx_l{list} = {r} 越界（只有 {nref} 个参考帧）"
             )));
         }
         ctx = (ctx >> 2) + 4;
@@ -816,7 +816,7 @@ fn p_mb(
 
     // 14 / 15 / 16 / 17 = mb_type 在 P 切片的 ctxIdxOffset 段
     if s.flag(14) {
-        let t = read_i16_mb_type(s, info, addr, false);
+        let t = read_i16_mb_type(s, info, addr, false, 17);
         return intra_body(s, sps, pps, info, addr, t);
     }
     let mb_type = if !s.flag(15) {
@@ -900,7 +900,7 @@ fn p_mb(
         };
         let (x4, y4) = ((mbx * 4 + px / 4) as i32, (mby * 4 + py / 4) as i32);
         let r = if nref > 1 {
-            ref_idx_cabac(s, info, x4, y4, nref)?
+            ref_idx_cabac(s, info, 0, x4, y4, nref, false)?
         } else {
             0
         };
@@ -953,10 +953,13 @@ fn p_mb(
     mb.cbp_luma = cbp_luma_cabac(s, info, addr);
     mb.cbp_chroma = cbp_chroma_cabac(s, info, addr);
 
-    // 8×8 变换标志只在"整宏块都是 8×8 分区且 cbp_luma 非零"时出现
-    if pps.transform_8x8_mode_flag && mb.cbp_luma != 0 && mb_type == 3 && parts.len() == 4 {
-        let all8x8 = parts.iter().all(|&(_, _, w, h, _)| w == 8 && h == 8);
-        if all8x8 {
+    // transform_size_8x8_flag：P 切片里只要不是 P_8x8（或 P_8x8 的四个子块全是
+    // 8×8）且 cbp_luma 非零就要读（FFmpeg `dct8x8_allowed` 默认 true，只有
+    // P_8x8 里有更小分区时才关掉）。只对 P_8x8 读会少读一位，后续宏块全错位。
+    if pps.transform_8x8_mode_flag && mb.cbp_luma != 0 {
+        let t8_allowed = mb_type != 3
+            || (parts.len() == 4 && parts.iter().all(|&(_, _, w, h, _)| w == 8 && h == 8));
+        if t8_allowed {
             mb.transform_8x8 = s.flag(399 + t8_ctx(info, addr));
         }
     }
@@ -1047,7 +1050,7 @@ pub fn decode_i_slice(
         .unwrap_or(usize::MAX);
     let mut done = 0usize;
     loop {
-        let t = read_i16_mb_type(&mut s, info, addr, true);
+        let t = read_i16_mb_type(&mut s, info, addr, true, 3);
         intra_body(&mut s, sps, pps, info, addr, t)
             .map_err(|e| MediaError::Bitstream(format!("I 切片(CABAC, MB {addr}): {e}")))?;
         info.decoded[addr] = true;
@@ -1103,6 +1106,383 @@ pub fn decode_p_slice(
     loop {
         p_mb(&mut s, header, sps, pps, info, addr)
             .map_err(|e| MediaError::Bitstream(format!("P 切片(CABAC, MB {addr}): {e}")))?;
+        info.decoded[addr] = true;
+        let eos = s.c.terminate();
+        if eos || addr + 1 >= total {
+            break;
+        }
+        addr += 1;
+        if addr >= total {
+            return Err(MediaError::Bitstream(format!(
+                "CABAC 的宏块还没解完就到了图末尾（已解 {addr} 个，图里只有 {total} 个）"
+            )));
+        }
+    }
+    Ok(())
+}
+
+
+fn is_direct_mb(info: &PictureInfo, addr: usize) -> bool {
+    info.mb[addr].inter.is_some() && info.mb[addr].mb_type == 0
+}
+
+/// B 切片的 `sub_mb_type`（表 7-17，CABAC 上下文 36/37/38/39）。
+fn decode_b_sub_type(s: &mut SliceCabac<'_>) -> u32 {
+    if s.bin(36) == 0 {
+        return 0; // B_Direct_8x8
+    }
+    if s.bin(37) == 0 {
+        return 1 + s.bin(39); // B_L0_8x8 / B_L1_8x8
+    }
+    let mut t = 3;
+    if s.bin(38) == 1 {
+        if s.bin(39) == 1 {
+            return 11 + s.bin(39); // B_L1_4x4 / B_Bi_4x4
+        }
+        t += 4;
+    }
+    t += 2 * s.bin(39);
+    t += s.bin(39);
+    t
+}
+
+/// B 帧间宏块收尾：cbp、可能的 `transform_size_8x8_flag`、`mb_qp_delta` 与残差。
+fn finish_b_inter_cabac(
+    s: &mut SliceCabac<'_>,
+    sps: &Sps,
+    pps: &Pps,
+    info: &mut PictureInfo,
+    addr: usize,
+    mut mb: MbInfo,
+    allow_t8: bool,
+) -> Result<i32> {
+    mb.cbp_luma = cbp_luma_cabac(s, info, addr);
+    mb.cbp_chroma = cbp_chroma_cabac(s, info, addr);
+    if pps.transform_8x8_mode_flag && mb.cbp_luma != 0 && allow_t8 {
+        mb.transform_8x8 = s.flag(399 + t8_ctx(info, addr));
+    }
+    if mb.cbp_luma > 0 || mb.cbp_chroma > 0 {
+        let delta = qp_delta_cabac(s)?;
+        s.qp_y = apply_qp_delta(s.qp_y, delta)?;
+        mb.qp_y = s.qp_y;
+        residual_cabac(s, info, addr, &mb, false, false)?;
+    } else {
+        s.delta_nonzero = false;
+    }
+    if mb::trace_mb() {
+        eprintln!(
+            "MB[pic={}] {addr}: CABAC B 帧间 type={} 分区={} cbp=({:x},{}) t8={} qp={} mv={:?} mv1={:?}",
+            info.pic_index,
+            mb.mb_type,
+            mb.inter.as_ref().map_or(0, |i| i.parts),
+            mb.cbp_luma,
+            mb.cbp_chroma,
+            mb.transform_8x8,
+            mb.qp_y,
+            mb.inter.as_ref().map(|i| i.mv[0][0]),
+            mb.inter.as_ref().map(|i| i.mv_l1[0][0]),
+        );
+    }
+    let (slot_mb, _) = info.mb_at(addr);
+    *slot_mb = mb;
+    Ok(s.qp_y)
+}
+
+/// B 切片的宏块层（CABAC）。
+fn b_mb(
+    s: &mut SliceCabac<'_>,
+    header: &SliceHeader,
+    sps: &Sps,
+    pps: &Pps,
+    info: &mut PictureInfo,
+    addr: usize,
+    col: Option<&mb::MotionSnapshot>,
+) -> Result<i32> {
+    // mb_skip_flag：B 切片的上下文偏移多 +13（ctx 24..26）
+    if s.flag(11 + 13 + skip_flag_ctx(info, addr)) {
+        mb::b_direct_macroblock(info, addr, s.qp_y, col, true);
+        s.delta_nonzero = false;
+        return Ok(s.qp_y);
+    }
+
+    let (mbx, mby) = (addr % info.mb_cols, addr / info.mb_cols);
+    let (x4_0, y4_0) = (mbx * 4, mby * 4);
+    // 当前宏块在 direct 缓存里先按"非 direct"铺底（FFmpeg fill_decode_caches）
+    info.clear_direct_mb(x4_0, y4_0);
+
+    // ── mb_type（B，ctx 27..35）──
+    let ctx = left_of(info, addr).is_some_and(|a| !is_direct_mb(info, a)) as usize
+        + top_of(info, addr).is_some_and(|b| !is_direct_mb(info, b)) as usize;
+    let raw: u32;
+    if s.bin(27 + ctx) == 0 {
+        raw = 0; // B_Direct_16x16
+    } else if s.bin(30) == 0 {
+        raw = 1 + s.bin(32); // B_L0_16x16 / B_L1_16x16
+    } else {
+        let mut bits = s.bin(31) << 3;
+        bits += s.bin(32) << 2;
+        bits += s.bin(32) << 1;
+        bits += s.bin(32);
+        match bits {
+            0..=7 => raw = bits + 3,
+            13 => {
+                let t = read_i16_mb_type(s, info, addr, false, 32);
+                return intra_body(s, sps, pps, info, addr, t);
+            }
+            14 => raw = 11, // B_L1_L0_8x16
+            15 => raw = 22, // B_8x8
+            _ => {
+                let bits2 = (bits << 1) + s.bin(32);
+                raw = bits2 - 4; // 12..21: B_L0_Bi_* .. B_Bi_Bi_*
+            }
+        }
+    }
+
+    if raw == 0 {
+        // 显式 B_Direct_16x16（非 skip）
+        let inter = mb::b_direct_fill_mb(info, addr, col);
+        let mb = MbInfo {
+            mb_type: 0,
+            inter: Some(inter),
+            qp_y: s.qp_y,
+            ..MbInfo::default()
+        };
+        return finish_b_inter_cabac(s, sps, pps, info, addr, mb, sps.direct_8x8_inference_flag);
+    }
+
+    if raw <= 21 {
+        let (shape, modes) = mb::b_mb_type_spec(raw).ok_or_else(|| {
+            MediaError::Bitstream(format!("CABAC B 的 mb_type = {raw} 不在表 7-14 里"))
+        })?;
+        let coords: [(usize, usize, usize, usize); 2] = if shape == 0 {
+            [(0, 0, 4, 4), (0, 0, 0, 0)]
+        } else if shape == 1 {
+            [(0, 0, 4, 2), (0, 2, 4, 2)]
+        } else {
+            [(0, 0, 2, 4), (2, 0, 2, 4)]
+        };
+        let nparts = if shape == 0 { 1 } else { 2 };
+        let uses = |m: u8, list: usize| if list == 0 { m != 1 } else { m != 0 };
+        let nref = [header.num_ref_idx_l0_active, header.num_ref_idx_l1_active];
+        let mut refs = [[-1i8; 2]; 2];
+        for list in 0..2usize {
+            for i in 0..nparts {
+                if !uses(modes[i], list) {
+                    continue;
+                }
+                let (px, py, pw, ph) = coords[i];
+                let (x4, y4) = (mbx * 4 + px, mby * 4 + py);
+                let r: i8 = if nref[list] > 1 {
+                    ref_idx_cabac(s, info, list, x4 as i32, y4 as i32, nref[list], true)?
+                } else {
+                    0
+                };
+                refs[list][i] = r;
+                let slot = MvInfo { mv: Mv::ZERO, ref_idx: r };
+                for dy in 0..ph {
+                    for dx in 0..pw {
+                        info.mv_set_list(list, x4 + dx, y4 + dy, slot);
+                    }
+                }
+            }
+        }
+        for list in 0..2usize {
+            for i in 0..nparts {
+                if !uses(modes[i], list) {
+                    continue;
+                }
+                let (px, py, pw, ph) = coords[i];
+                let (x4, y4) = (mbx * 4 + px, mby * 4 + py);
+                let r = refs[list][i];
+                let mvp = mb::predict_partition_mv_shape(info, list, x4, y4, pw, r, shape);
+                let amvd_x = info.mvd_abs_get_list(list, x4 as i32 - 1, y4 as i32, addr)[0]
+                    + info.mvd_abs_get_list(list, x4 as i32, y4 as i32 - 1, addr)[0];
+                let amvd_y = info.mvd_abs_get_list(list, x4 as i32 - 1, y4 as i32, addr)[1]
+                    + info.mvd_abs_get_list(list, x4 as i32, y4 as i32 - 1, addr)[1];
+                let mvd_x = mvd_component(s, 40, amvd_x)?;
+                let mvd_y = mvd_component(s, 47, amvd_y)?;
+                let mv = Mv::new(mvp.x + mvd_x, mvp.y + mvd_y);
+                let slot = MvInfo { mv, ref_idx: r };
+                for dy in 0..ph {
+                    for dx in 0..pw {
+                        info.mv_set_list(list, x4 + dx, y4 + dy, slot);
+                        info.mvd_abs_set_list(list, x4 + dx, y4 + dy, [mvd_x.abs(), mvd_y.abs()]);
+                    }
+                }
+            }
+        }
+        let inter = mb::inter_from_grid(info, addr, nparts as u8);
+        let mb = MbInfo {
+            mb_type: raw,
+            inter: Some(inter),
+            qp_y: s.qp_y,
+            ..MbInfo::default()
+        };
+        return finish_b_inter_cabac(s, sps, pps, info, addr, mb, true);
+    }
+
+    if raw != 22 {
+        return Err(MediaError::Bitstream(format!(
+            "CABAC B 的 mb_type = {raw} 不在表 7-14 里"
+        )));
+    }
+
+    // ── B_8x8 ──
+    let mut subs: Vec<Option<Vec<(usize, usize, usize, usize, u8)>>> = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let st = decode_b_sub_type(s);
+        if st == 0 {
+            subs.push(None);
+        } else {
+            let p = mb::b_sub_mb_type_parts(st).ok_or_else(|| {
+                MediaError::Bitstream(format!("CABAC B 的 sub_mb_type = {st} 不在表 7-17 里"))
+            })?;
+            subs.push(Some(p));
+        }
+    }
+    let any_direct = subs.iter().any(|x| x.is_none());
+    if any_direct {
+        let base = mb::b_direct_base(info, addr);
+        for q in 0..4usize {
+            if subs[q].is_none() {
+                let (qx, qy) = ((q % 2) * 8, (q / 2) * 8);
+                if sps.direct_8x8_inference_flag {
+                    let cz = mb::b_col_zero(col, addr, qx / 4, qy / 4);
+                    mb::b_direct_fill_rect(info, addr, qx / 4, qy / 4, 2, 2, base, cz);
+                } else {
+                    for dy in 0..2usize {
+                        for dx in 0..2usize {
+                            let cz = mb::b_col_zero(col, addr, qx / 4 + dx, qy / 4 + dy);
+                            mb::b_direct_fill_rect(info, addr, qx / 4 + dx, qy / 4 + dy, 1, 1, base, cz);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut allow_t8 = true;
+    for q in 0..4usize {
+        match &subs[q] {
+            None => {
+                if !sps.direct_8x8_inference_flag {
+                    allow_t8 = false;
+                }
+            }
+            Some(parts) => {
+                if parts.len() != 1 || parts[0].2 != 8 || parts[0].3 != 8 {
+                    allow_t8 = false;
+                }
+            }
+        }
+    }
+
+    let nref = [header.num_ref_idx_l0_active, header.num_ref_idx_l1_active];
+    let mut refs = [[-1i8; 4]; 2];
+    for list in 0..2usize {
+        for q in 0..4usize {
+            let Some(parts) = &subs[q] else { continue };
+            let uses_list = parts.iter().any(|p| if list == 0 { p.4 != 1 } else { p.4 != 0 });
+            if !uses_list {
+                continue;
+            }
+            let (qx, qy) = ((q % 2) * 8, (q / 2) * 8);
+            let r: i8 = if nref[list] > 1 {
+                ref_idx_cabac(
+                    s, info, list,
+                    (mbx * 4 + qx / 4) as i32,
+                    (mby * 4 + qy / 4) as i32,
+                    nref[list], true,
+                )?
+            } else {
+                0
+            };
+            refs[list][q] = r;
+            let slot = MvInfo { mv: Mv::ZERO, ref_idx: r };
+            for dy in 0..2usize {
+                for dx in 0..2usize {
+                    info.mv_set_list(list, mbx * 4 + qx / 4 + dx, mby * 4 + qy / 4 + dy, slot);
+                }
+            }
+        }
+    }
+    for list in 0..2usize {
+        for q in 0..4usize {
+            let Some(parts) = &subs[q] else { continue };
+            let uses_list = parts.iter().any(|p| if list == 0 { p.4 != 1 } else { p.4 != 0 });
+            if !uses_list {
+                continue;
+            }
+            let (qx, qy) = ((q % 2) * 8, (q / 2) * 8);
+            let r = refs[list][q];
+            for &(dx, dy, pw, ph, m) in parts {
+                if !(if list == 0 { m != 1 } else { m != 0 }) {
+                    continue;
+                }
+                let (px, py) = (qx + dx, qy + dy);
+                let x4 = mbx * 4 + px / 4;
+                let y4 = mby * 4 + py / 4;
+                let w4 = pw / 4;
+                let mvp = mb::predict_partition_mv_shape(info, list, x4, y4, w4, r, 0);
+                let amvd_x = info.mvd_abs_get_list(list, x4 as i32 - 1, y4 as i32, addr)[0]
+                    + info.mvd_abs_get_list(list, x4 as i32, y4 as i32 - 1, addr)[0];
+                let amvd_y = info.mvd_abs_get_list(list, x4 as i32 - 1, y4 as i32, addr)[1]
+                    + info.mvd_abs_get_list(list, x4 as i32, y4 as i32 - 1, addr)[1];
+                let mvd_x = mvd_component(s, 40, amvd_x)?;
+                let mvd_y = mvd_component(s, 47, amvd_y)?;
+                let mv = Mv::new(mvp.x + mvd_x, mvp.y + mvd_y);
+                let slot = MvInfo { mv, ref_idx: r };
+                for yy in 0..ph / 4 {
+                    for xx in 0..pw / 4 {
+                        info.mv_set_list(list, x4 + xx, y4 + yy, slot);
+                        info.mvd_abs_set_list(list, x4 + xx, y4 + yy, [mvd_x.abs(), mvd_y.abs()]);
+                    }
+                }
+            }
+        }
+    }
+    let inter = mb::inter_from_grid(info, addr, 4);
+    let mb = MbInfo {
+        mb_type: 22,
+        inter: Some(inter),
+        qp_y: s.qp_y,
+        ..MbInfo::default()
+    };
+    finish_b_inter_cabac(s, sps, pps, info, addr, mb, allow_t8)
+}
+
+/// 解一条 **B 切片**的数据部分（CABAC）。
+pub fn decode_b_slice(
+    header: &SliceHeader,
+    sps: &Sps,
+    pps: &Pps,
+    raw: &[u8],
+    info: &mut PictureInfo,
+    col: Option<&mb::MotionSnapshot>,
+) -> Result<()> {
+    if !header.is_b() {
+        return Err(MediaError::Unsupported(format!(
+            "decode_b_slice(CABAC) 只接 B 切片（这条是 slice_type = {}）",
+            header.slice_type
+        )));
+    }
+    let mut s = new_slice(header, pps, raw, false)?;
+    let total = info.mb_cols * info.mb_rows;
+    let mut addr = header.first_mb_in_slice as usize;
+    if addr >= total {
+        return Err(MediaError::Bitstream(format!(
+            "first_mb_in_slice = {} 超过了这张图的宏块数 {total}",
+            header.first_mb_in_slice
+        )));
+    }
+    if mb::trace_mb() {
+        eprintln!(
+            "CABAC B 切片起点 first_mb={addr} 共 {total} 个宏块，ref_l0={} ref_l1={}",
+            header.num_ref_idx_l0_active, header.num_ref_idx_l1_active
+        );
+    }
+    loop {
+        b_mb(&mut s, header, sps, pps, info, addr, col)
+            .map_err(|e| MediaError::Bitstream(format!("B 切片(CABAC, MB {addr}): {e}")))?;
         info.decoded[addr] = true;
         let eos = s.c.terminate();
         if eos || addr + 1 >= total {
