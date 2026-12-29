@@ -2007,6 +2007,7 @@
 
 pub mod av1;
 pub mod h264;
+pub mod vp9;
 mod bitreader;
 pub mod block;
 pub mod cdef;

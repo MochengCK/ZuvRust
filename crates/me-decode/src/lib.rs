@@ -302,8 +302,16 @@ fn open_with_mode(mode: DecodeMode, codec: CodecId, config: &[u8]) -> Result<Box
             tracing::info!("AV1 走自研软解（{}）", video::av1::decode_outlook(config));
             Ok(Box::new(video::av1::Av1Decoder::open(config)?))
         }
+        CodecId::Vp9 => {
+            if mode == DecodeMode::Hardware {
+                return Err(MediaError::Unsupported(
+                    "解码方式是「仅硬解」，但这台机器上 VP9 没有可用的硬解".into(),
+                ));
+            }
+            Ok(Box::new(video::vp9::Vp9VideoDecoder::new()))
+        }
         other => Err(MediaError::Unsupported(format!(
-            "解码器还没接这个编码：{}（已接：H.264 硬解、AV1 硬解 + 自研软解）",
+            "解码器还没接这个编码：{}（已接：H.264 硬解、AV1 硬解 + 自研软解、VP9 自研软解）",
             other.name()
         ))),
     }
@@ -422,13 +430,13 @@ mod tests {
 
     #[test]
     fn unsupported_codec_says_what_is_missing() {
-        // 用引擎真正没接的编码（VP9）来钉"明确报错"这条约定
-        let e = match open_video_decoder(CodecId::Vp9, &[]) {
-            Ok(_) => panic!("VP9 还没接，不该成功"),
+        // 用引擎真正没接的编码（VP8）来钉"明确报错"这条约定
+        let e = match open_video_decoder(CodecId::Vp8, &[]) {
+            Ok(_) => panic!("VP8 还没接，不该成功"),
             Err(e) => e,
         };
         let text = format!("{e}");
-        assert!(text.contains("vp9"), "错误里要有编码名：{text}");
+        assert!(text.contains("vp8"), "错误里要有编码名：{text}");
     }
 
     /// 三档解码模式由两个环境变量翻出来（纯函数部分，不碰进程环境）。
