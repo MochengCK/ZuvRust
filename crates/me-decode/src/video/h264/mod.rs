@@ -24,7 +24,7 @@
 //! | 参数集 / 切片头 | §7.3.2 / §7.3.3 全字段 + §8.2.1 POC + §8.2.4/8.2.5 参考帧列表 | [`crate::h264`] ✅（硬解共用的那份）|
 //! | 像素容器 | 三平面（紧 stride）+ 裁剪 + 紧凑 NV12 输出 | [`frame`] ✅ |
 //! | 熵层·CAVLC | §9.2 `coeff_token` / `level` / `run_before` / `total_zeros` | [`cavlc`] ✅（表由 [`cavlc_tables`] 自动抄自规范，脚本带前缀码/Kraft/条数三重自检）|
-//! | 熵层·CABAC | §9.3 算术解码器 + §9.3.1 上下文初始化 + 残差/宏块层 | [`cabac`] / [`cabac_mb`] ⚠️ 见下 |
+//! | 熵层·CABAC | §9.3 算术解码器 + §9.3.1 上下文初始化 + 残差/宏块层（I/P 切片）| [`cabac`] / [`cabac_mb`] ✅ |
 //! | 宏块层（**I 切片**）| §7.3.4 `mb_type` / `mb_pred` / `coded_block_pattern` / `mb_qp_delta` / `residual()` + `nC` 推导（§9.2.1 第 4~7 步）+ `I_PCM` | [`mb`] ✅ **真实 IDR 切片上「恰好停在 `rbsp_trailing_bits`」已过**（两枚夹具见 [`mb`] 的单测）|
 //! | 宏块层（**P 切片**，CAVLC）| `mb_skip_run` / `mb_type` 表 7-13 / `sub_mb_type` 表 7-14 / `ref_idx` / `mvd` | [`mb::decode_p_slice`] ✅ |
 //! | 宏块层（B 切片）| `mb_type` 表 7-14、双向预测 | 待做 |
@@ -52,7 +52,7 @@
 //! | 8×8 变换（`transform_size_8x8_flag`）| `nodeblock_detail_8x8` | **0 差异** |
 //! | 高频纹理 | `nodeblock_noise` | **0 差异** |
 //! | **§8.7 去块** | `deblock_grad` / `_quad` / `_detail` / `_color` / `_noise` | **0 差异**（对照**含去块**的参考帧）|
-//! | CABAC | `cabac_*` | 待做 |
+//! | CABAC I/P | `cabac_p_*`（5 组 × 6 帧，`--noflt`）| **0 差异** |
 //! | 帧间 | `inter_*` | 待做 |
 //!
 //! 回归测试 [`mb::tests::a_real_i_slice_reconstructs_bit_exactly_like_the_reference`]
@@ -68,7 +68,7 @@
 //!    拿"没去块"的参照只能在**解码侧** `-skip_loop_filter all`（`make_cases.py` 会把
 //!    那份落到 `<name>.refnoflt/`）。开发去块那一层时靠它把"预测+变换"和"去块"分开验。
 //!
-//! ## CABAC（2026-11-06）：I 切片**逐样本等于 FFmpeg**，P 切片还在收尾
+//! ## CABAC（2026-12-29）：I / P 切片**逐样本等于 FFmpeg**
 //!
 //! | 层 | 状态 |
 //! |---|---|
@@ -76,12 +76,10 @@
 //! | §9.3.1.1 上下文初始化 | ✅ 表按规范生成；公式是 `((m * SliceQPY) >> 4) + n` |
 //! | I 切片宏块层（mb_type / 帧内模式 / cbp / qp_delta）| ✅ 与 CAVLC 解码同一内容的语法逐项一致 |
 //! | I 切片残差（I16 DC / 4×4 AC / 色度）| ✅ **逐样本等于 FFmpeg**：平坦、渐变、噪声，QP 0 / 27 / 30，16×16 ~ 64×48 全 0 差异 |
-//! | P 切片（skip / mb_type / ref_idx / mvd / 残差）| ⚠️ 能解、能出帧，个别宏块与参考有偏差 |
+//! | P 切片（skip / mb_type / ref_idx / mvd / 16×8 / 8×16 / 残差）| ✅ `cabac_p_{grad,moving,detail,color,noise}` 各 6 帧，`--noflt` 对拍全 0 差异 |
 //! | B 切片 | ❌ 待做 |
 //!
-//! [`cabac_mb`] 目前**默认关闭**（`JISHI_H264_CABAC=1` 才启用）：真实素材都有 P/B
-//! 帧，P 还没到"逐样本"之前放出去，用户看到的是局部花屏而不是明确报错。
-//! 默认仍然走"硬解优先、软解只接 CAVLC"的老路。
+//! CABAC 现在**默认启用**（软解按 PPS 的 `entropy_coding_mode_flag` 选择 CAVLC 或 CABAC）。
 //!
 //! ### 已经踩过、值得记下来的五个坑
 //!
@@ -103,12 +101,13 @@
 //!    **当前宏块自己也算"没解到"**（它要整块解完才打 `decoded` 标记）——
 //!    必须把"同一宏块内、已经按块顺序解过的邻居"和"别的宏块、还没解到"区分开，
 //!    否则宏块内所有邻居恒为 1，第 4 个块的上下文从 95 变 96，从那里开始整片错。
+//! 6. **当前宏块的 MVD 缓存要按分区逐步可见**：`mvd_abs_get` 不能因为
+//!    `decoded[addr] == false` 就把当前宏块已解的 8×8/16×8/8×16 分区当成不可用；
+//!    否则同一宏块内后续分区的 `amvd` 恒为 0，MVD 上下文会错位。
+//! 7. **16×8 / 8×16 的 MVP 不是中位数**：先看方向邻居（16×8 上块看上方、下块看
+//!    左侧；8×16 左块看左侧、右块看上右对角），ref 相同时直接采用，否则才退回
+//!    带 ref 匹配计数的三邻居中位数。
 //!
-//! 这两个坑合起来就是"`cbp` 之后立刻分叉、显著性图从第 2 个系数起就歪"的原因：
-//! `-25, -2` 会被解成 `-1, -1`。
-//!
-//! P 切片剩下的偏差：目前对得上 `mb_type` / `qp_delta` / skip，个别宏块的重建有
-//! 差异，下一步用 `H264_TRACE_MB=1` 逐宏块对 `H264_DUMP_MV` 与参考的运动矢量。
 //! ## 现状（2026-11-05）：P 切片已经能出画
 //!
 //! `ME_DECODE=software` 现在能解 **CAVLC 的 I/P 切片**（Baseline / 一部分 Main）。
@@ -144,13 +143,10 @@
 //!
 //! ## 下一步（按这个顺序接，别跳）
 //!
-//! 1. **§9.3 CABAC**：真实素材（x264/各硬件编码器的默认输出）**几乎全是 CABAC**，
-//!    不接它等于自研软解只能解 Baseline。这是当前最大的缺口。
-//! 2. **B 切片**：`mb_type` 表 7-14、双向预测、`direct` 模式、加权双向预测。
-//! 3. **去块的帧间 `bS`**（`bs_for_edge` 的后两档）：目前帧间宏块之间的边按 0 处理，
+//! 1. **B 切片**：`mb_type` 表 7-14、双向预测、`direct` 模式、加权双向预测。
+//! 2. **去块的帧间 `bS`**（`bs_for_edge` 的后两档）：目前帧间宏块之间的边按 0 处理，
 //!    出来的是"没去块"的画面，与正常播放器相比块边缘会偏锐。
-//! 4. 16×8 / 8×16 分区上仍有个别宏块的 MV 与参考不一致（`H264_DUMP_MV=1` 可以
-//!    和参考解码器的运动矢量逐个对拍），需要继续缩小范围。
+//! 3. **多切片**：`first_mb_in_slice > 0` 的后续切片上下文/邻居可用性需要单独验证。
 //!
 //! ## 诊断开关
 //!
@@ -434,9 +430,16 @@ impl H264Decoder {
         if std::env::var("H264_TRACE_MB").is_ok_and(|v| v != "0") {
             for s in slices {
                 eprintln!(
-                    "切片: first_mb={} type={} qp_delta={} deblock={} offset={} 字节={}",
+                    "切片: first_mb={} type={} frame_num={} poc={} nref={} override={} l0mod={:?} mmco={:?} cabac_init={} qp_delta={} deblock={} offset={} 字节={}",
                     s.header.first_mb_in_slice,
                     s.header.slice_type,
+                    s.header.frame_num,
+                    s.header.pic_order_cnt_lsb,
+                    s.header.num_ref_idx_l0_active,
+                    s.header.dec_ref_pic_marking.adaptive,
+                    s.header.l0_mod,
+                    s.header.dec_ref_pic_marking.ops,
+                    s.header.cabac_init_idc,
                     s.header.slice_qp_delta,
                     s.header.disable_deblocking_filter_idc,
                     s.header.slice_data_bit_offset,
@@ -496,7 +499,11 @@ impl H264Decoder {
         }
 
         let poc = self.compute_poc(&first, sps);
-        let ref_list: Vec<&FrameBuf> = self.refs.iter().map(|r| &r.frame).collect();
+        let ref_list = if first.is_p() || first.is_b() {
+            self.build_ref_list(&first, sps)?
+        } else {
+            Vec::new()
+        };
         let mut frame = FrameBuf::for_sps(sps);
         reconstruct::reconstruct_picture(&mut frame, &mut info, sps, &slices[0].pps, &ref_list, &first)?;
         // §8.7：去块滤波在整张图重建完成之后做（所以帧内预测读的是去块前样本）
@@ -527,6 +534,85 @@ impl H264Decoder {
             pts_us,
         });
         Ok(self.take_ready())
+    }
+
+    /// §8.2.4.2 参考帧列表初始化 + §7.3.3.1 重排（`ref_pic_list_modification`）。
+    ///
+    /// 返回的列表长度就是切片头的 `num_ref_idx_l0_active`。比 DPB 里实际有的
+    /// 帧多出来的槽位按规范/参考解码器做法回退到默认参考（初始列表的第 0 项），
+    /// 所以业务层拿 `ref_idx` 直接索引是安全的；加权预测权重仍按原始 `ref_idx`
+    /// 取（重排/回退只影响运动补偿用哪张图）。
+    fn build_ref_list<'a>(&'a self, h: &SliceHeader, sps: &Sps) -> Result<Vec<&'a FrameBuf>> {
+        let active = h.num_ref_idx_l0_active as usize;
+        if active == 0 {
+            return Err(MediaError::Bitstream("num_ref_idx_l0_active = 0".into()));
+        }
+        let default_ref = if self.refs.is_empty() { None } else { Some(0usize) };
+        if default_ref.is_none() && !h.l0_mod.is_empty() {
+            return Err(MediaError::Bitstream(
+                "P 切片需要参考帧，但 DPB 里一个参考帧都没有".into(),
+            ));
+        }
+        let mut slots: Vec<Option<usize>> = (0..active)
+            .map(|i| (i < self.refs.len()).then_some(i))
+            .collect();
+
+        if !h.l0_mod.is_empty() {
+            let max_pic_num = 1u32 << sps.log2_max_frame_num;
+            let mask = max_pic_num - 1;
+            let mut pred = h.frame_num;
+            let mut index = 0usize;
+            for m in &h.l0_mod {
+                let h264::RefListMod::ShortTerm { negative, abs_diff } = m else {
+                    return Err(MediaError::Unsupported(
+                        "H.264 长期参考帧列表重排还没接".into(),
+                    ));
+                };
+                let abs = abs_diff + 1;
+                if abs > max_pic_num {
+                    return Err(MediaError::Bitstream(
+                        "参考帧列表重排的 abs_diff_pic_num 溢出".into(),
+                    ));
+                }
+                if *negative {
+                    pred = pred.wrapping_sub(abs) & mask;
+                } else {
+                    pred = pred.wrapping_add(abs) & mask;
+                }
+                if index >= active {
+                    break;
+                }
+                match self.refs.iter().position(|r| r.frame_num == pred) {
+                    None => slots[index] = None,
+                    Some(ri) => {
+                        // 与参考解码器一致：若该帧在同一次重排的后面槽位里，
+                        // 把那个槽位的元素旋转到 index，否则把 [index..] 整体右移并插入。
+                        let mut i = index;
+                        while i + 1 < active {
+                            if slots[i] == Some(ri) {
+                                break;
+                            }
+                            i += 1;
+                        }
+                        while i > index {
+                            slots[i] = slots[i - 1];
+                            i -= 1;
+                        }
+                        slots[index] = Some(ri);
+                    }
+                }
+                index += 1;
+            }
+        }
+
+        let mut out = Vec::with_capacity(active);
+        for s in slots {
+            let idx = s.or(default_ref).ok_or_else(|| {
+                MediaError::Bitstream("P 切片需要参考帧，但 DPB 里一个参考帧都没有".into())
+            })?;
+            out.push(&self.refs[idx].frame);
+        }
+        Ok(out)
     }
 
     /// §8.2.1 的 POC 推导。

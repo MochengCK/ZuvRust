@@ -203,6 +203,7 @@ impl<'a> Cabac<'a> {
         self.bit
     }
 
+
     /// 对齐到字节边界（`I_PCM` 前后要用）。
     pub fn byte_align(&mut self) {
         self.bit = (self.bit + 7) & !7;

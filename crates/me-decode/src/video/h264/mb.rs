@@ -318,7 +318,7 @@ impl PictureInfo {
 
     /// 取 4×4 亮度块的 `|mvd|`；不可用（画面外 / 没解到）按 0 算 —— §9.3.3.1.1.7
     /// 的 `condTermFlag` 就是"不可用 → 0"。
-    pub fn mvd_abs_get(&self, x4: i32, y4: i32) -> [i32; 2] {
+    pub fn mvd_abs_get(&self, x4: i32, y4: i32, cur_addr: usize) -> [i32; 2] {
         if x4 < 0 || y4 < 0 || x4 as usize >= self.mv_cols4 {
             return [0; 2];
         }
@@ -328,7 +328,8 @@ impl PictureInfo {
         }
         let mbx = x4 as usize / 4;
         let mby = y4 as usize / 4;
-        if !self.decoded[mby * self.mb_cols + mbx] {
+        let mb_addr = mby * self.mb_cols + mbx;
+        if !self.decoded[mb_addr] && mb_addr != cur_addr {
             return [0; 2];
         }
         self.mvd_abs[y4 as usize * self.mv_cols4 + x4 as usize]
@@ -574,13 +575,45 @@ fn pskip_mv(info: &PictureInfo, x4: usize, y4: usize) -> Mv {
 }
 
 /// §8.4.1.3 的邻居选择：A（左）、B（上）、C（右上，不可用则退到左上 D）。
-pub(super) fn predict_partition_mv(info: &PictureInfo, x4: usize, y4: usize, w4: usize, ref_idx: i8) -> Mv {
+pub(super) fn predict_partition_mv(
+    info: &PictureInfo,
+    x4: usize,
+    y4: usize,
+    w4: usize,
+    ref_idx: i8,
+    mb_type: u8,
+) -> Mv {
     let (x4, y4) = (x4 as i32, y4 as i32);
     let a = info.mv_get(x4 - 1, y4);
     let b = info.mv_get(x4, y4 - 1);
     let c = info
         .mv_get(x4 + w4 as i32, y4 - 1)
         .or_else(|| info.mv_get(x4 - 1, y4 - 1));
+
+    // §8.4.1.3.2：16×8 / 8×16 的分区预测不是直接取中位数，而是先看
+    // 方向邻居：16×8 上块看正上方、下块看正左方；8×16 左块看正左方、
+    // 右块看上右对角。邻居 ref 与当前一致时直接采用它的 MV，否则才退回
+    // pred_motion 的三邻居中位数（含 ref 匹配规则）。
+    let match_mv = |m: Option<MvInfo>| -> Option<Mv> {
+        m.filter(|v| v.ref_idx == ref_idx).map(|v| v.mv)
+    };
+    if mb_type == 2 {
+        if x4 % 4 == 0 {
+            if let Some(mv) = match_mv(a) {
+                return mv;
+            }
+        } else if let Some(mv) = match_mv(c) {
+            return mv;
+        }
+    } else if mb_type == 1 {
+        if y4 % 4 == 0 {
+            if let Some(mv) = match_mv(b) {
+                return mv;
+            }
+        } else if let Some(mv) = match_mv(info.mv_get(x4 - 1, y4)) {
+            return mv;
+        }
+    }
     inter::predict_mv(ref_idx, a, b, c)
 }
 
@@ -665,7 +698,7 @@ fn macroblock_layer_p(
         }
         let mvd = Mv::new(c.se()?, c.se()?);
         let (x4, y4) = (mbx * 4 + px / 4, mby * 4 + py / 4);
-        let mvp = predict_partition_mv(info, x4, y4, pw / 4, ref_idx);
+        let mvp = predict_partition_mv(info, x4, y4, pw / 4, ref_idx, mb_type as u8);
         let mv = Mv::new(mvp.x + mvd.x, mvp.y + mvd.y);
         if trace_mvp() {
             let a = info.mv_get(x4 as i32 - 1, y4 as i32).map(|m| m.mv);

@@ -71,29 +71,6 @@ const NODE_AFTER_1: [usize; 8] = [1, 2, 3, 3, 4, 5, 6, 7];
 /// 解出 `level > 1` 之后节点怎么走。
 const NODE_AFTER_GT1: [usize; 8] = [4, 4, 4, 4, 5, 6, 7, 7];
 
-/// CABAC 目前**默认不开**：I 切片已经逐样本对上 FFmpeg，但 P 切片还有个别宏块
-/// 的偏差。真实素材必有 P/B 帧，半成品默认放出去用户看到的是局部花屏而不是报错，
-/// 所以先用环境变量挡住，P 修好之后把这段删掉。
-///
-/// `JISHI_H264_CABAC=1` 可以强行启用（开发/验证用）。
-fn cabac_enabled() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("JISHI_H264_CABAC").is_ok_and(|v| v != "0"))
-}
-
-fn ensure_enabled() -> Result<()> {
-    if cabac_enabled() {
-        Ok(())
-    } else {
-        Err(MediaError::Unsupported(
-            "这条流用的是 CABAC。自研软解的 CABAC 仍在验证中（I 切片已逐样本对上，\
-             P 切片还有偏差）—— 设 JISHI_H264_CABAC=1 可强行启用"
-                .into(),
-        ))
-    }
-}
-
 /// 一条 CABAC 切片的解码现场。
 struct SliceCabac<'a> {
     c: Cabac<'a>,
@@ -146,14 +123,14 @@ fn top_of(info: &PictureInfo, addr: usize) -> Option<usize> {
 /// 邻居的 `non_zero_count` 用 `-1` 表示不可用，`!!(-1) = 1`。按 0 算的话第一个
 /// 宏块第一块的 `coded_block_flag` 上下文是 93，正确是 **96** —— 那一位错下去，
 /// 显著性图从第二个系数起就会歪（`-25, -2` 会被解成 `-1, -1`）。
-fn luma_nz(info: &PictureInfo, cur: usize, x4: i32, y4: i32) -> bool {
+fn luma_nz(info: &PictureInfo, cur: usize, x4: i32, y4: i32, is_intra: bool) -> bool {
     if x4 < 0 || y4 < 0 {
-        return true;
+        return is_intra;
     }
     let (x4, y4) = (x4 as usize, y4 as usize);
     let (mbx, mby) = (x4 / 4, y4 / 4);
     if mbx >= info.mb_cols || mby >= info.mb_rows {
-        return true;
+        return is_intra;
     }
     let a = mby * info.mb_cols + mbx;
     // ⚠️ **当前宏块自己还没标 decoded**（要整块解完才标），不能把它当成"不可用"：
@@ -161,25 +138,25 @@ fn luma_nz(info: &PictureInfo, cur: usize, x4: i32, y4: i32) -> bool {
     // 才回退成 1。写成 `!decoded[a] → true` 会让宏块内所有邻居恒为 1，
     // 第 4 个块（blk3）的上下文从 95 变成 96，从那里开始整片错。
     if a != cur && !info.decoded[a] {
-        return true;
+        return is_intra;
     }
     info.tc.luma_get(x4, y4) > 0
 }
 
 /// 色度 4×4 块（块单位，色度网格）有没有系数。`plane` 0=Cb、1=Cr。
 /// 不可用同样按 1 算（与亮度一致）。
-fn chroma_nz(info: &PictureInfo, cur: usize, plane: usize, x4: i32, y4: i32) -> bool {
+fn chroma_nz(info: &PictureInfo, cur: usize, plane: usize, x4: i32, y4: i32, is_intra: bool) -> bool {
     if x4 < 0 || y4 < 0 {
-        return true;
+        return is_intra;
     }
     let (x4, y4) = (x4 as usize, y4 as usize);
     let (mbx, mby) = (x4 / 2, y4 / 2);
     if mbx >= info.mb_cols || mby >= info.mb_rows {
-        return true;
+        return is_intra;
     }
     let a = mby * info.mb_cols + mbx;
     if a != cur && !info.decoded[a] {
-        return true;
+        return is_intra;
     }
     info.tc.chroma_get(plane, x4, y4) > 0
 }
@@ -197,7 +174,7 @@ fn dc_luma_nz(info: &PictureInfo, addr: Option<usize>) -> bool {
     }
 }
 
-fn dc_chroma_nz(info: &PictureInfo, addr: Option<usize>, plane: usize) -> bool {
+fn dc_chroma_nz(info: &PictureInfo, addr: Option<usize>, plane: usize, is_intra: bool) -> bool {
     match addr {
         Some(a) => {
             let c = &info.coeffs[a];
@@ -207,7 +184,10 @@ fn dc_chroma_nz(info: &PictureInfo, addr: Option<usize>, plane: usize) -> bool {
                 c.cr_dc.iter().any(|&v| v != 0)
             }
         }
-        None => true,
+        // 参考解码器：不可用邻居在 CABAC 里的 cbp 缓存，帧内宏块按全 1（0x7CF），
+        // 帧间宏块按低 4 位为 1、色度 DC 位为 0（0x00F）——所以色度 DC 只有帧内
+        // 宏块才把画面外邻居算作“有系数”。
+        None => is_intra,
     }
 }
 
@@ -319,6 +299,7 @@ fn residual_cabac(
     addr: usize,
     mb: &MbInfo,
     is_i16: bool,
+    is_intra: bool,
 ) -> Result<()> {
     let (mbx, mby) = (addr % info.mb_cols, addr / info.mb_cols);
     let (x4_0, y4_0) = (mbx * 4, mby * 4);
@@ -354,8 +335,8 @@ fn residual_cabac(
                 s,
                 CAT_LUMA8,
                 64,
-                luma_nz(info, addr, bx - 1, by),
-                luma_nz(info, addr, bx, by - 1),
+                luma_nz(info, addr, bx - 1, by, is_intra),
+                luma_nz(info, addr, bx, by - 1, is_intra),
             )?;
             coeffs.luma8[i8x8] = b.levels;
             // 8×8 块的四块 4×4 共享一个"非零个数"（§9.3.2.3 的 NOTE）
@@ -375,8 +356,8 @@ fn residual_cabac(
                 } else {
                     (CAT_LUMA4, 16)
                 };
-                let nza = luma_nz(info, addr, bx as i32 - 1, by as i32);
-                let nzb = luma_nz(info, addr, bx as i32, by as i32 - 1);
+                let nza = luma_nz(info, addr, bx as i32 - 1, by as i32, is_intra);
+                let nzb = luma_nz(info, addr, bx as i32, by as i32 - 1, is_intra);
                 let b = decode_block(s, cat, max, nza, nzb)?;
                 if is_i16 {
                     // AC：15 个，槽位 0..14 对应扫描位置 1..15
@@ -404,8 +385,8 @@ fn residual_cabac(
             s,
             CAT_CHROMA_DC,
             4,
-            dc_chroma_nz(info, la, plane),
-            dc_chroma_nz(info, ta, plane),
+            dc_chroma_nz(info, la, plane, is_intra),
+            dc_chroma_nz(info, ta, plane, is_intra),
         )?;
         let mut dc = [0i32; 4];
         dc.copy_from_slice(&b.levels[..4]);
@@ -426,8 +407,8 @@ fn residual_cabac(
                 s,
                 CAT_CHROMA_AC,
                 15,
-                chroma_nz(info, addr, plane, bx as i32 - 1, by as i32),
-                chroma_nz(info, addr, plane, bx as i32, by as i32 - 1),
+                chroma_nz(info, addr, plane, bx as i32 - 1, by as i32, is_intra),
+                chroma_nz(info, addr, plane, bx as i32, by as i32 - 1, is_intra),
             )?;
             let mut blk = [0i32; 16];
             blk[..15].copy_from_slice(&b.levels[..15]);
@@ -644,6 +625,7 @@ fn intra_body(
         *slot_mb = mb;
         *slot_c = coeffs;
         s.c.restart()?;
+        s.delta_nonzero = false;
         return Ok(s.qp_y);
     }
 
@@ -717,7 +699,11 @@ fn intra_body(
         let delta = qp_delta_cabac(s)?;
         s.qp_y = apply_qp_delta(s.qp_y, delta)?;
         mb.qp_y = s.qp_y;
-        residual_cabac(s, info, addr, &mb, parts.is_some())?;
+        residual_cabac(s, info, addr, &mb, parts.is_some(), true)?;
+    } else {
+        // 没有残差的宏块不读 `mb_qp_delta`，参考解码器会把上次 delta 清零，
+        // 下一个宏块第一 bin 用 ctx60 而不是 ctx61。
+        s.delta_nonzero = false;
     }
 
     if mb::trace_mb() {
@@ -776,7 +762,11 @@ fn ref_idx_cabac(
 
 /// `mvd_l0` 的一个分量（§9.3.3.1.1.7）：`ctxIdxOffset` 40（x）/ 47（y）。
 fn mvd_component(s: &mut SliceCabac<'_>, base: usize, amvd: i32) -> Result<i32> {
-    let ctx = base + 2 + (amvd > 2) as usize + (amvd > 32) as usize;
+    // 表 9-40：|mvd| 的上下文增量是 `(amvd > 2) + (amvd > 32)`，直接叠在
+    // ctxIdxOffset（40/47）上 —— **没有**额外的 +2。写成 `base + 2 + ...`
+    // 会把三个档位整体挪到 42..44，邻居全零时从 ctx42 读成非零 mvd，
+    // 随后的残差上下文全跟着错位。
+    let ctx = base + (amvd > 2) as usize + (amvd > 32) as usize;
     if s.bin(ctx) == 0 {
         return Ok(0);
     }
@@ -820,6 +810,7 @@ fn p_mb(
     // 11 = mb_skip_flag 的 ctxIdxOffset
     if s.flag(11 + skip_flag_ctx(info, addr)) {
         skip_macroblock(info, addr);
+        s.delta_nonzero = false;
         return Ok(s.qp_y);
     }
 
@@ -841,16 +832,21 @@ fn p_mb(
     };
 
     let (mbx, mby) = (addr % info.mb_cols, addr / info.mb_cols);
-    let mut parts: Vec<(usize, usize, usize, usize)> = Vec::new();
+    // 每个分区：(x, y, w, h, ref_slot)。
+    // 4:2:0 的 P_8x8 有个容易写错的语法细节：ref_idx **按 4 个 8×8 子宏块各读
+    // 一次**（§7.3.5.1 的 `ref_idx_l0` 在 `sub_mb_type` 之后、MVD 之前），
+    // 不是按子分区（4×8/8×4/4×4）逐块读 —— 按分区读会多吃 bin，整条流从第二个
+    // 多参考 P 帧起错位。
+    let mut parts: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
     match mb_type {
-        0 => parts.push((0, 0, 16, 16)),
+        0 => parts.push((0, 0, 16, 16, 0)),
         1 => {
-            parts.push((0, 0, 16, 8));
-            parts.push((0, 8, 16, 8));
+            parts.push((0, 0, 16, 8, 0));
+            parts.push((0, 8, 16, 8, 1));
         }
         2 => {
-            parts.push((0, 0, 8, 16));
-            parts.push((8, 0, 8, 16));
+            parts.push((0, 0, 8, 16, 0));
+            parts.push((8, 0, 8, 16, 1));
         }
         _ => {
             for q in 0..4usize {
@@ -866,18 +862,18 @@ fn p_mb(
                 };
                 let (qx, qy) = ((q % 2) * 8, (q / 2) * 8);
                 match st {
-                    0 => parts.push((qx, qy, 8, 8)),
+                    0 => parts.push((qx, qy, 8, 8, q)),
                     1 => {
-                        parts.push((qx, qy, 8, 4));
-                        parts.push((qx, qy + 4, 8, 4));
+                        parts.push((qx, qy, 8, 4, q));
+                        parts.push((qx, qy + 4, 8, 4, q));
                     }
                     2 => {
-                        parts.push((qx, qy, 4, 8));
-                        parts.push((qx + 4, qy, 4, 8));
+                        parts.push((qx, qy, 4, 8, q));
+                        parts.push((qx + 4, qy, 4, 8, q));
                     }
                     _ => {
                         for k in 0..4 {
-                            parts.push((qx + (k % 2) * 4, qy + (k / 2) * 4, 4, 4));
+                            parts.push((qx + (k % 2) * 4, qy + (k / 2) * 4, 4, 4, q));
                         }
                     }
                 }
@@ -891,38 +887,46 @@ fn p_mb(
         ..InterMb::default()
     };
 
-    // ── 先读所有分区的 ref_idx（§7.3.5 的顺序：mb_part_pred 里 ref 全在前）──
-    let mut refs = Vec::with_capacity(parts.len());
-    for (i, &(px, py, _, _)) in parts.iter().enumerate() {
+    // ── 先读所有分区（P_8x8 是 4 个 8×8 子宏块）的 ref_idx ──
+    let ref_slots = if mb_type == 3 { 4 } else { parts.len() };
+    let mut refs = vec![0i8; ref_slots];
+    for slot_i in 0..ref_slots {
+        // P_8x8 的 ref 位置是 4 个 8×8 子宏块的左上 4×4 块（即 4*i 的 scan8 位置）
+        let (px, py) = if mb_type == 3 {
+            ((slot_i % 2) * 8, (slot_i / 2) * 8)
+        } else {
+            let (px, py, _, _, _) = parts[slot_i];
+            (px, py)
+        };
         let (x4, y4) = ((mbx * 4 + px / 4) as i32, (mby * 4 + py / 4) as i32);
         let r = if nref > 1 {
             ref_idx_cabac(s, info, x4, y4, nref)?
         } else {
             0
         };
-        refs.push(r);
-        // 立刻铺进网格：下一个分区的 ref_idx 上下文要看左邻
+        refs[slot_i] = r;
+        // 立刻铺进网格：下一个子块的 ref_idx 上下文要看左邻/上邻
         let slot = MvInfo {
             mv: Mv::ZERO,
             ref_idx: r,
         };
-        for dy in 0..py_h(parts[i]) {
-            for dx in 0..px_w(parts[i]) {
+        for dy in 0..2usize {
+            for dx in 0..2usize {
                 info.mv_set(x4 as usize + dx, y4 as usize + dy, slot);
             }
         }
     }
 
     // ── 再读所有分区的 mvd ────────────────────────────────────────────────
-    for (i, &(px, py, pw, ph)) in parts.iter().enumerate() {
+    for &(px, py, pw, ph, ref_slot) in parts.iter() {
         let (x4, y4) = (mbx * 4 + px / 4, mby * 4 + py / 4);
         let (xi, yi) = (x4 as i32, y4 as i32);
-        let ref_idx = refs[i];
-        let amvd_x = info.mvd_abs_get(xi - 1, yi)[0] + info.mvd_abs_get(xi, yi - 1)[0];
-        let amvd_y = info.mvd_abs_get(xi - 1, yi)[1] + info.mvd_abs_get(xi, yi - 1)[1];
+        let ref_idx = refs[ref_slot];
+        let amvd_x = info.mvd_abs_get(xi - 1, yi, addr)[0] + info.mvd_abs_get(xi, yi - 1, addr)[0];
+        let amvd_y = info.mvd_abs_get(xi - 1, yi, addr)[1] + info.mvd_abs_get(xi, yi - 1, addr)[1];
         let mvd_x = mvd_component(s, 40, amvd_x)?;
         let mvd_y = mvd_component(s, 47, amvd_y)?;
-        let mvp = mb::predict_partition_mv(info, x4, y4, pw / 4, ref_idx);
+        let mvp = mb::predict_partition_mv(info, x4, y4, pw / 4, ref_idx, mb_type);
         let mv = Mv::new(mvp.x + mvd_x, mvp.y + mvd_y);
         if mb::trace_mb() {
             eprintln!(
@@ -941,7 +945,7 @@ fn p_mb(
     }
 
     let mut mb = MbInfo {
-        mb_type,
+        mb_type: mb_type as u32,
         inter: Some(inter),
         qp_y: s.qp_y,
         ..MbInfo::default()
@@ -951,7 +955,7 @@ fn p_mb(
 
     // 8×8 变换标志只在"整宏块都是 8×8 分区且 cbp_luma 非零"时出现
     if pps.transform_8x8_mode_flag && mb.cbp_luma != 0 && mb_type == 3 && parts.len() == 4 {
-        let all8x8 = parts.iter().all(|&(_, _, w, h)| w == 8 && h == 8);
+        let all8x8 = parts.iter().all(|&(_, _, w, h, _)| w == 8 && h == 8);
         if all8x8 {
             mb.transform_8x8 = s.flag(399 + t8_ctx(info, addr));
         }
@@ -961,7 +965,9 @@ fn p_mb(
         let delta = qp_delta_cabac(s)?;
         s.qp_y = apply_qp_delta(s.qp_y, delta)?;
         mb.qp_y = s.qp_y;
-        residual_cabac(s, info, addr, &mb, false)?;
+        residual_cabac(s, info, addr, &mb, false, false)?;
+    } else {
+        s.delta_nonzero = false;
     }
 
     if mb::trace_mb() {
@@ -981,15 +987,6 @@ fn p_mb(
     Ok(s.qp_y)
 }
 
-#[inline]
-fn px_w(part: (usize, usize, usize, usize)) -> usize {
-    part.2 / 4
-}
-
-#[inline]
-fn py_h(part: (usize, usize, usize, usize)) -> usize {
-    part.3 / 4
-}
 
 // ── 切片入口 ────────────────────────────────────────────────────────────────
 
@@ -1003,9 +1000,9 @@ fn new_slice<'a>(
     if std::env::var("H264_CABAC_TRACE").is_ok_and(|v| v != "0") {
         let c = init_contexts(qp, header.cabac_init_idc, is_i);
         eprintln!(
-            "CABAC 现场：slice_qp={qp}（pic_init={} slice_delta={}）offset={} ctx3={:?} ctx6={:?} ctx64={:?} ctx85={:?}",
+            "CABAC 现场：slice_qp={qp}（pic_init={} slice_delta={}）offset={} ctx3={:?} ctx6={:?} ctx14={:?} ctx15={:?} ctx16={:?} ctx64={:?} ctx85={:?}",
             pps.pic_init_qp_minus26, header.slice_qp_delta, header.slice_data_bit_offset,
-            c[3], c[6], c[64], c[85]
+            c[3], c[6], c[14], c[15], c[16], c[64], c[85]
         );
     }
     Ok(SliceCabac {
@@ -1031,7 +1028,6 @@ pub fn decode_i_slice(
             header.slice_type
         )));
     }
-    ensure_enabled()?;
     let mut s = new_slice(header, pps, raw, true)?;
     let total = info.mb_cols * info.mb_rows;
     let mut addr = header.first_mb_in_slice as usize;
@@ -1089,7 +1085,6 @@ pub fn decode_p_slice(
             header.slice_type
         )));
     }
-    ensure_enabled()?;
     let mut s = new_slice(header, pps, raw, false)?;
     let total = info.mb_cols * info.mb_rows;
     let mut addr = header.first_mb_in_slice as usize;
