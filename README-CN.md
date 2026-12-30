@@ -5,7 +5,7 @@
 **面向应用集成的自研媒体引擎。** 一个可执行文件、一套稳定的 JSON-RPC API，
 不依赖任何第三方媒体库。
 
-容器解析、转封装、合并、AV1 软解、H.264 硬解与音频解码全部由它自己实现。
+容器解析、转封装、合并、AV1/VP8/VP9 软解、H.264/HEVC 硬解与音频解码全部由它自己实现。
 应用通过进程边界与它通信：启动 `zuvrust serve --stdio`，发送 JSON-RPC 请求，
 接收进度通知与二进制媒体帧。
 
@@ -23,7 +23,7 @@
 | 合并 | 音视频合并、分片串接，输出 MP4 / MKV / WebM / TS / FLAC / ADTS |
 | 转封装 | 换容器，不重编码 |
 | 下载 | HTTP(S)、HLS（含 AES-128）、DASH |
-| 视频解码 | AV1 自研软解；H.264 走系统硬解（VideoToolbox / Media Foundation / VA-API） |
+| 视频解码 | AV1 自研软解（Apple Silicon 优先硬解）、VP8/VP9 自研软解；H.264 / HEVC 走系统硬解（VideoToolbox / Media Foundation + D3D11VA / VA-API） |
 | 音频解码 | AAC-LC、MP3、FLAC、Opus（全部自研） |
 | 流式播放 | 输出分片 fMP4 给 MSE，或解码后的 NV12 / PCM 包流给自绘播放器 |
 | 增长文件 | 读取另一个进程仍在写入的文件，支持边下边播 |
@@ -117,13 +117,16 @@ FLV 目前**只能写**：`probe` / `play` 还不认它，产物可以用别的�
 
 | 编码 | 实现 |
 | --- | --- |
-| AV1 | 自研软解；Apple Silicon M3 及以后优先走 VideoToolbox 硬解 |
+| AV1 | 自研软解（8 位 4:2:0）；Apple Silicon M3 及以后优先走 VideoToolbox 硬解 |
+| VP8 / VP9 | 自研软解（Profile 0，8 位 4:2:0） |
 | H.264 | 三平台系统硬解：macOS VideoToolbox、Windows Media Foundation + D3D11、Linux VA-API |
+| HEVC（H.265） | 三平台系统硬解（8 位 4:2:0 Main）：macOS VideoToolbox、Windows D3D11VA、Linux VA-API；暂无自研软解 |
 | AAC-LC / MP3 / FLAC / Opus | 自研软解 |
 
 AV1 软解正确性已逐像素对拍，但老机器上还不是实时性能：1080p 单线程约
 50–55 ms/帧（约 18–20 fps，随频率与散热浮动）。Apple Silicon 会自动走硬解。
-具体数据与优化记录见 [DEVELOPMENT.md](DEVELOPMENT.md)。
+HEVC 硬解当前覆盖 Main（8 位 4:2:0）；10 位 Main10 / HDR、分辨率中途切换等
+限制见 [DEVELOPMENT.md](DEVELOPMENT.md)。具体数据与优化记录也见该文档。
 
 **BT / 磁力不在本引擎内。** ZuvRust 只负责播放或合并下载引擎产出的文件。
 两者的协作接口是[可用性图](API-CN.md#stream)：下载器写出哪些字节已经到盘，
@@ -136,7 +139,7 @@ ZuvRust 对缺失区间**等待**而不是当成损坏，同时反向上报播�
 | feature | 包含 | 典型应用 |
 | --- | --- | --- |
 | `audio` | AAC / MP3 / FLAC / Opus 解码器，`decode --audio` | 音频播放器、转换工具 |
-| `video` | AV1 软解 + H.264 硬解，`decode`、`stream --video=frames` | 视频播放器 |
+| `video` | AV1 / VP8 / VP9 软解 + H.264 / HEVC 硬解，`decode`、`stream --video=frames` | 视频播放器 |
 | `mux` | probe / mux / remux / fMP4 流转封装 | 下载器、合并工具 |
 | `net` | HTTP / HLS / DASH 取流（`download`、URL 输入；带 ureq + rustls + ring） | 流媒体下载/播放 |
 
@@ -148,13 +151,13 @@ URL 输入报"当前构建未包含网络模块"；`version --json` 的 `protoco
 调用未编译的命令会返回退出码 2 和明确提示。
 
 ```sh
-./scripts/build-modules.sh --release --modules=audio,video,mux  # 桌面端：音频/视频解码播放 + 转封装，无网络栈
+./scripts/build-modules.sh --release --modules=video,mux  # 桌面端：视频解码/播放 + 转封装，无网络栈
 ./scripts/build-modules.sh --release --modules=audio,video,net
 ./scripts/build-modules.sh --release --modules=all          # 四个全开
 ```
 
-默认 Release 产物是给 Lerxu 桌面端的 `audio,video,mux` 构建（启用音频/视频解码播放与合并/转封装，
-只读本地文件，**刻意不带 `net`**：整条 TLS/HTTP 栈实测约 2.6 MB）。
+默认 Release 产物是给 Lerxu 桌面端的 `video,mux` 构建（启用视频解码/播放与合并/转封装，
+只读本地文件，**刻意不带 `net`**：整条 TLS/HTTP 栈实测约 2.6 MB；也暂不含 `audio`）。
 原生平台的默认构建会自动走 PGO（`scripts/build-pgo.sh`）。
 需要完整引擎时从源码构建，或手动运行 CI 工作流并填 `modules=audio,video,mux,net`。
 

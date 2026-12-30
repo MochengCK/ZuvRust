@@ -76,7 +76,7 @@
 |---|---|---|
 | `me-core` | 时间基/轨道/采样/字节读写/随机访问字节源 | 只有"数据形状"，没有算法与 IO |
 | `me-container` | MPEG-TS / ISO BMFF / **Matroska（`.mkv` `.webm`）** / Ogg / 裸流（MPEG 音频、ADTS AAC、FLAC）的探测与解封装 | 探测只读头部，绝不读 `mdat`；封面这类大元数据块只跳块头不读载荷 |
-| `me-decode` | 自研解码（AAC / MP3 / FLAC / Opus / **AV1 软解**）+ 平台硬解（H.264：macOS VideoToolbox / Windows Media Foundation / Linux VA-API；AV1 另有 macOS 硬解）| 硬解优先、自研软解兜底；完全不依赖任何第三方解码库 |
+| `me-decode` | 自研解码（AAC / MP3 / FLAC / Opus / **AV1 / VP8 / VP9 软解**）+ 平台硬解（H.264 / HEVC：macOS VideoToolbox / Windows Media Foundation + D3D11VA / Linux VA-API；AV1 另有 macOS 硬解）| 硬解优先、自研软解兜底；完全不依赖任何第三方解码库 |
 | `me-mux` | 多轨交织 + TS / fMP4 / Matroska / FLV / Ogg / 裸流封装 + 形态转换 | 只搬字节，不重编码 |
 | `me-net` | HLS / DASH / HTTP / 自研 AES / URL / XML | 不碰容器解析 |
 | `me-bt` | bencode / 元信息 / 片选择 / 片存储 / 线协议 / tracker | **预留层**：只做协议编解码与调度，不做网络 IO（见 6.4 的边界） |
@@ -92,7 +92,7 @@
 |---|---|---|
 | `me-core` | 完成 | 47 |
 | `me-container` | 完成（TS 188/192/204、ISO BMFF、fMP4 分片、**Matroska / WebM**、Ogg/Opus、裸 MP3 / ADTS AAC / FLAC） | 133 |
-| `me-decode` | 完成（AAC / MP3 / FLAC / **Opus 全链**：CELT 与 SILK 两条编码路径 + 混合模式 + 冗余帧 + 两侧丢包隐藏与舒适噪声）；**AV1 硬解已接、自研软解已能出像素**（OBU / 序列头 / 颜色配置 / **整段非压缩帧头** / **瓦片切分与算术解码器（§8.2）** / **分区树（§5.11.4）** / **块级语法（§5.11.1/§5.11.5 + 系数）** ✅ 14 条真实参照流逐位精确 / **帧内预测（§7.11.2）** / **反量化 + 反变换（§7.12.4/§7.13）** / **环路滤波：去块（§7.14）+ CDEF（§7.15）+ 环路恢复（§7.17）** / **超分上采样（§7.16）** / **帧间预测（含复合、局部仿射与全局 warp、OBMC、interintra）** / **胶片颗粒合成（§7.18.3）** / **屏幕内容流：`intrabc`（§5.11.5）与 palette（§5.11.18/19）** ✅ 与 dav1d 逐像素一致）；**H.264 三平台硬解已接**（macOS VideoToolbox / Windows Media Foundation + D3D11 / Linux VA-API，共用 `h264.rs` 的解析层） | 419 |
+| `me-decode` | 完成（AAC / MP3 / FLAC / **Opus 全链**：CELT 与 SILK 两条编码路径 + 混合模式 + 冗余帧 + 两侧丢包隐藏与舒适噪声）；**AV1 硬解已接、自研软解已能出像素**（OBU / 序列头 / 颜色配置 / **整段非压缩帧头** / **瓦片切分与算术解码器（§8.2）** / **分区树（§5.11.4）** / **块级语法（§5.11.1/§5.11.5 + 系数）** ✅ 14 条真实参照流逐位精确 / **帧内预测（§7.11.2）** / **反量化 + 反变换（§7.12.4/§7.13）** / **环路滤波：去块（§7.14）+ CDEF（§7.15）+ 环路恢复（§7.17）** / **超分上采样（§7.16）** / **帧间预测（含复合、局部仿射与全局 warp、OBMC、interintra）** / **胶片颗粒合成（§7.18.3）** / **屏幕内容流：`intrabc`（§5.11.5）与 palette（§5.11.18/19）** ✅ 与 dav1d 逐像素一致）；**H.264 三平台硬解已接**（macOS VideoToolbox / Windows Media Foundation + D3D11 / Linux VA-API，共用 `h264.rs` 的解析层）；**HEVC 三平台硬解已接**（Main 8 位 4:2:0：macOS VideoToolbox / Windows D3D11VA / Linux VA-API，解析层 `h265.rs`，Linux 暂无 `/dev/dri` 真机验证）；**VP8 / VP9 自研软解已接**（Profile 0，8 位 4:2:0） | 515 |
 | `me-mux` | 完成（交织、TS、fMP4、**Matroska/.mkv 封装**、**FLV**、**Ogg/Opus**、**裸 MP3**、Annex-B↔AVCC、Opus/VP9 配置盒） | 89 |
 | `me-net` | 完成（HLS 全标签+LL-HLS、DASH+自研 XML、HTTP、自研 AES） | 104 + 2 |
 | `me-bt` | 完成但**不在播放路径上**（见 6.4） | 88 |
@@ -267,7 +267,7 @@ node sdk/js/test/run.mjs --bin target/debug/zuvrust
 | feature | 编译进来的东西 | 典型应用 |
 |---|---|---|
 | `audio` | `me-decode/audio`（AAC / MP3 / FLAC / Opus 软解） | 纯音频播放/转换 |
-| `video` | `me-decode/video`（AV1 软解、H.264 三平台硬解） | 视频播放器 |
+| `video` | `me-decode/video`（AV1 / VP8 / VP9 软解、H.264 / HEVC 三平台硬解） | 视频播放器 |
 | `mux` | `me-mux` 的封装器（probe / mux / remux / fMP4 转封装） | 下载器、合并工具 |
 | `net` | `me-stream/net` → `me-net`（HTTP / HLS / DASH）＋ ureq / rustls / ring | 流媒体下载、URL 输入 |
 
@@ -282,7 +282,7 @@ node sdk/js/test/run.mjs --bin target/debug/zuvrust
 转换），所以它始终很小；封装器才由 `mux` 门控。
 
 ```bash
-./scripts/build-modules.sh --modules=audio,video,mux --release  # 桌面端：音频/视频解码播放 + 转封装，无 net
+./scripts/build-modules.sh --modules=video,mux --release  # 桌面端：视频解码 + 转封装，无 net
 ./scripts/build-modules.sh --modules=audio,video,net --release
 ./scripts/build-modules.sh --modules=all --release
 ./scripts/build-modules.sh --modules=audio,audio   # 报错：模块重复
@@ -292,12 +292,12 @@ node sdk/js/test/run.mjs --bin target/debug/zuvrust
 
 | 应用 | 模块 | 原因 |
 |---|---|---|
-| Lerxu 桌面端 | `audio,video,mux` | 启用音频/视频解码播放，同时保留 probe / mux / remux；只读本地文件（不带 `net`） |
+| Lerxu 桌面端 | `video,mux` | 启用视频解码/播放，同时保留 probe / mux / remux；只读本地文件（不带 `net`，暂不含 `audio`） |
 
 以后新增应用时改这一处（或矩阵里的 `modules`），产物名保持不变，宿主回填路径
 就不用跟着改。手动触发工作流可以覆盖模块组合，用于验收 `audio` / `video` /
 `mux` / `net` / 全量；非默认组合的产物名会带 `-audio-video-mux-net` 这类后缀，且
-**只上传 Actions artifact、不进 Release**（Release 只收桌面端默认的 `audio,video,mux` 产物）。
+**只上传 Actions artifact、不进 Release**（Release 只收桌面端默认的 `video,mux` 产物）。
 默认组合包含 `video` 时，四个原生平台会自动通过 `scripts/build-pgo.sh` 做 PGO 发布构建；
 linux-arm64 交叉构建在 x64 runner 上无法运行训练，仍走普通构建。
 
@@ -636,8 +636,9 @@ await engine.close()
   进度：容器 ✅ → 熵层 ✅ → CELT 前端/分配/PVQ/细能量/频带形状/合成/整链 ✅（含 §6.1）
   → SILK 熵层/参数/合成/重采样/整链 ✅ → 整包（混合 + 冗余帧）✅ → 接 `open_audio_decoder` ✅
   → 丢包隐藏（CELT + SILK）✅ → **12 组官方向量全部对齐**。
-- 解码层的覆盖是 **H.264 / AV1（视频）+ AAC / MP3 / FLAC / Opus（音频）**：音频全是
-  自研实现，视频是"**硬解优先 + 自研软解兜底**"。
+- 解码层的覆盖是 **H.264 / HEVC / AV1 / VP8 / VP9（视频）+ AAC / MP3 / FLAC / Opus（音频）**：音频全是
+  自研实现，视频是"**硬解优先 + 自研软解兜底**"（HEVC 目前只有硬解，HEVC Main10/HDR、
+  码流中途分辨率切换、依赖型切片段尚未支持）。
   FLAC 拿系统解码器做逐样本比对（与原始 WAV 差 0 才算过），MP3 与参考解码器逐样本
   最大差不到 1 个 16 位量化步长；Opus 同口径（见上一条）。
   **Opus 的容器侧已经接上了**（`ogg`：`.opus` 能 `probe`、能 `play`、轨道参数与时长都对），

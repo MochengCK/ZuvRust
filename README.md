@@ -5,8 +5,8 @@ English | [简体中文](README-CN.md)
 **A self-contained media engine for applications.** One executable, a stable
 JSON-RPC API, and zero third-party media libraries.
 
-ZuvRust implements container parsing, remuxing, muxing, AV1 software decoding,
-H.264 hardware decoding and audio decoding itself. Applications talk to it over a
+ZuvRust implements container parsing, remuxing, muxing, AV1/VP8/VP9 software decoding,
+H.264/HEVC hardware decoding and audio decoding itself. Applications talk to it over a
 process boundary: start `zuvrust serve --stdio`, send JSON-RPC requests, receive
 progress notifications and binary media frames.
 
@@ -27,7 +27,7 @@ progress notifications and binary media frames.
 | Mux | Merge audio/video inputs, concatenate segments, choose MP4 / MKV / WebM / TS / FLAC / ADTS |
 | Remux | Change container without re-encoding |
 | Download | HTTP(S), HLS (including AES-128), DASH |
-| Decode video | AV1 software decoder; H.264 via VideoToolbox / Media Foundation / VA-API |
+| Decode video | AV1 (software; VideoToolbox on Apple Silicon), VP8/VP9 software; H.264 / HEVC via VideoToolbox / Media Foundation + D3D11VA / VA-API |
 | Decode audio | AAC-LC, MP3, FLAC, Opus (self-implemented) |
 | Stream | Fragmented MP4 for MSE, or decoded NV12 / PCM packets for custom players |
 | Growing files | Play a file while another process is still downloading it |
@@ -124,13 +124,17 @@ packet (≤ 120 ms) longer than the source.
 
 | Codec | Implementation |
 | --- | --- |
-| AV1 | Self-implemented software decoder; VideoToolbox hardware decode on Apple Silicon M3+ |
+| AV1 | Self-implemented software decoder (8-bit 4:2:0); VideoToolbox hardware decode on Apple Silicon M3+ |
+| VP8 / VP9 | Self-implemented software decoder (Profile 0, 8-bit 4:2:0) |
 | H.264 | System hardware decode on macOS (VideoToolbox), Windows (Media Foundation + D3D11), Linux (VA-API) |
+| HEVC (H.265) | System hardware decode on all three platforms (8-bit 4:2:0 Main): macOS VideoToolbox, Windows D3D11VA, Linux VA-API; no software decoder yet |
 | AAC-LC / MP3 / FLAC / Opus | Self-implemented software decoders |
 
 AV1 software decoding is correct but not yet real-time on older machines:
 roughly 50–55 ms per 1080p frame on a single Intel core (about 18–20 fps,
 depending on frequency and thermals). Apple Silicon uses hardware decoding.
+HEVC hardware decoding currently covers Main (8-bit 4:2:0); Main10/HDR and
+mid-stream resolution changes remain unsupported (see [DEVELOPMENT.md](DEVELOPMENT.md)).
 Details and the optimization log are in [DEVELOPMENT.md](DEVELOPMENT.md).
 
 **BT / magnet links are out of scope.** ZuvRust only plays or muxes files produced
@@ -145,7 +149,7 @@ The engine is split into four independently compiled modules:
 | Feature | Includes | Typical application |
 | --- | --- | --- |
 | `audio` | AAC / MP3 / FLAC / Opus decoders, `decode --audio` | audio players, converters |
-| `video` | AV1 software decode + H.264 hardware decode, `decode`, `stream --video=frames` | video players |
+| `video` | AV1 / VP8 / VP9 software decode + H.264 / HEVC hardware decode, `decode`, `stream --video=frames` | video players |
 | `mux` | probe / mux / remux / fMP4 stream remuxing | downloaders, merging tools |
 | `net` | HTTP / HLS / DASH fetching (`download`, URL inputs; brings ureq + rustls + ring) | streaming download/playback |
 
@@ -158,14 +162,15 @@ reports the compiled `audio` / `video` / `mux` modules in `modules`; calling a
 command whose module was not compiled returns exit code 2 with a clear message.
 
 ```sh
-./scripts/build-modules.sh --release --modules=audio,video,mux  # desktop: audio/video decode/playback + mux, no network stack
+./scripts/build-modules.sh --release --modules=video,mux  # desktop: video decode/playback + mux, no network stack
 ./scripts/build-modules.sh --release --modules=audio,video,net
 ./scripts/build-modules.sh --release --modules=all          # all four
 ```
 
-The default release artifacts are built with `audio,video,mux` for the Lerxu desktop
-application (audio/video decoding/playback plus mux, reading local files only; it
-deliberately excludes `net`: the TLS/HTTP stack measured ~2.6 MB). Native builds of the default combination use PGO
+The default release artifacts are built with `video,mux` for the Lerxu desktop
+application (video decoding/playback plus mux, reading local files only; it
+deliberately excludes `net`: the TLS/HTTP stack measured ~2.6 MB, and `audio` is
+not enabled yet). Native builds of the default combination use PGO
 (`scripts/build-pgo.sh`). For the full engine, build from source or run the CI
 workflow manually with `modules=audio,video,mux,net`.
 
