@@ -895,9 +895,9 @@ impl PlaybackRunner {
 }
 
 fn video_config_bytes(track: &Track, input_name: &str) -> Result<Vec<u8>> {
-    if !matches!(track.codec, CodecId::H264 | CodecId::Av1 | CodecId::Vp9 | CodecId::Vp8) {
+    if !matches!(track.codec, CodecId::H264 | CodecId::H265 | CodecId::Av1 | CodecId::Vp9 | CodecId::Vp8) {
         return Err(MediaError::Unsupported(format!(
-            "{input_name}: 解码目前接了 H.264、AV1、VP8 与 VP9（这条轨是 {}）",
+            "{input_name}: 解码目前接了 H.264、HEVC、AV1、VP8 与 VP9（这条轨是 {}）",
             track.codec.name()
         )));
     }

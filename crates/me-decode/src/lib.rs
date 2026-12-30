@@ -59,6 +59,8 @@ use me_core::{CodecId, MediaError, Result};
 pub mod audio;
 #[cfg(feature = "video")]
 pub mod h264;
+#[cfg(feature = "video")]
+pub mod h265;
 
 #[cfg(all(feature = "video", target_os = "macos"))]
 mod macos;
@@ -261,6 +263,43 @@ fn open_with_mode(mode: DecodeMode, codec: CodecId, config: &[u8]) -> Result<Box
             // 黑屏把缺口藏起来（与 AV1 同一条约定）。
             Ok(Box::new(video::h264::H264Decoder::open(config)?))
         }
+        CodecId::H265 => {
+            // HEVC 目前只有平台硬解这一条路（还没有自研软解）：先把每台机器
+            // 自带的硬解通路试一遍，起不来就把真实原因交给用户。
+            let mut failure: Option<String> = None;
+            #[cfg(target_os = "macos")]
+            if use_hardware {
+                match macos::VtDecoder::open_hevc(config) {
+                    Ok(d) => return Ok(Box::new(d)),
+                    Err(e) => {
+                        tracing::warn!("VideoToolbox HEVC 硬解不可用：{e}");
+                        failure = Some(format!("{e}"));
+                    }
+                }
+            }
+            #[cfg(target_os = "windows")]
+            if use_hardware {
+                match windows::D3d11VaHevcDecoder::open(config) {
+                    Ok(d) => return Ok(Box::new(d)),
+                    Err(e) => {
+                        tracing::warn!("D3D11VA HEVC 硬解不可用：{e}");
+                        failure = Some(format!("D3D11VA：{e}"));
+                    }
+                }
+            }
+            let reason = failure.unwrap_or_else(|| {
+                format!("{} 上没有可用的 HEVC 硬解", hardware_backend())
+            });
+            if mode == DecodeMode::Hardware {
+                return Err(MediaError::Unsupported(format!(
+                    "解码方式是「仅硬解」，但 HEVC 硬解（{}）起不来：{reason}",
+                    hardware_backend()
+                )));
+            }
+            Err(MediaError::Unsupported(format!(
+                "HEVC 目前只支持平台硬解，而这台机器上打不开 HEVC 硬解（{reason}）；引擎还没有 HEVC 自研软解"
+            )))
+        }
         CodecId::Av1 => {
             // 硬解优先，但**先问能力再建会话**：Apple 的 AV1 解码器只存在于硬件里
             // （M3 及以后；Intel 机的 VideoToolbox 连软件兜底都没有 —— 实测
@@ -323,7 +362,7 @@ fn open_with_mode(mode: DecodeMode, codec: CodecId, config: &[u8]) -> Result<Box
             Ok(Box::new(video::vp8::Vp8VideoDecoder::new()))
         }
         other => Err(MediaError::Unsupported(format!(
-            "解码器还没接这个编码：{}（已接：H.264 硬解、AV1 硬解 + 自研软解、VP8/VP9 自研软解）",
+            "解码器还没接这个编码：{}（已接：H.264 硬解、HEVC 硬解、AV1 硬解 + 自研软解、VP8/VP9 自研软解）",
             other.name()
         ))),
     }
@@ -450,13 +489,36 @@ mod tests {
 
     #[test]
     fn unsupported_codec_says_what_is_missing() {
-        // 用引擎真正没接的编码（H.265）来钉"明确报错"这条约定
-        let e = match open_video_decoder(CodecId::H265, &[]) {
-            Ok(_) => panic!("H.265 还没接，不该成功"),
+        // 用引擎真正没接的编码（MP3 音频、H.266 视频都没有解码器）来钉"明确报错"这条约定
+        let e = match open_video_decoder(CodecId::Mp3, &[]) {
+            Ok(_) => panic!("MP3 还没接，不该成功"),
             Err(e) => e,
         };
         let text = format!("{e}");
-        assert!(text.contains("h265"), "错误里要有编码名：{text}");
+        assert!(text.contains("mp3") || text.contains("MP3"), "错误里要有编码名：{text}");
+    }
+
+    /// HEVC 已接平台硬解、但还没有自研软解：没有可用硬解的机器在「自动」模式下
+    /// 要给出能读懂的原因，不能只说"还没接"。
+    #[test]
+    fn hevc_reports_missing_hardware_clearly() {
+        let e = match open_with_mode(DecodeMode::Software, CodecId::H265, &[]) {
+            Ok(_) => panic!("HEVC 还没有自研软解，仅软解模式不该成功"),
+            Err(e) => e,
+        };
+        let text = format!("{e}");
+        assert!(text.contains("HEVC"), "错误里要有编码名：{text}");
+        assert!(text.contains("自研软解"), "要说明缺的是自研软解：{text}");
+        assert!(matches!(e, MediaError::Unsupported(_)), "{text}");
+
+        // 仅硬解但给的 hvcC 不合法：错误要带上平台硬解的名字，且明确是 HEVC
+        let e = match open_with_mode(DecodeMode::Hardware, CodecId::H265, &[]) {
+            Ok(_) => panic!("空 hvcC 建不起硬解会话"),
+            Err(e) => e,
+        };
+        let text = format!("{e}");
+        assert!(text.contains("HEVC") && text.contains("仅硬解"), "{text}");
+        assert!(matches!(e, MediaError::Unsupported(_)), "{text}");
     }
 
     #[test]

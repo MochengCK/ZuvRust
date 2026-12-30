@@ -396,6 +396,7 @@ pub fn hardware_decode_available(codec: &CodecId) -> bool {
     match codec {
         // 两条路任一可用都算有硬解：有厂商 MF 解码器 MFT 走 MF；否则走 D3D11VA。
         CodecId::H264 => probe() || d3d11va::probe(),
+        CodecId::H265 => d3d11va_hevc::probe(),
         _ => false,
     }
 }
@@ -1210,6 +1211,10 @@ impl crate::VideoDecoder for MfDecoder {
 mod d3d11va;
 pub use d3d11va::D3d11VaDecoder;
 
+#[path = "windows_d3d11va_hevc.rs"]
+mod d3d11va_hevc;
+pub use d3d11va_hevc::D3d11VaHevcDecoder;
+
 // 安全性：COM 对象的线程亲和性由我们保证 —— 一个解码器只在一个线程上用
 //（`decode` 顺序调用），跨线程只是把所有权搬过去。硬件 MFT 本身是自由线程的，
 // 但"同时从两个线程调同一个 transform"不是我们的用法。
@@ -1258,7 +1263,8 @@ mod tests {
     #[test]
     fn probe_is_safe_on_a_machine_without_hardware() {
         let available = hardware_decode_available(&CodecId::H264);
-        println!("Media Foundation 探测：h264={available}");
+        let hevc = hardware_decode_available(&CodecId::H265);
+        println!("Windows 硬解探测：h264={available} hevc={hevc}");
         assert!(!hardware_decode_available(&CodecId::Vp9));
         assert!(!hardware_decode_available(&CodecId::Av1));
     }

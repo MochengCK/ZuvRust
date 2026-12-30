@@ -1,4 +1,4 @@
-//! macOS 硬解：**VideoToolbox**（H.264 与 AV1）。
+//! macOS 硬解：**VideoToolbox**（H.264、HEVC 与 AV1）。
 //!
 //! 为什么用它：它是操作系统自带的解码能力（就像系统的音频栈一样），不是
 //! FFmpeg/GStreamer 那类第三方媒体引擎；硬解在功耗与 4K 播放上也是唯一实用的选择。
@@ -70,6 +70,7 @@ const PIXEL_FORMAT_420V: u32 = 0x3432_3076;
 
 /// `CMVideoCodecType`：`'avc1'` / `'hvc1'` / `'av01'`（都是四字符码）。
 const CODEC_TYPE_H264: u32 = 0x6176_6331;
+const CODEC_TYPE_HEVC: u32 = 0x6876_6331;
 const CODEC_TYPE_AV1: u32 = 0x6176_3031;
 
 /// `kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms` = `'sdat'`。
@@ -167,6 +168,15 @@ extern "C" {
         nal_unit_header_length: i32,
         format_description_out: *mut CMFormatDescriptionRef,
     ) -> OSStatus;
+    fn CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+        allocator: CFAllocatorRef,
+        parameter_set_count: usize,
+        parameter_sets: *const *const u8,
+        parameter_set_sizes: *const usize,
+        nal_unit_header_length: i32,
+        extensions: CFDictionaryRef,
+        format_description_out: *mut CMFormatDescriptionRef,
+    ) -> OSStatus;
     /// 通用格式描述：换编码（AV1）时要靠它，因为 CoreMedia 没有
     /// "`CMVideoFormatDescriptionCreateFromAV1…`" 这样的入口。
     fn CMVideoFormatDescriptionCreate(
@@ -255,6 +265,7 @@ struct Shared {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VtCodec {
     H264,
+    Hevc,
     Av1,
 }
 
@@ -262,6 +273,7 @@ impl VtCodec {
     fn name(self) -> &'static str {
         match self {
             VtCodec::H264 => "h264",
+            VtCodec::Hevc => "hevc",
             VtCodec::Av1 => "av1",
         }
     }
@@ -278,6 +290,11 @@ pub struct VtDecoder {
     session: VTDecompressionSessionRef,
     /// 回调的 refcon：`Box::into_raw` 放飞，`Drop` 时收回（VT 只持裸指针）。
     shared: *mut Shared,
+    /// HEVC 样本的 NAL 长度前缀字节数（构造时从 hvcC 读出）
+    nal_length_size: usize,
+    /// HEVC 随机访问从 CRA 开始时丢弃后续 RASL 前沿图（8.3.1）
+    skip_rasl: bool,
+    seen_first_picture: bool,
 }
 
 impl VtDecoder {
@@ -327,6 +344,65 @@ impl VtDecoder {
                 format,
                 session,
                 shared,
+                nal_length_size: 4,
+                skip_rasl: false,
+                seen_first_picture: false,
+            }),
+            Err(e) => {
+                unsafe {
+                    let _ = Box::from_raw(shared);
+                    CFRelease(format);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// 用 `hvcC`（HEVC 的解码器初始化数据）建会话。
+    pub fn open_hevc(hvcc: &[u8]) -> Result<Self> {
+        let parsed = crate::h265::Hvcc::parse(hvcc)?;
+        parsed.first_sps()?.check_supported()?;
+        // VT 要的是"参数集数组 + 长度数组"，顺序按 VPS → SPS → PPS。
+        let mut sets: Vec<&[u8]> = Vec::new();
+        sets.extend(parsed.vps_nals.iter().map(|v| v.as_slice()));
+        sets.extend(parsed.sps_nals.iter().map(|v| v.as_slice()));
+        sets.extend(parsed.pps_nals.iter().map(|v| v.as_slice()));
+        if sets.is_empty() {
+            return Err(MediaError::Bitstream("hvcC 里没有 VPS/SPS/PPS".into()));
+        }
+        let pointers: Vec<*const u8> = sets.iter().map(|s| s.as_ptr()).collect();
+        let sizes: Vec<usize> = sets.iter().map(|s| s.len()).collect();
+        let mut format: CMFormatDescriptionRef = std::ptr::null_mut();
+        let status = unsafe {
+            CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                std::ptr::null(),
+                sets.len(),
+                pointers.as_ptr(),
+                sizes.as_ptr(),
+                4, // 引擎里 HEVC 采样统一按 4 字节长度前缀
+                std::ptr::null(),
+                &mut format,
+            )
+        };
+        if status != 0 || format.is_null() {
+            return Err(MediaError::Bitstream(format!(
+                "VideoToolbox 不接受这组 HEVC 参数集（OSStatus {status}）"
+            )));
+        }
+        let shared = Box::into_raw(Box::new(Shared {
+            frames: Mutex::new(Vec::new()),
+            error: Mutex::new(None),
+        }));
+        match unsafe { create_session(format, shared, VtCodec::Hevc) } {
+            Ok(session) => Ok(Self {
+                codec: VtCodec::Hevc,
+                config: hvcc.to_vec(),
+                format,
+                session,
+                shared,
+                nal_length_size: parsed.nal_length_size,
+                skip_rasl: false,
+                seen_first_picture: false,
             }),
             Err(e) => {
                 unsafe {
@@ -355,6 +431,9 @@ impl VtDecoder {
             format: std::ptr::null_mut(),
             session: std::ptr::null_mut(),
             shared,
+            nal_length_size: 4,
+            skip_rasl: false,
+            seen_first_picture: false,
         })
     }
 
@@ -549,8 +628,7 @@ unsafe fn av1_format_description(
 pub fn hardware_decode_available(codec: &CodecId) -> bool {
     let codec_type = match codec {
         CodecId::H264 => CODEC_TYPE_H264,
-        // 引擎还没接 HEVC 解码通路：即使系统有 HEVC 硬解，也不能对宿主谎报可用
-        CodecId::H265 => return false,
+        CodecId::H265 => CODEC_TYPE_HEVC,
         CodecId::Av1 => CODEC_TYPE_AV1,
         // 其余编码在 VideoToolbox 这边没有硬解通道（VP9/VP8：Apple 只对 VP9 提供
         // 受限支持，且不在这条通路上）
@@ -584,6 +662,32 @@ impl crate::VideoDecoder for VtDecoder {
             if !info.has_bitstream {
                 // 只有时间分隔符/序列头/元数据：确实还没有要解的东西
                 return Ok(Vec::new());
+            }
+        }
+        if self.codec == VtCodec::Hevc {
+            let nals = crate::h265::split_length_prefixed(sample_avcc, self.nal_length_size)?;
+            let vcl = nals
+                .iter()
+                .find_map(|nal| {
+                    let t = crate::h265::nal_type(nal)?;
+                    crate::h265::is_vcl(t).then_some(t)
+                });
+            if let Some(t) = vcl {
+                let is_rasl = t == 8 || t == 9;
+                if !self.seen_first_picture {
+                    self.seen_first_picture = true;
+                    if t == 21 {
+                        self.skip_rasl = true;
+                    }
+                    if is_rasl {
+                        return Ok(Vec::new());
+                    }
+                } else if self.skip_rasl {
+                    if is_rasl {
+                        return Ok(Vec::new());
+                    }
+                    self.skip_rasl = false;
+                }
             }
         }
         let block = unsafe {
@@ -893,9 +997,10 @@ mod tests {
     fn hardware_probe_names_the_platform() {
         // 只钉"FFI 调得通、对已知编码给出确定答案"（真值随机器变，不做断言）
         let h264 = hardware_decode_available(&CodecId::H264);
+        let h265 = hardware_decode_available(&CodecId::H265);
         let av1 = hardware_decode_available(&CodecId::Av1);
         // 打印出来便于人工核对（`cargo test -- --nocapture`）
-        println!("硬解探测：h264={h264} av1={av1}");
+        println!("硬解探测：h264={h264} hevc={h265} av1={av1}");
         // 没有硬解的编码一律 false（VP9 不在 VideoToolbox 这条通路上）
         assert!(!hardware_decode_available(&CodecId::Vp9));
         assert!(!hardware_decode_available(&CodecId::Aac));
