@@ -65,15 +65,11 @@ const PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
 /// `kCMBlockBufferAssureMemoryNowFlag`（让 Create 立刻分配内存块）
 const BLOCK_BUFFER_ASSURE_MEMORY_NOW: u32 = 1 << 1;
 
-/// `VTDecodeFrameFlags`：只冲刷、不产出帧（VideoToolbox 的"flush"惯用法）。
-const DECODE_FLAG_DO_NOT_OUTPUT_FRAME: VTDecodeFrameFlags = 1 << 3;
-
 /// `kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`（'420v'，即 NV12）。
 const PIXEL_FORMAT_420V: u32 = 0x3432_3076;
 
 /// `CMVideoCodecType`：`'avc1'` / `'hvc1'` / `'av01'`（都是四字符码）。
 const CODEC_TYPE_H264: u32 = 0x6176_6331;
-const CODEC_TYPE_HEVC: u32 = 0x6876_6331;
 const CODEC_TYPE_AV1: u32 = 0x6176_3031;
 
 /// `kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms` = `'sdat'`。
@@ -242,6 +238,10 @@ extern "C" {
     fn VTDecompressionSessionWaitForAsynchronousFrames(
         session: VTDecompressionSessionRef,
     ) -> OSStatus;
+    fn VTDecompressionSessionCompleteFrames(
+        session: VTDecompressionSessionRef,
+        complete_until_presentation_time_stamp: CmTime,
+    ) -> OSStatus;
     fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
 }
 
@@ -283,7 +283,10 @@ pub struct VtDecoder {
 impl VtDecoder {
     /// 用 `avcC`（H.264 的解码器初始化数据）建会话。
     pub fn open_h264(avcc: &[u8]) -> Result<Self> {
-        // 参数集解析在 `h264` 里（三个平台共用；VA-API 那条路要靠它做整段解析）
+        // 参数集解析在 `h264` 里（三个平台共用；VA-API 那条路要靠它做整段解析）。
+        // 先走一遍 Config::parse，和 Windows/Linux 保持同口径：10 位/隔行/FMO
+        // 这类引擎不接受的构造在这里就给出明确原因，而不是让 VT 回一个裸 OSStatus。
+        crate::h264::Config::parse(avcc)?;
         let (sps_list, pps_list) = crate::h264::parse_avcc(avcc)?;
         // VT 要的是"参数集数组 + 长度数组"。SPS/PPS 各取第一条即可（多 SPS 是
         // 码流切换用的，播放路径上第一条就是当前序列的）。
@@ -546,7 +549,8 @@ unsafe fn av1_format_description(
 pub fn hardware_decode_available(codec: &CodecId) -> bool {
     let codec_type = match codec {
         CodecId::H264 => CODEC_TYPE_H264,
-        CodecId::H265 => CODEC_TYPE_HEVC,
+        // 引擎还没接 HEVC 解码通路：即使系统有 HEVC 硬解，也不能对宿主谎报可用
+        CodecId::H265 => return false,
         CodecId::Av1 => CODEC_TYPE_AV1,
         // 其余编码在 VideoToolbox 这边没有硬解通道（VP9/VP8：Apple 只对 VP9 提供
         // 受限支持，且不在这条通路上）
@@ -674,16 +678,21 @@ impl crate::VideoDecoder for VtDecoder {
             // AV1 还没建会话（一个采样都没喂过）：没有排队帧可吐
             return Ok(Vec::new());
         }
-        // 空采样 + DoNotOutputFrame = VideoToolbox 的"把排队帧吐出来"惯用法。
+        // VideoToolbox 的冲刷入口是 VTDecompressionSessionCompleteFrames，
+        // 不是往 DecodeFrame 塞空 CMSampleBuffer（空指针会被参数校验直接拒掉，
+        // 排队帧永远吐不出来）。传 kCMTimeInvalid = 完成所有已提交的帧。
+        let invalid_time = CmTime {
+            value: 0,
+            timescale: 0,
+            flags: 0,
+            epoch: 0,
+        };
         unsafe {
-            VTDecompressionSessionDecodeFrame(
-                self.session,
-                std::ptr::null_mut(),
-                DECODE_FLAG_DO_NOT_OUTPUT_FRAME,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
+            VTDecompressionSessionCompleteFrames(self.session, invalid_time);
             VTDecompressionSessionWaitForAsynchronousFrames(self.session);
+        }
+        if let Some(e) = self.take_error() {
+            return Err(MediaError::Bitstream(e));
         }
         Ok(self.take_frames())
     }

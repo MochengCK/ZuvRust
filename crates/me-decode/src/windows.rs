@@ -182,8 +182,9 @@ struct MftOutputStreamInfo {
 struct MftOutputDataBuffer {
     stream_id: u32,
     sample: *mut c_void,
-    buffer: *mut c_void,
     status: u32,
+    /// 输出时 MFT 可能放进来的事件集合，不取出也要负责 Release。
+    events: *mut c_void,
 }
 
 impl Default for MftOutputDataBuffer {
@@ -191,8 +192,8 @@ impl Default for MftOutputDataBuffer {
         Self {
             stream_id: 0,
             sample: std::ptr::null_mut(),
-            buffer: std::ptr::null_mut(),
             status: 0,
+            events: std::ptr::null_mut(),
         }
     }
 }
@@ -393,7 +394,8 @@ fn probe() -> bool {
 /// 这台机器上有没有 MF 硬件硬解（这个后端只接了 H.264）。
 pub fn hardware_decode_available(codec: &CodecId) -> bool {
     match codec {
-        CodecId::H264 => probe(),
+        // 两条路任一可用都算有硬解：有厂商 MF 解码器 MFT 走 MF；否则走 D3D11VA。
+        CodecId::H264 => probe() || d3d11va::probe(),
         _ => false,
     }
 }
@@ -470,7 +472,16 @@ impl D3d {
     }
 
     /// 把解码器给的纹理拷到 staging 纹理上再读回来（GPU 内存 → 系统内存的**唯一**通路）。
-    unsafe fn copy_texture(&mut self, texture: *mut c_void) -> Result<(u32, u32, Vec<u8>, usize)> {
+    ///
+    /// 解码器纹理可能是对齐后的编码尺寸（如 1080p 给 1088 行），staging 必须与源
+    /// 同尺寸才能 `CopyResource`，但输出只截取 `out_w × out_h` 的显示区域。色度平面
+    /// 仍按**源纹理高度**定位，不能按裁剪后的显示高度定位。
+    unsafe fn copy_texture(
+        &mut self,
+        texture: *mut c_void,
+        out_w: u32,
+        out_h: u32,
+    ) -> Result<(u32, u32, Vec<u8>, usize)> {
         let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3d11Texture2DDesc) =
             slot(texture, 10);
         let mut desc = D3d11Texture2DDesc::default();
@@ -492,7 +503,8 @@ impl D3d {
                 mip_levels: 1,
                 array_size: 1,
                 format: DXGI_FORMAT_NV12,
-                sample_desc: DxgiSampleDesc::default(),
+                // D3D11 非 MSAA 纹理的 SampleDesc.Count 必须是 1（0 会被视为非法描述）
+                sample_desc: DxgiSampleDesc { count: 1, quality: 0 },
                 usage: D3D11_USAGE_STAGING,
                 bind_flags: 0,
                 cpu_access_flags: D3D11_CPU_ACCESS_READ,
@@ -540,17 +552,25 @@ impl D3d {
         if hr != S_OK || mapped.data.is_null() {
             return Err(MediaError::Io(format!("映射 staging 纹理失败（{hr:#x}）")));
         }
-        let width = desc.width as usize;
-        let height = desc.height as usize;
+        let src_w = desc.width as usize;
+        let src_h = desc.height as usize;
+        let width = (out_w as usize).clamp(1, src_w.max(1));
+        let height = ((out_h as usize).clamp(1, src_h.max(1))) & !1usize;
+        let height = height.max(2.min(src_h & !1usize));
         let row_pitch = mapped.row_pitch as usize;
-        let depth_pitch = mapped.depth_pitch as usize;
-        let mut out = vec![0u8; VideoFrame::expected_len(desc.width, desc.height)];
+        let _ = mapped.depth_pitch;
+        let mut out = vec![0u8; VideoFrame::expected_len(width as u32, height as u32)];
         let src = mapped.data as *const u8;
         for row in 0..height {
-            std::ptr::copy_nonoverlapping(src.add(row * row_pitch), out.as_mut_ptr().add(row * width), width);
+            std::ptr::copy_nonoverlapping(
+                src.add(row * row_pitch),
+                out.as_mut_ptr().add(row * width),
+                width,
+            );
         }
-        // NV12 的两个平面在 D3D11 的映射里是"两个深度切片"：色度平面从 DepthPitch 开始
-        let chroma = src.add(depth_pitch.max(row_pitch * height));
+        // D3D11 的 NV12 单子资源里色度平面紧跟在完整亮度平面之后，
+        // 两平面共用同一个 RowPitch；源纹理若高于显示高度，色度偏移要按源高算。
+        let chroma = src.add(row_pitch * src_h);
         for row in 0..height / 2 {
             std::ptr::copy_nonoverlapping(
                 chroma.add(row * row_pitch),
@@ -560,7 +580,7 @@ impl D3d {
         }
         let unmap: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = slot(self.context, 15);
         unmap(self.context, self.staging, 0);
-        Ok((desc.width, desc.height, out, row_pitch))
+        Ok((width as u32, height as u32, out, row_pitch))
     }
 }
 
@@ -692,8 +712,16 @@ impl MfDecoder {
             hr = attr_set_u32(input_type, &MF_MT_INTERLACE_MODE, MF_VIDEO_INTERLACE_PROGRESSIVE);
         }
         if hr == S_OK {
-            // 参数集也挂在媒体类型上（MF 的两条取参数集通路：这里 + 码流里）
-            hr = attr_set_blob(input_type, &MF_MT_MPEG_SEQUENCE_HEADER, &config.avcc);
+            // 参数集也挂在媒体类型上（MF 的两条取参数集通路：这里 + 码流里）。
+            // MF_MT_MPEG_SEQUENCE_HEADER 要 Annex-B 的 SPS/PPS，不是 avcC 配置盒。
+            match config.annexb_parameter_sets() {
+                Ok(seq) => hr = attr_set_blob(input_type, &MF_MT_MPEG_SEQUENCE_HEADER, &seq),
+                Err(e) => {
+                    release(input_type);
+                    release(transform);
+                    return Err(e);
+                }
+            }
         }
         let set_input: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> i32 =
             slot(transform, 15);
@@ -837,19 +865,18 @@ impl MfDecoder {
                 let mut status = 0u32;
                 let hr = process_output(self.transform, 0, 1, &mut data, &mut status);
                 if hr == S_OK {
-                    // 有些实现把画面放在 pBuffer 上（而不是 pSample）—— 两条都认
                     let produced = if !data.sample.is_null() {
                         Some(self.sample_to_frame(data.sample))
-                    } else if !data.buffer.is_null() {
-                        Some(self.copy_system_buffer(data.buffer, self.fallback_pts_us + 1))
                     } else {
                         None
                     };
-                    if !data.sample.is_null() {
+                    // 自建样本时 data.sample 就是我们传进去的指针，只释放一次；
+                    // MFT 自带样本时它返回的是新引用，需要单独释放。
+                    if !data.sample.is_null() && data.sample != our_sample {
                         release(data.sample);
                     }
-                    if !data.buffer.is_null() {
-                        release(data.buffer);
+                    if !data.events.is_null() {
+                        release(data.events);
                     }
                     if !our_sample.is_null() {
                         release(our_sample);
@@ -863,6 +890,9 @@ impl MfDecoder {
                         None => {}
                     }
                     continue;
+                }
+                if !data.events.is_null() {
+                    release(data.events);
                 }
                 if !our_sample.is_null() {
                     release(our_sample);
@@ -976,7 +1006,7 @@ impl MfDecoder {
                     .d3d
                     .as_mut()
                     .expect("上面已经确认 d3d 存在")
-                    .copy_texture(texture);
+                    .copy_texture(texture, self.width, self.height);
                 release(texture);
                 copied.map(|(w, h, nv12, _)| VideoFrame {
                     width: w,
@@ -1175,6 +1205,10 @@ impl crate::VideoDecoder for MfDecoder {
         "mediafoundation"
     }
 }
+
+#[path = "windows_d3d11va.rs"]
+mod d3d11va;
+pub use d3d11va::D3d11VaDecoder;
 
 // 安全性：COM 对象的线程亲和性由我们保证 —— 一个解码器只在一个线程上用
 //（`decode` 顺序调用），跨线程只是把所有权搬过去。硬件 MFT 本身是自由线程的，

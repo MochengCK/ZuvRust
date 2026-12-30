@@ -174,17 +174,9 @@ fn parse_decode_mode(me_decode: Option<&str>, no_hw: bool) -> DecodeMode {
 /// 不要拿编码名字去猜 —— AV1 在 Intel Mac 上没有硬解，猜会把开关做成假的。
 #[cfg(feature = "video")]
 pub fn hardware_decode_supported(codec: CodecId) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        macos::hardware_decode_available(&codec)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        // 其它平台的探测还没接（VA-API / Media Foundation），保守回答"没有"，
-        // 免得 UI 显示硬解而实际在跑软解。真要接的时候按平台补实现。
-        let _ = codec;
-        false
-    }
+    // 与 `hardware_decode_available` 共用同一份平台探测：
+    // macOS = VideoToolbox、Windows = Media Foundation、Linux = VA-API。
+    hardware_decode_available(&codec)
 }
 
 /// 打开一个视频解码器（按 [`decode_mode`] 决定硬解 / 软解 / 自适应）。
@@ -233,7 +225,19 @@ fn open_with_mode(mode: DecodeMode, codec: CodecId, config: &[u8]) -> Result<Box
                     Ok(d) => return Ok(Box::new(d)),
                     Err(e) => {
                         tracing::warn!("Media Foundation 硬解不可用：{e}");
-                        failure = Some(format!("{e}"));
+                        failure = Some(format!("Media Foundation：{e}"));
+                    }
+                }
+                // 厂商硬件 MFT 缺失时（例如 Boot Camp 的 Intel 核显）MF 枚举不到硬解，
+                // 但 D3D11 视频设备仍然支持 H.264 VLD：改走 D3D11VA 硬解。
+                match windows::D3d11VaDecoder::open(config) {
+                    Ok(d) => return Ok(Box::new(d)),
+                    Err(e) => {
+                        tracing::warn!("D3D11VA 硬解不可用：{e}");
+                        failure = Some(match failure {
+                            Some(prev) => format!("{prev}；D3D11VA：{e}"),
+                            None => format!("D3D11VA：{e}"),
+                        });
                     }
                 }
             }
@@ -338,7 +342,7 @@ pub fn hardware_backend() -> &'static str {
     }
     #[cfg(target_os = "windows")]
     {
-        "mediafoundation"
+        "mediafoundation/d3d11va"
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -415,13 +419,21 @@ mod tests {
             Ok(d) => {
                 let backend = d.backend();
                 assert!(
-                    matches!(backend, "videotoolbox" | "vaapi" | "mediafoundation" | "self-h264"),
+                    matches!(
+                        backend,
+                        "videotoolbox" | "vaapi" | "mediafoundation" | "d3d11va" | "self-h264"
+                    ),
                     "H.264 的后端只能是硬解或自研软解：{backend}"
                 );
                 if backend == "self-h264" {
                     assert!(
                         !hardware_decode_available(&CodecId::H264),
                         "有硬解时不该落到自研软解"
+                    );
+                } else if cfg!(target_os = "windows") {
+                    assert!(
+                        matches!(backend, "mediafoundation" | "d3d11va"),
+                        "Windows 硬解后端名只能是 mediafoundation 或 d3d11va：{backend}"
                     );
                 } else {
                     assert_eq!(backend, hardware_backend(), "后端名要与平台一致");

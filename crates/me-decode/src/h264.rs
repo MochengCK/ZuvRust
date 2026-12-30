@@ -14,9 +14,9 @@
 //!
 //! ## 支持口径（超出即明确报 `Unsupported`）
 //!
-//! **8 位 4:2:0 的逐行帧 + 滑动窗口 / 自适应参考帧标记（MMCO）**，并支持
-//! `gaps_in_frame_num_value_allowed_flag`（frame_num 跳号时按不存在的短期帧推断）。
-//! 隔行/场、10 位色深、FMO、SP/SI 切片、长期参考帧列表重排仍明确报错 ——
+//! **8 位 4:2:0 的逐行帧**：这是现实里绝大多数 H.264 素材的形态，也是三个后端
+//! 能给出**一致行为**的最小交集。参考帧管理覆盖滑动窗口、MMCO（1~6）、长期参考
+//! 与 `frame_num` 跳号；隔行/场、10 位色深、FMO、SP/SI 切片仍明确报错 ——
 //! "猜着解"出来的错色/错位画面比一句清楚的不支持难查得多（这是引擎的硬约定）。
 //!
 //! 规范引用都指 **ITU-T H.264（ISO/IEC 14496-10）**：语法见 7.3、推导见 8.2。
@@ -765,7 +765,7 @@ impl Pps {
 pub enum RefListMod {
     /// `modification_of_pic_nums_idc` 0/1：相对当前帧往前/往后数第 `abs_diff + 1` 帧
     ShortTerm { negative: bool, abs_diff: u32 },
-    /// `modification_of_pic_nums_idc` 2：长期参考帧（引擎不支持，留着是为了把位读完）
+    /// `modification_of_pic_nums_idc` 2：按 `LongTermPicNum` 选长期参考帧
     LongTerm { long_term_pic_num: u32 },
 }
 
@@ -890,11 +890,6 @@ impl SliceHeader {
         if self.redundant_pic_cnt != 0 {
             return Err(MediaError::Unsupported(
                 "H.264 用了冗余切片（redundant_pic_cnt > 0），引擎不支持".into(),
-            ));
-        }
-        if self.dec_ref_pic_marking.long_term_reference {
-            return Err(MediaError::Unsupported(
-                "H.264 把 IDR 标成了长期参考帧，引擎只支持短期参考".into(),
             ));
         }
         Ok(())
@@ -1267,29 +1262,80 @@ impl PocState {
 
 // ── DPB 与参考帧列表（8.2.4 / 8.2.5） ────────────────────────────────────────
 
-/// DPB 里的一个**短期参考帧**。
+/// DPB 里的一个参考帧（短期或长期）。
 ///
-/// `slot` 是后端的句柄（VA-API 是 surfacce id），本模块不解释它。
+/// `slot` 是后端的句柄（VA-API 是 surface id，自研软解是帧缓冲下标），
+/// 本模块不解释它。`frame_num` 始终保留短期编号；长期参考帧额外带
+/// `long_term_frame_idx`（帧编码下就等于 `LongTermPicNum`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RefPic {
     pub slot: u32,
     pub frame_num: u32,
     pub poc: i32,
+    pub long_term_frame_idx: Option<u32>,
 }
 
-/// 参考帧列表（DPB）—— 只支持**滑动窗口标记**：没有 MMCO、没有长期参考。
+impl RefPic {
+    pub fn short_term(slot: u32, frame_num: u32, poc: i32) -> Self {
+        Self {
+            slot,
+            frame_num,
+            poc,
+            long_term_frame_idx: None,
+        }
+    }
+
+    pub fn long_term(slot: u32, frame_num: u32, poc: i32, long_term_frame_idx: u32) -> Self {
+        Self {
+            slot,
+            frame_num,
+            poc,
+            long_term_frame_idx: Some(long_term_frame_idx),
+        }
+    }
+
+    pub fn is_long_term(&self) -> bool {
+        self.long_term_frame_idx.is_some()
+    }
+}
+
+/// 一张参考图处理完之后对 DPB 的改动。
 ///
-/// 这是"硬件负责参考、我们负责顺序"的分工：参考帧该不该留着由这份表说话，
-/// 具体怎么拿它做帧间预测是驱动/系统解码器的事。表错了（留早了、删晚了），
-/// 驱动要么拿到已释放的面，要么被喂不存在的参考帧 —— 都会静默出错帧。
+/// `removed` 是本次被标为「不再用作参考」的旧帧（调用方据此释放/复用它们的
+/// 后端槽位）；`current_long_term_frame_idx` 是当前图最终成为长期参考帧时的
+/// 索引（`None` = 当前图是短期参考帧或不是参考帧）。
+#[derive(Debug, Clone, Default)]
+pub struct DpbUpdate {
+    pub removed: Vec<RefPic>,
+    pub current_long_term_frame_idx: Option<u32>,
+}
+
+/// H.264 参考帧 DPB（8.2.4 / 8.2.5）。
+///
+/// 覆盖滑动窗口标记、自适应 MMCO 1~6、长期参考帧、`frame_num` 跳号占位与
+/// 长期/短期混合的参考帧列表初始化与重排。Linux VA-API 直接拿它填
+/// `VAPictureParameterBufferH264` / `VASliceParameterBufferH264`；自研软解的
+/// 参考帧管理也遵循同一套规则（各自保存帧数据，这里只记元数据）。
 #[derive(Debug, Clone, Default)]
 pub struct Dpb {
     refs: Vec<RefPic>,
+    /// `MaxLongTermFrameIdx`；`None` 对应规范里的 -1（不保留长期参考帧）
+    max_long_term_frame_idx: Option<u32>,
+    /// 上一个参考图的 `frame_num`（检测跳号用）
+    prev_ref_frame_num: Option<u32>,
+    /// 跳号时生成的「不存在的短期参考帧」占位（只占 DPB 容量，不对应槽位）
+    gap_placeholders: usize,
+}
+
+/// DPB 参考帧容量：SPS 的 `max_num_ref_frames`，并限制在 16 个以内
+/// （VA-API 的 `ReferenceFrames[16]` 与 H.264 规范的上限都是 16）。
+fn dpb_cap(max_num_ref_frames: u32) -> usize {
+    (max_num_ref_frames.max(1) as usize).min(16)
 }
 
 impl Dpb {
     pub fn clear(&mut self) {
-        self.refs.clear();
+        *self = Self::default();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1304,48 +1350,360 @@ impl Dpb {
         &self.refs
     }
 
-    /// 滑动窗口标记（8.2.5.3）：参考帧已满就淘汰 `FrameNumWrap` 最小的那个
-    /// （同值再比 POC），返回被淘汰的帧（调用方据此决定能不能复用它的面）。
-    ///
-    /// 在**加入新参考帧之前**调用：`curr_frame_num` 是当前图的 `frame_num`
-    /// （FrameNumWrap 是"相对当前图"的编号，这个参数不能省）。
-    pub fn mark_sliding_window(
-        &mut self,
-        max_num_ref_frames: u32,
-        curr_frame_num: u32,
-        max_frame_num: u32,
-    ) -> Vec<RefPic> {
-        let cap = max_num_ref_frames.max(1) as usize;
-        let mut removed = Vec::new();
-        while self.refs.len() >= cap {
-            let Some(idx) = (0..self.refs.len()).min_by_key(|&i| {
-                let r = &self.refs[i];
-                (frame_num_wrap(r.frame_num, curr_frame_num, max_frame_num), r.poc)
-            }) else {
-                break;
-            };
-            removed.push(self.refs.remove(idx));
-        }
-        removed
+    pub fn gap_placeholders(&self) -> usize {
+        self.gap_placeholders
     }
 
     pub fn push(&mut self, pic: RefPic) {
         self.refs.push(pic);
     }
 
-    /// 默认参考帧列表（8.2.4.1：帧、无长期参考、未用过 MMCO 的情形）：
-    /// 短期参考帧按 `FrameNumWrap` 降序，同值再按 POC 降序。
-    pub fn default_list(&self, list1: bool, curr_frame_num: u32, max_frame_num: u32) -> Vec<RefPic> {
-        let mut list = self.refs.clone();
-        list.sort_by_key(|r| {
-            let wrap = frame_num_wrap(r.frame_num, curr_frame_num, max_frame_num);
-            if list1 {
-                (wrap, r.poc) // list1：升序
-            } else {
-                (-wrap, -r.poc) // list0：降序
+    /// 为一张即将加入的新参考帧腾位：DPB 满时把 `FrameNumWrap` 最小（同值再比
+    /// POC）的短期参考帧标为不再参考。长期参考帧不参与滑动窗口淘汰；找不到
+    /// 短期帧时先消耗跳号占位（占位本身没有槽位可释放）。
+    fn slide_window_for_new_ref(
+        &mut self,
+        cap: usize,
+        curr_frame_num: u32,
+        max_frame_num: u32,
+        removed: &mut Vec<RefPic>,
+    ) {
+        while self.refs.len() + self.gap_placeholders >= cap {
+            if !self.evict_one_oldest_short(curr_frame_num, max_frame_num, removed) {
+                break;
             }
-        });
+        }
+    }
+
+    /// 淘汰最老的短期参考帧；没有短期帧时消耗一个跳号占位。返回是否真的腾出了
+    /// 一个容量单位。
+    fn evict_one_oldest_short(
+        &mut self,
+        curr_frame_num: u32,
+        max_frame_num: u32,
+        removed: &mut Vec<RefPic>,
+    ) -> bool {
+        let oldest = (0..self.refs.len())
+            .filter(|&i| !self.refs[i].is_long_term())
+            .min_by_key(|&i| {
+                let r = &self.refs[i];
+                (frame_num_wrap(r.frame_num, curr_frame_num, max_frame_num), r.poc)
+            });
+        if let Some(idx) = oldest {
+            removed.push(self.refs.remove(idx));
+            return true;
+        }
+        if self.gap_placeholders > 0 {
+            self.gap_placeholders -= 1;
+            return true;
+        }
+        false
+    }
+
+    fn evict_one_long_term(&mut self, removed: &mut Vec<RefPic>) -> bool {
+        let victim = (0..self.refs.len())
+            .filter(|&i| self.refs[i].is_long_term())
+            .max_by_key(|&i| self.refs[i].long_term_frame_idx);
+        if let Some(idx) = victim {
+            removed.push(self.refs.remove(idx));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 滑动窗口标记（8.2.5.3）：在加入新参考帧之前调用，把 DPB 腾到还能再放
+    /// 一张图（返回被淘汰的帧）。保留这个名字给单测与简单调用方使用。
+    pub fn mark_sliding_window(
+        &mut self,
+        max_num_ref_frames: u32,
+        curr_frame_num: u32,
+        max_frame_num: u32,
+    ) -> Vec<RefPic> {
+        let cap = dpb_cap(max_num_ref_frames);
+        let mut removed = Vec::new();
+        self.slide_window_for_new_ref(cap, curr_frame_num, max_frame_num, &mut removed);
+        removed
+    }
+
+    /// §8.2.5.3：解码当前参考图之前检测 `frame_num` 跳号（`gaps_in_frame_num_value_allowed_flag=1`）。
+    ///
+    /// 每个缺失的 `frame_num` 按一张「不存在的短期参考帧」占位，并触发一次滑动
+    /// 窗口淘汰；占位只影响 DPB 容量与淘汰顺序，不产生输出画面，也不进入参考列表。
+    /// 返回被这次跳号处理顶掉的真实参考帧。
+    pub fn handle_gaps(&mut self, sps: &Sps, sh: &SliceHeader) -> Vec<RefPic> {
+        let mut removed = Vec::new();
+        if sh.idr || !sh.is_reference() || !sps.gaps_in_frame_num_value_allowed_flag {
+            return removed;
+        }
+        let max_frame_num = 1u32 << sps.log2_max_frame_num;
+        let mask = max_frame_num - 1;
+        let Some(prev) = self.prev_ref_frame_num else {
+            return removed;
+        };
+        let expected = (prev + 1) & mask;
+        if sh.frame_num == expected {
+            return removed;
+        }
+        let missing = sh.frame_num.wrapping_sub(expected) & mask;
+        let cap = dpb_cap(sps.max_num_ref_frames);
+        for _ in 0..missing {
+            self.slide_window_for_new_ref(cap, sh.frame_num, max_frame_num, &mut removed);
+            self.gap_placeholders += 1;
+        }
+        removed
+    }
+
+    /// 按 §8.2.5.1 / §8.2.5.2 执行一条 MMCO 指令。
+    fn apply_mmco(
+        &mut self,
+        op: Mmco,
+        curr_frame_num: &mut u32,
+        max_frame_num: u32,
+        current_long_term: &mut Option<u32>,
+        removed: &mut Vec<RefPic>,
+    ) -> Result<()> {
+        let mask = max_frame_num - 1;
+        match op {
+            Mmco::MarkShortUnused {
+                difference_of_pic_nums_minus1,
+            } => {
+                let pic_num = curr_frame_num
+                    .wrapping_sub(difference_of_pic_nums_minus1 + 1)
+                    & mask;
+                if let Some(pos) = self
+                    .refs
+                    .iter()
+                    .position(|r| !r.is_long_term() && r.frame_num == pic_num)
+                {
+                    removed.push(self.refs.remove(pos));
+                }
+            }
+            Mmco::MarkLongUnused { long_term_pic_num } => {
+                if let Some(pos) = self
+                    .refs
+                    .iter()
+                    .position(|r| r.long_term_frame_idx == Some(long_term_pic_num))
+                {
+                    removed.push(self.refs.remove(pos));
+                }
+            }
+            Mmco::MarkShortLong {
+                difference_of_pic_nums_minus1,
+                long_term_frame_idx,
+            } => {
+                let pic_num = curr_frame_num
+                    .wrapping_sub(difference_of_pic_nums_minus1 + 1)
+                    & mask;
+                let Some(found) = self
+                    .refs
+                    .iter()
+                    .position(|r| !r.is_long_term() && r.frame_num == pic_num)
+                else {
+                    return Err(MediaError::Bitstream(format!(
+                        "MMCO 3 要转长期参考的短期帧（frame_num={pic_num}）不在 DPB 里"
+                    )));
+                };
+                // 同一个 long_term_frame_idx 只能指向一张图：先把旧的同索引帧移走
+                if let Some(old) = self
+                    .refs
+                    .iter()
+                    .position(|r| r.long_term_frame_idx == Some(long_term_frame_idx))
+                {
+                    removed.push(self.refs.remove(old));
+                }
+                let pos = self
+                    .refs
+                    .iter()
+                    .position(|r| !r.is_long_term() && r.frame_num == pic_num)
+                    .unwrap_or(found.min(self.refs.len().saturating_sub(1)));
+                if let Some(slot) = self.refs.get_mut(pos) {
+                    slot.long_term_frame_idx = Some(long_term_frame_idx);
+                }
+            }
+            Mmco::SetMaxLongTermFrameIdx {
+                max_long_term_frame_idx_plus1,
+            } => {
+                let limit = if max_long_term_frame_idx_plus1 == 0 {
+                    None
+                } else {
+                    Some(max_long_term_frame_idx_plus1 - 1)
+                };
+                self.max_long_term_frame_idx = limit;
+                let mut i = 0;
+                while i < self.refs.len() {
+                    let drop = self.refs[i]
+                        .long_term_frame_idx
+                        .is_some_and(|idx| limit.map_or(true, |m| idx > m));
+                    if drop {
+                        removed.push(self.refs.remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            Mmco::MarkAllUnused => {
+                removed.extend(self.refs.drain(..));
+                self.gap_placeholders = 0;
+                self.max_long_term_frame_idx = None;
+                // 8.2.5.1：MMCO 5 之后当前图按 frame_num = 0 记入 DPB
+                *curr_frame_num = 0;
+            }
+            Mmco::MarkCurrentLong {
+                long_term_frame_idx,
+            } => {
+                if let Some(old) = self
+                    .refs
+                    .iter()
+                    .position(|r| r.long_term_frame_idx == Some(long_term_frame_idx))
+                {
+                    removed.push(self.refs.remove(old));
+                }
+                *current_long_term = Some(long_term_frame_idx);
+            }
+        }
+        Ok(())
+    }
+
+    /// 按 §8.2.5 完成当前图之后的参考帧标记：IDR 清空、自适应 MMCO 或滑动窗口，
+    /// 并把当前参考图登记进 DPB。**不会**包含 `handle_gaps` 的跳号处理 ——
+    /// 那一步必须在建参考列表之前先做。
+    ///
+    /// 返回被移出 DPB 的旧参考帧与当前图的长期索引；调用方据此在驱动完成当前图
+    /// 之后再释放旧槽位（MMCO 标记不影响当前图自己的参考列表）。
+    pub fn finish_picture(
+        &mut self,
+        sps: &Sps,
+        sh: &SliceHeader,
+        slot: u32,
+        poc: i32,
+    ) -> Result<DpbUpdate> {
+        let mut removed = Vec::new();
+        let mut current_long_term = None;
+        if !sh.is_reference() {
+            return Ok(DpbUpdate {
+                removed,
+                current_long_term_frame_idx: None,
+            });
+        }
+        let max_frame_num = 1u32 << sps.log2_max_frame_num;
+        let cap = dpb_cap(sps.max_num_ref_frames);
+        let mut curr_frame_num = sh.frame_num;
+        if sh.idr {
+            removed.extend(self.refs.drain(..));
+            self.gap_placeholders = 0;
+            self.max_long_term_frame_idx = None;
+            if sh.dec_ref_pic_marking.long_term_reference {
+                current_long_term = Some(0);
+            }
+        } else if sh.dec_ref_pic_marking.adaptive {
+            for op in &sh.dec_ref_pic_marking.ops {
+                self.apply_mmco(
+                    *op,
+                    &mut curr_frame_num,
+                    max_frame_num,
+                    &mut current_long_term,
+                    &mut removed,
+                )?;
+            }
+        } else {
+            self.slide_window_for_new_ref(cap, sh.frame_num, max_frame_num, &mut removed);
+        }
+
+        // 兜底容量（坏流 / 显式标记没腾够位）：先淘汰最老短期帧，没有短期帧时
+        // 再淘汰一个长期帧，保证当前图加入后不超过 DPB 容量。
+        while self.refs.len() + self.gap_placeholders >= cap {
+            if self.evict_one_oldest_short(sh.frame_num, max_frame_num, &mut removed) {
+                continue;
+            }
+            if self.evict_one_long_term(&mut removed) {
+                continue;
+            }
+            break;
+        }
+        let current = match current_long_term {
+            Some(idx) => RefPic::long_term(slot, curr_frame_num, poc, idx),
+            None => RefPic::short_term(slot, curr_frame_num, poc),
+        };
+        self.refs.push(current);
+        self.prev_ref_frame_num = Some(curr_frame_num);
+        Ok(DpbUpdate {
+            removed,
+            current_long_term_frame_idx: current_long_term,
+        })
+    }
+
+    /// 默认参考帧列表（8.2.4.2）：
+    /// - P/SP：短期参考帧按 `FrameNumWrap` 降序，再接长期参考帧按
+    ///   `long_term_frame_idx` 升序；
+    /// - B：短期参考帧按当前 POC 分组排序（list0 先 ≤POC 降序、再 >POC 升序；
+    ///   list1 先 >POC 升序、再 ≤POC 降序），长期参考帧同样按索引升序接在后面。
+    pub fn default_list(
+        &self,
+        list1: bool,
+        is_b: bool,
+        cur_poc: i32,
+        curr_frame_num: u32,
+        max_frame_num: u32,
+    ) -> Vec<RefPic> {
+        let mut list = self.default_list_one(list1, is_b, cur_poc, curr_frame_num, max_frame_num);
+        // §8.2.4.2.3：B 切片若 RefPicList1 与 RefPicList0 完全相同且多于一项，
+        // 必须交换 List1 的前两项，否则两列表一样会让双向预测偏向同一侧。
+        if list1 && is_b && list.len() > 1 {
+            let list0 = self.default_list_one(false, true, cur_poc, curr_frame_num, max_frame_num);
+            if list0 == list {
+                list.swap(0, 1);
+            }
+        }
         list
+    }
+
+    fn default_list_one(
+        &self,
+        list1: bool,
+        is_b: bool,
+        cur_poc: i32,
+        curr_frame_num: u32,
+        max_frame_num: u32,
+    ) -> Vec<RefPic> {
+        let mut shorts: Vec<RefPic> = self
+            .refs
+            .iter()
+            .filter(|r| !r.is_long_term())
+            .copied()
+            .collect();
+        let mut longs: Vec<RefPic> = self
+            .refs
+            .iter()
+            .filter(|r| r.is_long_term())
+            .copied()
+            .collect();
+        if is_b {
+            shorts.sort_by_key(|r| {
+                let poc = r.poc as i64;
+                let cur = cur_poc as i64;
+                if list1 {
+                    if r.poc > cur_poc {
+                        (0u8, poc)
+                    } else {
+                        (1u8, -poc)
+                    }
+                } else if r.poc <= cur_poc {
+                    (0u8, -poc)
+                } else {
+                    (1u8, poc)
+                }
+            });
+        } else {
+            shorts.sort_by(|a, b| {
+                let wa = frame_num_wrap(a.frame_num, curr_frame_num, max_frame_num);
+                let wb = frame_num_wrap(b.frame_num, curr_frame_num, max_frame_num);
+                wb.cmp(&wa).then_with(|| b.poc.cmp(&a.poc))
+            });
+        }
+        longs.sort_by_key(|r| (r.long_term_frame_idx.unwrap_or(0), r.frame_num));
+        shorts.extend(longs);
+        shorts
     }
 
     /// 最终参考帧列表：默认顺序 + 切片头里的重排指令（8.2.4.3.1）。
@@ -1355,12 +1713,14 @@ impl Dpb {
     pub fn ref_list(
         &self,
         list1: bool,
+        is_b: bool,
+        cur_poc: i32,
         active: u32,
         mods: &[RefListMod],
         curr_frame_num: u32,
         max_frame_num: u32,
     ) -> Result<Vec<RefPic>> {
-        let mut list = self.default_list(list1, curr_frame_num, max_frame_num);
+        let mut list = self.default_list(list1, is_b, cur_poc, curr_frame_num, max_frame_num);
         let active = active.max(1) as usize;
         if list.len() < active {
             return Err(MediaError::Bitstream(format!(
@@ -1370,51 +1730,77 @@ impl Dpb {
             )));
         }
         list.truncate(active);
-        let curr = curr_frame_num as i32;
-        let max_pic_num = max_frame_num as i32;
-        let mut pred = curr;
+        // H.264 7.3.3.1 / 8.2.4.3.1：短期帧的 PicNum 推导按 MaxPicNum 取模，
+        // 再和参考帧的（同样位于 0..MaxPicNum 的）frame_num 比对。不能拿带符号的
+        // FrameNumWrap 直接比——跨 frame_num 回绕时（如 CurrPicNum=2 引用 frame 15）
+        // FrameNumWrap 是 -1，而按公式算出的 PicNum 是 15，会误报“找不到参考帧”。
+        let mask = (max_frame_num - 1) as i64;
+        let mut pred = curr_frame_num as i64;
         let mut idx = 0usize;
         for m in mods {
             match *m {
                 RefListMod::ShortTerm { negative, abs_diff } => {
                     let step = abs_diff as i64 + 1;
-                    let no_wrap = if negative {
-                        pred as i64 - step
-                    } else {
-                        pred as i64 + step
-                    };
-                    pred = no_wrap as i32;
-                    let pic_num = if no_wrap > curr as i64 {
-                        (no_wrap - max_pic_num as i64) as i32
-                    } else if no_wrap < 0 {
-                        (no_wrap + max_pic_num as i64) as i32
-                    } else {
-                        no_wrap as i32
-                    };
+                    pred = if negative { pred - step } else { pred + step };
+                    pred &= mask;
+                    let pic_num = pred as u32;
                     let target = self
                         .refs
                         .iter()
-                        .find(|r| frame_num_wrap(r.frame_num, curr_frame_num, max_frame_num) == pic_num)
+                        .find(|r| !r.is_long_term() && r.frame_num == pic_num)
                         .copied()
                         .ok_or_else(|| {
                             MediaError::Bitstream(format!(
-                                "参考帧列表重排指向了不存在的帧（PicNum {pic_num}）"
+                                "参考帧列表重排指向了不存在的短期帧（PicNum {pic_num}）"
                             ))
                         })?;
-                    let at = idx.min(list.len().saturating_sub(1));
-                    list.pop();
-                    list.insert(at, target);
-                    idx = at + 1;
+                    idx = insert_reordered(&mut list, idx, target);
                 }
-                RefListMod::LongTerm { .. } => {
-                    return Err(MediaError::Unsupported(
-                        "H.264 的参考帧列表重排里引用了长期参考帧，引擎不支持".into(),
-                    ));
+                RefListMod::LongTerm { long_term_pic_num } => {
+                    let target = self
+                        .refs
+                        .iter()
+                        .find(|r| r.long_term_frame_idx == Some(long_term_pic_num))
+                        .copied()
+                        .ok_or_else(|| {
+                            MediaError::Bitstream(format!(
+                                "参考帧列表重排指向了不存在的长期帧（LongTermPicNum {long_term_pic_num}）"
+                            ))
+                        })?;
+                    idx = insert_reordered(&mut list, idx, target);
                 }
             }
         }
         Ok(list)
     }
+}
+
+/// 参考帧列表重排的插入动作（8.2.4.3.1）：
+/// 若目标帧已经在 `idx` 或其后面的位置上，把 `idx..目标位置` 整体后移一格，
+/// 目标帧放到 `idx`（等价于把目标移到前面，不产生重复）；否则从末尾挤掉一项
+/// 再把目标插到 `idx`（列表里允许重复项）。返回下一次重排的起始下标。
+fn insert_reordered(list: &mut [RefPic], idx: usize, target: RefPic) -> usize {
+    let active = list.len();
+    if active == 0 {
+        return 0;
+    }
+    let at = idx.min(active.saturating_sub(1));
+    let mut i = at;
+    while i + 1 < active {
+        let same = list[i].slot == target.slot
+            && list[i].frame_num == target.frame_num
+            && list[i].long_term_frame_idx == target.long_term_frame_idx;
+        if same {
+            break;
+        }
+        i += 1;
+    }
+    while i > at {
+        list[i] = list[i - 1];
+        i -= 1;
+    }
+    list[at] = target;
+    (at + 1).min(active - 1)
 }
 
 /// `FrameNumWrap`（8.2.2.1）：把绝对帧号折成"相对当前图"的编号。
@@ -1466,6 +1852,24 @@ impl Config {
             sps,
             pps,
         })
+    }
+
+    /// 把 `avcC` 里的 SPS/PPS 还原成 **Annex-B** 字节串（每条前加 `00 00 00 01`）。
+    ///
+    /// Windows Media Foundation 的 `MF_MT_MPEG_SEQUENCE_HEADER` 要的是 Annex-B
+    /// 参数集，而不是 `avcC` 配置盒本身 —— 直接把 `avcC` 塞进去有些硬件 MFT
+    /// 会把它当成损坏的序列头忽略掉，结果一个采样都解不出来。
+    pub fn annexb_parameter_sets(&self) -> Result<Vec<u8>> {
+        let (sps_list, pps_list) = parse_avcc(&self.avcc)?;
+        let mut out = Vec::new();
+        for nal in sps_list.iter().chain(pps_list.iter()) {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(nal);
+        }
+        if out.is_empty() {
+            return Err(MediaError::Bitstream("avcC 里没有任何参数集".into()));
+        }
+        Ok(out)
     }
 }
 
@@ -2169,32 +2573,43 @@ mod tests {
     fn dpb_sliding_window_and_list_order() {
         let mut dpb = Dpb::default();
         // 参考帧 1,2,3（frame_num/POC 都对上：I0 P1 P2 P3）
-        dpb.push(RefPic { slot: 10, frame_num: 1, poc: 1 });
-        dpb.push(RefPic { slot: 11, frame_num: 2, poc: 2 });
-        dpb.push(RefPic { slot: 12, frame_num: 3, poc: 3 });
+        dpb.push(RefPic::short_term(10, 1, 1));
+        dpb.push(RefPic::short_term(11, 2, 2));
+        dpb.push(RefPic::short_term(12, 3, 3));
         // 当前图 frame_num = 4，最多留 3 个 → 淘汰 frame_num=1
         let removed = dpb.mark_sliding_window(3, 4, 16);
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].slot, 10);
 
-        let l0 = dpb.default_list(false, 4, 16);
+        let l0 = dpb.default_list(false, false, 0, 4, 16);
         assert_eq!(l0.iter().map(|r| r.frame_num).collect::<Vec<_>>(), vec![3, 2]);
-        let l1 = dpb.default_list(true, 4, 16);
+        // B 切片默认列表按当前 POC 分组；只有过去参考帧时 List1 与 List0 相同，
+        // 按 §8.2.4.2.3 需要交换 List1 前两项。
+        let l1 = dpb.default_list(true, true, 3, 4, 16);
         assert_eq!(l1.iter().map(|r| r.frame_num).collect::<Vec<_>>(), vec![2, 3]);
+        let l0_b = dpb.default_list(false, true, 3, 4, 16);
+        assert_eq!(l0_b.iter().map(|r| r.frame_num).collect::<Vec<_>>(), vec![3, 2]);
 
         // 重排：list0 的第 0 位换成 frame_num=2（往前 2 帧）→ 2,3
         let mods = vec![RefListMod::ShortTerm {
             negative: true,
             abs_diff: 1,
         }];
-        let reordered = dpb.ref_list(false, 2, &mods, 4, 16).unwrap();
+        let reordered = dpb.ref_list(false, false, 0, 2, &mods, 4, 16).unwrap();
         assert_eq!(
             reordered.iter().map(|r| r.frame_num).collect::<Vec<_>>(),
             vec![2, 3]
         );
+        // 目标本来就在列表里更靠后的位置时是"移到前面"，不能在原位留下重复项
+        dpb.push(RefPic::short_term(9, 1, 1));
+        let moved = dpb.ref_list(false, false, 0, 3, &mods, 4, 16).unwrap();
+        assert_eq!(
+            moved.iter().map(|r| r.frame_num).collect::<Vec<_>>(),
+            vec![2, 3, 1]
+        );
 
         // 要 4 个参考帧但只有 2 个 → 明确报错
-        let e = dpb.ref_list(false, 4, &[], 4, 16).unwrap_err();
+        let e = dpb.ref_list(false, false, 0, 4, &[], 4, 16).unwrap_err();
         assert!(format!("{e}").contains("参考帧不够"), "{e}");
 
         // 重排指向不存在的帧 → 明确报错
@@ -2202,7 +2617,153 @@ mod tests {
             negative: true,
             abs_diff: 5,
         }];
-        assert!(dpb.ref_list(false, 2, &bad, 4, 16).is_err());
+        assert!(dpb.ref_list(false, false, 0, 2, &bad, 4, 16).is_err());
+    }
+
+    #[test]
+    fn dpb_ref_list_reorder_wraps_frame_num_in_both_directions() {
+        let mut dpb = Dpb::default();
+        dpb.push(RefPic::short_term(10, 14, 14));
+        dpb.push(RefPic::short_term(11, 15, 15));
+        dpb.push(RefPic::short_term(12, 0, 28));
+        // 当前 frame_num=1：默认 P 列表按 FrameNumWrap 降序：0, 15(-1), 14(-2)
+        let base = dpb.default_list(false, false, 0, 1, 16);
+        assert_eq!(base.iter().map(|r| r.frame_num).collect::<Vec<_>>(), vec![0, 15, 14]);
+        // 往回 2 帧 = frame_num 15（NoWrap=-1 → 取模 15）
+        let back = vec![RefListMod::ShortTerm { negative: true, abs_diff: 1 }];
+        let l0 = dpb.ref_list(false, false, 0, 3, &back, 1, 16).unwrap();
+        assert_eq!(l0.iter().map(|r| r.frame_num).collect::<Vec<_>>(), vec![15, 0, 14]);
+
+        // 正向回绕：当前 frame_num=15，往前 1 帧是 frame_num=0（NoWrap=16 → 取模 0）
+        let mut dpb2 = Dpb::default();
+        dpb2.push(RefPic::short_term(20, 14, 14));
+        dpb2.push(RefPic::short_term(21, 0, 28));
+        let fwd = vec![RefListMod::ShortTerm { negative: false, abs_diff: 0 }];
+        let l0 = dpb2.ref_list(false, false, 0, 2, &fwd, 15, 16).unwrap();
+        assert_eq!(l0.iter().map(|r| r.frame_num).collect::<Vec<_>>(), vec![0, 14]);
+    }
+
+    #[test]
+    fn dpb_mmco_turns_short_term_into_long_term_and_reorders() {
+        let sps = Sps {
+            log2_max_frame_num: 4,
+            max_num_ref_frames: 3,
+            ..Sps::default()
+        };
+        let mut dpb = Dpb::default();
+        dpb.push(RefPic::short_term(10, 1, 1));
+        dpb.push(RefPic::short_term(11, 2, 2));
+        let mut sh = SliceHeader {
+            frame_num: 3,
+            nal_ref_idc: 3,
+            ..base_slice()
+        };
+        sh.dec_ref_pic_marking.adaptive = true;
+        sh.dec_ref_pic_marking.ops = vec![
+            // frame_num=2 的短期帧转成 long_term_frame_idx=1
+            Mmco::MarkShortLong {
+                difference_of_pic_nums_minus1: 0,
+                long_term_frame_idx: 1,
+            },
+            // 当前图（frame_num=3）标为 long_term_frame_idx=0
+            Mmco::MarkCurrentLong {
+                long_term_frame_idx: 0,
+            },
+        ];
+        let upd = dpb.finish_picture(&sps, &sh, 12, 3).unwrap();
+        assert!(upd.removed.is_empty());
+        assert_eq!(upd.current_long_term_frame_idx, Some(0));
+        assert_eq!(dpb.len(), 3);
+        let lt = dpb.refs().iter().find(|r| r.frame_num == 2).unwrap();
+        assert_eq!(lt.long_term_frame_idx, Some(1));
+        let cur = dpb.refs().iter().find(|r| r.frame_num == 3).unwrap();
+        assert_eq!(cur.long_term_frame_idx, Some(0));
+
+        // 默认 P 列表：短期帧在前，长期帧按长期索引升序在后（当前 frame_num=4）
+        let l0 = dpb.default_list(false, false, 0, 4, 16);
+        assert_eq!(
+            l0.iter().map(|r| (r.frame_num, r.long_term_frame_idx)).collect::<Vec<_>>(),
+            vec![(1, None), (3, Some(0)), (2, Some(1))]
+        );
+        // idc=2 按 LongTermPicNum 选长期帧并插到 list0 第 0 位
+        let mods = vec![RefListMod::LongTerm { long_term_pic_num: 1 }];
+        let reordered = dpb.ref_list(false, false, 0, 3, &mods, 4, 16).unwrap();
+        assert_eq!(
+            reordered
+                .iter()
+                .map(|r| (r.frame_num, r.long_term_frame_idx))
+                .collect::<Vec<_>>(),
+            vec![(2, Some(1)), (1, None), (3, Some(0))]
+        );
+    }
+
+    #[test]
+    fn dpb_mmco_unused_and_gaps_evict_expected_frames() {
+        let sps = Sps {
+            log2_max_frame_num: 4,
+            max_num_ref_frames: 3,
+            gaps_in_frame_num_value_allowed_flag: true,
+            ..Sps::default()
+        };
+        let mut dpb = Dpb::default();
+        let mut idr = SliceHeader {
+            idr: true,
+            frame_num: 0,
+            nal_ref_idc: 3,
+            ..base_slice()
+        };
+        idr.dec_ref_pic_marking = DecRefPicMarking::default();
+        dpb.finish_picture(&sps, &idr, 10, 0).unwrap();
+        for (fn_, slot) in [(1u32, 11u32), (2, 12)] {
+            let mut sh = SliceHeader {
+                frame_num: fn_,
+                nal_ref_idc: 3,
+                ..base_slice()
+            };
+            sh.dec_ref_pic_marking.adaptive = false;
+            dpb.finish_picture(&sps, &sh, slot, fn_ as i32).unwrap();
+        }
+        // 当前图 frame_num 从 2 跳到 4：缺失的 3 占一个短期参考位置，
+        // 滑动窗口顶掉最老的 frame_num=0（相对当前图 FrameNumWrap 最小）。
+        let mut gap = SliceHeader {
+            frame_num: 4,
+            nal_ref_idc: 3,
+            ..base_slice()
+        };
+        let removed = dpb.handle_gaps(&sps, &gap);
+        assert_eq!(removed.iter().map(|r| r.frame_num).collect::<Vec<_>>(), vec![0]);
+        assert_eq!(dpb.gap_placeholders(), 1);
+
+        // MMCO1 把当前图往前数第 3 帧（4 - 3 = 1）标为不再参考
+        gap.dec_ref_pic_marking.adaptive = true;
+        gap.dec_ref_pic_marking.ops = vec![Mmco::MarkShortUnused {
+            difference_of_pic_nums_minus1: 2,
+        }];
+        let upd = dpb.finish_picture(&sps, &gap, 13, 4).unwrap();
+        assert_eq!(upd.removed.iter().map(|r| r.frame_num).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(upd.current_long_term_frame_idx, None);
+        assert_eq!(dpb.refs().iter().map(|r| r.frame_num).collect::<Vec<_>>(), vec![2, 4]);
+        assert!(dpb.len() + dpb.gap_placeholders() <= 3);
+    }
+
+    #[test]
+    fn dpb_handle_gaps_respects_disabled_flag() {
+        let sps = Sps {
+            log2_max_frame_num: 4,
+            max_num_ref_frames: 2,
+            gaps_in_frame_num_value_allowed_flag: false,
+            ..Sps::default()
+        };
+        let mut dpb = Dpb::default();
+        dpb.push(RefPic::short_term(10, 1, 1));
+        dpb.prev_ref_frame_num = Some(1);
+        let sh = SliceHeader {
+            frame_num: 4,
+            nal_ref_idc: 3,
+            ..base_slice()
+        };
+        assert!(dpb.handle_gaps(&sps, &sh).is_empty());
+        assert_eq!(dpb.gap_placeholders(), 0);
     }
 
     #[test]

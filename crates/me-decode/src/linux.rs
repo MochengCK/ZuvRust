@@ -25,7 +25,9 @@
 //!
 //! ## 不支持的构造
 //!
-//! 解析层（[`crate::h264`]）会把隔行/10 位/FMO/MMCO 之类明确报成 `Unsupported`；
+//! 解析层（[`crate::h264`]）会把隔行/10 位/FMO 之类明确报成 `Unsupported`；
+//! 参考帧管理（滑动窗口、MMCO 1~6、长期参考、`frame_num` 跳号）由
+//! [`crate::h264::Dpb`] 统一实现，本文件把它翻译成 VA-API 的参考帧数组与列表。
 //! 本文件只补那些"只有到了驱动这一层才看得见"的：尺寸中途变化、面池不够、
 //! 驱动给回来的图像格式不是 NV12 —— 一样明确报错，不静默出黑帧。
 
@@ -81,6 +83,7 @@ const VA_INVALID_SURFACE: VASurfaceID = 0xFFFF_FFFF;
 
 const VA_PICTURE_H264_INVALID: u32 = 0x0000_0001;
 const VA_PICTURE_H264_SHORT_TERM_REFERENCE: u32 = 0x0000_0008;
+const VA_PICTURE_H264_LONG_TERM_REFERENCE: u32 = 0x0000_0010;
 
 const VASURFACE_READY: VASurfaceStatus = 4;
 
@@ -112,6 +115,26 @@ impl VaPictureH264 {
             top_field_order_cnt: poc,
             bottom_field_order_cnt: poc,
             reserved: [0; 4],
+        }
+    }
+
+    fn long_term(surface: VASurfaceID, long_term_frame_idx: u32, poc: i32) -> Self {
+        Self {
+            picture_id: surface,
+            frame_idx: long_term_frame_idx,
+            flags: VA_PICTURE_H264_LONG_TERM_REFERENCE,
+            top_field_order_cnt: poc,
+            bottom_field_order_cnt: poc,
+            reserved: [0; 4],
+        }
+    }
+
+    /// DPB 里的参考帧 → VA 描述符：短期帧用 frame_num，长期帧用 long_term_frame_idx。
+    fn from_ref(r: &RefPic, slots: &[VASurfaceID]) -> Self {
+        let surface = slots[r.slot as usize];
+        match r.long_term_frame_idx {
+            Some(idx) => Self::long_term(surface, idx, r.poc),
+            None => Self::short_term(surface, r.frame_num, r.poc),
         }
     }
 }
@@ -408,33 +431,71 @@ fn libs() -> Option<&'static VaLibs> {
     .as_ref()
 }
 
-/// 打开 DRM render 节点（`/dev/dri/renderD128`）并初始化一个显示连接。
+/// 打开一个 DRM 节点并初始化 VA 显示连接。
 ///
-/// 返回的**文件句柄必须一直活着**：libva 拿的是这个 fd，提前关掉会让后续所有
-/// 调用落到一个失效的 fd 上（这是"明明初始化成功却什么都失败"的经典原因）。
+/// 优先枚举 `/dev/dri/renderD*`（多显卡/多节点机器上不一定是 renderD128），
+/// 没有 render 节点时再退到 `/dev/dri/card*`。返回的**文件句柄必须一直活着**：
+/// libva 拿的是这个 fd，提前关掉会让后续所有调用落到一个失效的 fd 上。
 fn open_display(libs: &'static VaLibs) -> Result<(std::fs::File, VADisplay)> {
-    let path = "/dev/dri/renderD128";
-    let file = std::fs::File::open(path).map_err(|e| {
-        MediaError::Unsupported(format!(
-            "打不开 {path}（{e}）：这台机器没有可用的 DRM 渲染节点"
-        ))
-    })?;
-    let display = unsafe { (libs.get_display_drm)(file.as_raw_fd()) };
-    if display.is_null() {
-        return Err(MediaError::Unsupported(
-            "vaGetDisplayDRM 返回空指针（DRM 节点在，但 libva 不认）".into(),
-        ));
+    let mut render_nodes: Vec<(u32, std::path::PathBuf)> = Vec::new();
+    let mut card_nodes: Vec<(u32, std::path::PathBuf)> = Vec::new();
+    if let Ok(dir) = std::fs::read_dir("/dev/dri") {
+        for entry in dir.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let (target, suffix) = if let Some(s) = name.strip_prefix("renderD") {
+                (&mut render_nodes, s)
+            } else if let Some(s) = name.strip_prefix("card") {
+                (&mut card_nodes, s)
+            } else {
+                continue;
+            };
+            if let Ok(num) = suffix.parse::<u32>() {
+                target.push((num, entry.path()));
+            }
+        }
     }
-    let mut major = 0;
-    let mut minor = 0;
-    let status = unsafe { (libs.va.initialize)(display, &mut major, &mut minor) };
-    if status != VA_STATUS_SUCCESS {
-        return Err(MediaError::Unsupported(format!(
-            "vaInitialize 失败：{}",
-            libs.va.msg(status)
-        )));
+    render_nodes.sort_by_key(|(num, _)| *num);
+    card_nodes.sort_by_key(|(num, _)| *num);
+    let mut candidates: Vec<std::path::PathBuf> =
+        render_nodes.into_iter().chain(card_nodes).map(|(_, p)| p).collect();
+    if candidates.is_empty() {
+        candidates.push(std::path::PathBuf::from("/dev/dri/renderD128"));
     }
-    Ok((file, display))
+
+    let mut errors = Vec::new();
+    for path in candidates {
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                errors.push(format!("{}（{e}）", path.display()));
+                continue;
+            }
+        };
+        let display = unsafe { (libs.get_display_drm)(file.as_raw_fd()) };
+        if display.is_null() {
+            errors.push(format!("{}（vaGetDisplayDRM 返回空指针）", path.display()));
+            continue;
+        }
+        let mut major = 0;
+        let mut minor = 0;
+        let status = unsafe { (libs.va.initialize)(display, &mut major, &mut minor) };
+        if status != VA_STATUS_SUCCESS {
+            errors.push(format!(
+                "{}（vaInitialize 失败：{}）",
+                path.display(),
+                libs.va.msg(status)
+            ));
+            continue;
+        }
+        return Ok((file, display));
+    }
+    Err(MediaError::Unsupported(format!(
+        "没有可用的 DRM 渲染节点（已尝试：{}）",
+        errors.join("；")
+    )))
 }
 
 /// 探测（进程内缓存：探测要开设备，不能每次问都来一遍）。
@@ -791,17 +852,52 @@ impl VaDecoder {
                 first.pps_id
             )));
         }
-        // IDR：参考帧全清；显示队列也先排空 —— POC 会从 0 重来，两代之间没法比大小
+        // IDR：显示队列先排空，再把旧 DPB 的参考槽位全部还回池子。
+        // 注意必须先 flush 再释放：旧参考帧可能还在待显示队列里，提前释放会被覆盖。
         if first.idr {
-            self.dpb.clear();
             self.flush_pending(out)?;
+            let old_refs: Vec<RefPic> = self.dpb.refs().to_vec();
+            self.dpb.clear();
+            for r in old_refs {
+                self.release_ref_slot(r.slot);
+            }
+        }
+        // §8.2.5.2：当前参考图的 frame_num 有跳号时，先为缺失帧占位并做滑动窗口
+        // 淘汰 —— 必须在建当前图的参考列表之前完成。
+        let gap_removed = self.dpb.handle_gaps(&self.sps, &first);
+        for r in gap_removed {
+            self.release_ref_slot(r.slot);
         }
         let poc = self.poc.compute(&self.sps, &first)?;
         let slot = self.take_surface(out)?;
         let surface = self.slots[slot];
 
+        // 在 DPB 副本上先算出当前图完成标记后的最终状态：
+        // - picture_params 里的 ReferenceFrames / CurrPic 要反映标记后的结果；
+        // - 当前图自己的切片参考列表仍要用标记前的 DPB（MMCO 不影响当前图的预测）；
+        // - 真正提交到 self.dpb 与释放旧槽位放到驱动解完当前图之后。
+        let mut final_dpb = self.dpb.clone();
+        let update = match final_dpb.finish_picture(&self.sps, &first, slot as u32, poc) {
+            Ok(u) => u,
+            Err(e) => {
+                self.slot_use[slot] = SlotUse::Free;
+                return Err(e);
+            }
+        };
+        let current_long = if first.is_reference() {
+            update.current_long_term_frame_idx
+        } else {
+            None
+        };
+        let pic_param = self.picture_params(
+            surface,
+            &first,
+            poc,
+            &final_dpb,
+            current_long,
+        );
+
         let mut buffers: Vec<VABufferID> = Vec::new();
-        let pic_param = self.picture_params(surface, &first, poc);
         // ⚠️ 这里的失败路径必须把面还回池子：面池是**记账**出来的，
         // 漏还一张就是"越跑越少"的慢性泄漏（最后报"面池全被占住"）
         match self.create_buffer(VA_PICTURE_PARAMETER_BUFFER_TYPE, as_bytes(&pic_param)) {
@@ -871,7 +967,7 @@ impl VaDecoder {
                     }
                 }
             };
-            let slice_param = match self.slice_params(&sh, nal.len() as u32) {
+            let slice_param = match self.slice_params(&sh, nal.len() as u32, poc) {
                 Ok(p) => p,
                 Err(e) => {
                     slice_err = Some(format!("{e}"));
@@ -916,33 +1012,18 @@ impl VaDecoder {
             )));
         }
 
-        // ── 参考帧标记（滑动窗口）──
-        let max_frame_num = 1u32 << self.sps.log2_max_frame_num;
-        if first.is_reference() {
-            let removed = self.dpb.mark_sliding_window(
-                self.sps.max_num_ref_frames,
-                first.frame_num,
-                max_frame_num,
-            );
-            for r in removed {
-                let idx = r.slot as usize;
-                if matches!(self.slot_use.get(idx), Some(u) if u.is_reference()) {
-                    self.slot_use[idx] = if self.slot_use[idx].is_pending() {
-                        SlotUse::PendingDisplay
-                    } else {
-                        SlotUse::Free
-                    };
-                }
+        // 驱动已收下当前图：提交标记后的 DPB，并释放被 MMCO/滑动窗口淘汰的旧槽位。
+        self.dpb = final_dpb;
+        for r in update.removed {
+            if r.slot != slot as u32 {
+                self.release_ref_slot(r.slot);
             }
-            self.dpb.push(RefPic {
-                slot: slot as u32,
-                frame_num: first.frame_num,
-                poc,
-            });
-            self.slot_use[slot] = SlotUse::ReferenceAndPending;
-        } else {
-            self.slot_use[slot] = SlotUse::PendingDisplay;
         }
+        self.slot_use[slot] = if first.is_reference() {
+            SlotUse::ReferenceAndPending
+        } else {
+            SlotUse::PendingDisplay
+        };
         self.pending.push(PendingFrame {
             slot,
             poc,
@@ -954,6 +1035,22 @@ impl VaDecoder {
             self.bump_one(out)?;
         }
         Ok(())
+    }
+
+    /// 把一张参考帧移出 DPB 之后同步面的使用状态：还在等显示的保留 PendingDisplay，
+    /// 否则直接变回 Free（下一次 take_surface 可复用）。
+    fn release_ref_slot(&mut self, slot: u32) {
+        let Some(state) = self.slot_use.get_mut(slot as usize) else {
+            return;
+        };
+        if *state == SlotUse::Decoding {
+            return;
+        }
+        *state = if state.is_pending() {
+            SlotUse::PendingDisplay
+        } else {
+            SlotUse::Free
+        };
     }
 
     /// 按显示顺序（POC 最小）吐出一帧，并把它的面读出来。
@@ -1029,31 +1126,40 @@ impl VaDecoder {
     }
 
     /// 画面参数缓冲（`VAPictureParameterBufferH264`）。
+    ///
+    /// `final_dpb` 是**当前图完成参考帧标记之后**的 DPB（包含当前参考图、不含已
+    /// 被 MMCO/滑动窗口标为不再参考的旧帧），与 `curr_pic` 的最终参考状态一致。
     fn picture_params(
         &self,
         surface: VASurfaceID,
         sh: &SliceHeader,
         poc: i32,
+        final_dpb: &Dpb,
+        current_long_term_frame_idx: Option<u32>,
     ) -> VaPictureParameterBufferH264 {
         let sps = &self.sps;
         let pps = &self.pps;
         let mut refs = [VaPictureH264::invalid(); 16];
-        for (i, r) in self.dpb.refs().iter().take(16).enumerate() {
-            refs[i] = VaPictureH264::short_term(self.slots[r.slot as usize], r.frame_num, r.poc);
+        for (i, r) in final_dpb.refs().iter().take(16).enumerate() {
+            refs[i] = VaPictureH264::from_ref(r, &self.slots);
         }
-        VaPictureParameterBufferH264 {
-            curr_pic: VaPictureH264 {
+        let curr_pic = if sh.is_reference() {
+            match current_long_term_frame_idx {
+                Some(idx) => VaPictureH264::long_term(surface, idx, poc),
+                None => VaPictureH264::short_term(surface, sh.frame_num, poc),
+            }
+        } else {
+            VaPictureH264 {
                 picture_id: surface,
                 frame_idx: sh.frame_num,
-                flags: if sh.is_reference() {
-                    VA_PICTURE_H264_SHORT_TERM_REFERENCE
-                } else {
-                    0
-                },
+                flags: 0,
                 top_field_order_cnt: poc,
                 bottom_field_order_cnt: poc,
                 reserved: [0; 4],
-            },
+            }
+        };
+        VaPictureParameterBufferH264 {
+            curr_pic,
             reference_frames: refs,
             picture_width_in_mbs_minus1: (sps.pic_width_in_mbs - 1) as u16,
             picture_height_in_mbs_minus1: (sps.pic_height_in_map_units - 1) as u16,
@@ -1075,7 +1181,12 @@ impl VaDecoder {
     }
 
     /// 切片参数缓冲（`VASliceParameterBufferH264`）。
-    fn slice_params(&self, sh: &SliceHeader, nal_len: u32) -> Result<VaSliceParameterBufferH264> {
+    fn slice_params(
+        &self,
+        sh: &SliceHeader,
+        nal_len: u32,
+        poc: i32,
+    ) -> Result<VaSliceParameterBufferH264> {
         if sh.slice_data_bit_offset > u16::MAX as usize {
             return Err(MediaError::Bitstream(format!(
                 "切片头太长（{} 位），超出 VA-API 的表示范围",
@@ -1104,6 +1215,8 @@ impl VaDecoder {
         if !sh.is_i() {
             let list0 = self.dpb.ref_list(
                 false,
+                sh.is_b(),
+                poc,
                 sh.num_ref_idx_l0_active,
                 &sh.l0_mod,
                 sh.frame_num,
@@ -1113,6 +1226,8 @@ impl VaDecoder {
             if sh.is_b() {
                 let list1 = self.dpb.ref_list(
                     true,
+                    true,
+                    poc,
                     sh.num_ref_idx_l1_active,
                     &sh.l1_mod,
                     sh.frame_num,
@@ -1139,14 +1254,12 @@ impl VaDecoder {
         } else {
             (sh.num_ref_idx_l0_active as usize, 0usize)
         };
-        let explicit = sh.pred_weight.is_some();
-        if explicit {
-            // VA-API 的语义：flag = 1 表示"这个列表用了显式权重表"
-            p.luma_weight_l0_flag = (l0_count > 0) as u8;
-            p.chroma_weight_l0_flag = (l0_count > 0) as u8;
-            p.luma_weight_l1_flag = (l1_count > 0) as u8;
-            p.chroma_weight_l1_flag = (l1_count > 0) as u8;
-        }
+        // VA-API 的 flag 分别表示对应列表有没有显式 luma/chroma 权重；不能拿
+        // "存在 PredWeight 结构"一概而论（只有 luma 显式、chroma 缺省很常见）。
+        p.luma_weight_l0_flag = weight.l0.iter().take(l0_count).any(|e| e.luma.is_some()) as u8;
+        p.chroma_weight_l0_flag = weight.l0.iter().take(l0_count).any(|e| e.chroma.is_some()) as u8;
+        p.luma_weight_l1_flag = weight.l1.iter().take(l1_count).any(|e| e.luma.is_some()) as u8;
+        p.chroma_weight_l1_flag = weight.l1.iter().take(l1_count).any(|e| e.chroma.is_some()) as u8;
         fill_weights(
             &weight.l0,
             l0_count,
@@ -1344,8 +1457,8 @@ fn seq_fields(sps: &h264::Sps) -> u32 {
     v |= (sps.frame_mbs_only_flag as u32) << 4;
     v |= (sps.mb_adaptive_frame_field_flag as u32) << 5;
     v |= (sps.direct_8x8_inference_flag as u32) << 6;
-    // MinLumaBiPredSize8x8：高 profile 的最小明暗块是 8x8（va.h 指向 A.3.3.2）
-    v |= (h264::is_high_profile(sps.profile_idc) as u32) << 7;
+    // MinLumaBiPredSize8x8：Level >= 3.1 的 B 切片最小块是 8x8（A.3.3.2）
+    v |= ((sps.level_idc >= 31) as u32) << 7;
     v |= ((sps.log2_max_frame_num.saturating_sub(4)) as u32 & 0xF) << 8;
     v |= (sps.pic_order_cnt_type as u32 & 0x3) << 12;
     v |= ((sps.log2_max_pic_order_cnt_lsb.saturating_sub(4)) as u32 & 0xF) << 14;
@@ -1373,7 +1486,7 @@ fn pic_fields(pps: &h264::Pps, sh: &SliceHeader) -> u32 {
 fn fill_ref_list(dst: &mut [VaPictureH264; 32], list: &[RefPic], slots: &[VASurfaceID]) {
     for i in 0..32 {
         dst[i] = match list.get(i) {
-            Some(r) => VaPictureH264::short_term(slots[r.slot as usize], r.frame_num, r.poc),
+            Some(r) => VaPictureH264::from_ref(r, slots),
             None => VaPictureH264::invalid(),
         };
     }
@@ -1524,11 +1637,32 @@ mod tests {
         assert!(!hardware_decode_available(&CodecId::H264));
     }
 
+    /// DPB 参考帧映射到 VA 描述符：短期帧要带 frame_num，长期帧要带
+    /// long_term_frame_idx 并打长期参考标记（否则驱动会拿错参考面）。
+    #[test]
+    fn va_reference_picture_descriptor_keeps_long_term_index() {
+        let slots = [7u32, 9];
+        let short = VaPictureH264::from_ref(&RefPic::short_term(0, 5, 10), &slots);
+        assert_eq!(short.picture_id, 7);
+        assert_eq!(short.frame_idx, 5);
+        assert_eq!(short.flags & VA_PICTURE_H264_SHORT_TERM_REFERENCE, VA_PICTURE_H264_SHORT_TERM_REFERENCE);
+        assert_eq!(short.top_field_order_cnt, 10);
+        assert_eq!(short.bottom_field_order_cnt, 10);
+
+        let long = VaPictureH264::from_ref(&RefPic::long_term(1, 3, 20, 4), &slots);
+        assert_eq!(long.picture_id, 9);
+        assert_eq!(long.frame_idx, 4, "长期参考帧的 frame_idx 必须是 LongTermFrameIdx");
+        assert_eq!(long.flags & VA_PICTURE_H264_LONG_TERM_REFERENCE, VA_PICTURE_H264_LONG_TERM_REFERENCE);
+        assert_eq!(long.flags & VA_PICTURE_H264_SHORT_TERM_REFERENCE, 0);
+        assert_eq!(long.top_field_order_cnt, 20);
+    }
+
     /// 位域拼装照 va.h 的位序（这几条错了驱动会解出错色/错位，而不会报错）。
     #[test]
     fn seq_and_pic_fields_bit_order() {
         let sps = h264::Sps {
             profile_idc: 100,
+            level_idc: 31,
             chroma_format_idc: 1,
             frame_mbs_only_flag: true,
             direct_8x8_inference_flag: true,

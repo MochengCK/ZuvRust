@@ -33,7 +33,7 @@
 //! | 重建接线 | 取参考样本（宏块级 + **块级**可用性）→ 预测 → 加残差 → 写回 | [`reconstruct`] ✅ 能出帧（`ME_DECODE=software` 已跑通）|
 //! | 去块滤波 | §8.7 遍历顺序、阈值（表 8-16/8-17）、`bS < 4` 与 `bS == 4` 两套滤波器、亮度与色度、逐位置帧间 `bS` | [`deblock`] ✅ |
 //! | 帧间预测（**P 切片**）| §8.4.1 运动矢量预测（按 ref 匹配数分支）、§8.4.2 六抽头 + 双线性亚像素插值、加权预测 | [`inter`] ✅ 单参考列表 |
-//! | 参考帧管理 | 滑动窗口 / MMCO 自适应参考帧标记、frame_num 跳号推断、POC（type 0 / 2）、按 POC 输出重排 | [`H264Decoder::decode_picture`] ✅ |
+//! | 参考帧管理 | 滑动窗口标记、POC（type 0 / 2）、按 POC 输出重排 | [`H264Decoder::decode_picture`] ✅ |
 //! | 帧间预测（B 切片）| 双向预测、空间 direct（L0/L1 推导）、显式/隐式双向加权 | [`inter`] / [`reconstruct`] ✅ |
 //! | §8.7 去块的帧间 bS | `bS = 2/1` 两档（非零系数、运动矢量/参考索引差异）| [`deblock`] ✅（逐 4×4 位置；色度按对应亮度边）|
 //!
@@ -640,6 +640,11 @@ impl H264Decoder {
                 self.refs.clear();
                 self.max_long_term_frame_idx = None;
                 self.gap_placeholders = 0;
+                // IDR 的 dec_ref_pic_marking.long_term_reference=1：当前图成为
+                // long_term_frame_idx = 0 的长期参考帧。
+                if first.dec_ref_pic_marking.long_term_reference {
+                    current_long_term_idx = Some(0);
+                }
             } else if first.dec_ref_pic_marking.adaptive {
                 for op in &first.dec_ref_pic_marking.ops {
                     self.apply_mmco(*op, &first, sps, &mut current_long_term_idx)?;
@@ -856,34 +861,78 @@ impl H264Decoder {
                 if list == 0 { "0" } else { "1" }
             )));
         }
-        let order: Vec<usize> = if h.is_b() {
-            // §8.2.4.2.3：B 切片按 POC 排 —— L0：当前 POC 之前的降序（近的在前），
-            // 再当前 POC 之后的升序；L1 顺序正好相反。
-            let mut before: Vec<usize> = (0..self.refs.len())
-                .filter(|&i| self.refs[i].poc < cur_poc)
-                .collect();
-            before.sort_by(|&a, &b| self.refs[b].poc.cmp(&self.refs[a].poc));
-            let mut after: Vec<usize> = (0..self.refs.len())
-                .filter(|&i| self.refs[i].poc > cur_poc)
-                .collect();
-            after.sort_by(|&a, &b| self.refs[a].poc.cmp(&self.refs[b].poc));
-            let mut equal: Vec<usize> = (0..self.refs.len())
-                .filter(|&i| self.refs[i].poc == cur_poc)
-                .collect();
-            equal.sort_unstable();
-            if list == 0 {
-                before.extend(after);
-                before.extend(equal);
-                before
-            } else {
-                after.extend(before);
-                after.extend(equal);
-                after
-            }
+        let max_frame_num = 1u32 << sps.log2_max_frame_num;
+        let mask = max_frame_num - 1;
+        let mut shorts: Vec<usize> = (0..self.refs.len())
+            .filter(|&i| self.refs[i].long_term_frame_idx.is_none())
+            .collect();
+        let mut longs: Vec<usize> = (0..self.refs.len())
+            .filter(|&i| self.refs[i].long_term_frame_idx.is_some())
+            .collect();
+        if h.is_b() {
+            // §8.2.4.2.3：B 切片短期帧按当前 POC 分组排序：
+            // L0 先 ≤POC 降序、再 >POC 升序；L1 先 >POC 升序、再 ≤POC 降序。
+            shorts.sort_by_key(|&i| {
+                let poc = self.refs[i].poc as i64;
+                if list == 1 {
+                    if self.refs[i].poc > cur_poc {
+                        (0u8, poc)
+                    } else {
+                        (1u8, -poc)
+                    }
+                } else if self.refs[i].poc <= cur_poc {
+                    (0u8, -poc)
+                } else {
+                    (1u8, poc)
+                }
+            });
         } else {
-            // P：保持解码器维护的"最近参考在前"（无 B 帧时就是 frame_num 降序）
-            (0..self.refs.len()).collect()
-        };
+            // P 切片：短期参考按 FrameNumWrap 降序（同等再按 POC 降序）
+            let max_fn = max_frame_num as i32;
+            shorts.sort_by_key(|&i| {
+                let r = &self.refs[i];
+                let wrap = if r.frame_num > h.frame_num {
+                    r.frame_num as i32 - max_fn
+                } else {
+                    r.frame_num as i32
+                };
+                (-wrap, -r.poc)
+            });
+        }
+        // §8.2.4.2：长期参考帧统一排在短期参考帧之后，按 LongTermPicNum 升序。
+        longs.sort_by_key(|&i| {
+            (self.refs[i].long_term_frame_idx.unwrap_or(0), self.refs[i].frame_num)
+        });
+        let mut order = shorts;
+        order.extend(longs);
+        // §8.2.4.2.3：B 切片的 List1 与 List0 默认列表完全相同时，交换 List1 前两项。
+        if h.is_b() && list == 1 && order.len() > 1 {
+            let mut l0_shorts: Vec<usize> = (0..self.refs.len())
+                .filter(|&i| self.refs[i].long_term_frame_idx.is_none())
+                .collect();
+            l0_shorts.sort_by_key(|&i| {
+                let poc = self.refs[i].poc as i64;
+                if self.refs[i].poc <= cur_poc {
+                    (0u8, -poc)
+                } else {
+                    (1u8, poc)
+                }
+            });
+            let mut l0_longs: Vec<usize> = (0..self.refs.len())
+                .filter(|&i| self.refs[i].long_term_frame_idx.is_some())
+                .collect();
+            l0_longs.sort_by_key(|&i| {
+                (
+                    self.refs[i].long_term_frame_idx.unwrap_or(0),
+                    self.refs[i].frame_num,
+                )
+            });
+            let mut list0 = l0_shorts;
+            list0.extend(l0_longs);
+            if list0 == order {
+                order.swap(0, 1);
+            }
+        }
         let default_ref = order.first().copied();
         if default_ref.is_none() && !h.l0_mod.is_empty() {
             return Err(MediaError::Bitstream(
@@ -895,47 +944,58 @@ impl H264Decoder {
             .collect();
         let mods = if list == 0 { &h.l0_mod } else { &h.l1_mod };
         if !mods.is_empty() {
-            let max_pic_num = 1u32 << sps.log2_max_frame_num;
-            let mask = max_pic_num - 1;
             let mut pred = h.frame_num;
             let mut index = 0usize;
             for m in mods {
-                let h264::RefListMod::ShortTerm { negative, abs_diff } = m else {
-                    return Err(MediaError::Unsupported(
-                        "H.264 长期参考帧列表重排还没接".into(),
-                    ));
+                let target = match *m {
+                    h264::RefListMod::ShortTerm { negative, abs_diff } => {
+                        let abs = abs_diff + 1;
+                        if abs > max_frame_num {
+                            return Err(MediaError::Bitstream(
+                                "参考帧列表重排的 abs_diff_pic_num 溢出".into(),
+                            ));
+                        }
+                        if negative {
+                            pred = pred.wrapping_sub(abs) & mask;
+                        } else {
+                            pred = pred.wrapping_add(abs) & mask;
+                        }
+                        self.refs
+                            .iter()
+                            .position(|r| {
+                                r.long_term_frame_idx.is_none() && r.frame_num == pred
+                            })
+                            .ok_or_else(|| {
+                                MediaError::Bitstream(format!(
+                                    "参考帧列表重排指向了不存在的短期帧（frame_num={pred}）"
+                                ))
+                            })?
+                    }
+                    h264::RefListMod::LongTerm { long_term_pic_num } => self
+                        .refs
+                        .iter()
+                        .position(|r| r.long_term_frame_idx == Some(long_term_pic_num))
+                        .ok_or_else(|| {
+                            MediaError::Bitstream(format!(
+                                "参考帧列表重排指向了不存在的长期帧（long_term_pic_num={long_term_pic_num}）"
+                            ))
+                        })?,
                 };
-                let abs = abs_diff + 1;
-                if abs > max_pic_num {
-                    return Err(MediaError::Bitstream(
-                        "参考帧列表重排的 abs_diff_pic_num 溢出".into(),
-                    ));
-                }
-                if *negative {
-                    pred = pred.wrapping_sub(abs) & mask;
-                } else {
-                    pred = pred.wrapping_add(abs) & mask;
-                }
                 if index >= active {
                     break;
                 }
-                match self.refs.iter().position(|r| r.frame_num == pred) {
-                    None => slots[index] = None,
-                    Some(ri) => {
-                        let mut i = index;
-                        while i + 1 < active {
-                            if slots[i] == Some(ri) {
-                                break;
-                            }
-                            i += 1;
-                        }
-                        while i > index {
-                            slots[i] = slots[i - 1];
-                            i -= 1;
-                        }
-                        slots[index] = Some(ri);
+                let mut i = index;
+                while i + 1 < active {
+                    if slots[i] == Some(target) {
+                        break;
                     }
+                    i += 1;
                 }
+                while i > index {
+                    slots[i] = slots[i - 1];
+                    i -= 1;
+                }
+                slots[index] = Some(target);
                 index += 1;
             }
         }
