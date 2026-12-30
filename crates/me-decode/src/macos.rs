@@ -245,12 +245,11 @@ extern "C" {
         frame_refcon: *mut c_void,
         info_flags_out: *mut VTDecodeInfoFlags,
     ) -> OSStatus;
-    fn VTDecompressionSessionWaitForAsynchronousFrames(
+    fn VTDecompressionSessionFinishDelayedFrames(
         session: VTDecompressionSessionRef,
     ) -> OSStatus;
-    fn VTDecompressionSessionCompleteFrames(
+    fn VTDecompressionSessionWaitForAsynchronousFrames(
         session: VTDecompressionSessionRef,
-        complete_until_presentation_time_stamp: CmTime,
     ) -> OSStatus;
     fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
 }
@@ -782,17 +781,11 @@ impl crate::VideoDecoder for VtDecoder {
             // AV1 还没建会话（一个采样都没喂过）：没有排队帧可吐
             return Ok(Vec::new());
         }
-        // VideoToolbox 的冲刷入口是 VTDecompressionSessionCompleteFrames，
-        // 不是往 DecodeFrame 塞空 CMSampleBuffer（空指针会被参数校验直接拒掉，
-        // 排队帧永远吐不出来）。传 kCMTimeInvalid = 完成所有已提交的帧。
-        let invalid_time = CmTime {
-            value: 0,
-            timescale: 0,
-            flags: 0,
-            epoch: 0,
-        };
+        // 先把所有延迟帧放出来，再等异步回调全部完成。
+        // （VideoToolbox 没有 CompleteFrames 这个 C 接口，对应的是
+        // FinishDelayedFrames；空 sample 塞给 DecodeFrame 会被参数校验拒掉。）
         unsafe {
-            VTDecompressionSessionCompleteFrames(self.session, invalid_time);
+            VTDecompressionSessionFinishDelayedFrames(self.session);
             VTDecompressionSessionWaitForAsynchronousFrames(self.session);
         }
         if let Some(e) = self.take_error() {
