@@ -89,7 +89,7 @@ CLI 契约（退出码、NDJSON 形状、stderr 编码）见 [DEVELOPMENT.md](DE
 
 ## 支持范围
 
-**容器**：MPEG-TS、ISO BMFF（mp4 / mov / m4s）、Matroska / WebM、Ogg、FLAC、
+**容器**：MPEG-TS、ISO BMFF（mp4 / mov / m4s）、Matroska / WebM、FLV、Ogg、FLAC、
 ADTS、MPEG 音频。
 
 **合并输出**（按扩展名选封装器；编码组合不被目标容器支持时明确报错，
@@ -107,9 +107,8 @@ ADTS、MPEG 音频。
 | `.flac` | 裸 FLAC | 仅 FLAC |
 | `.aac` | 裸 ADTS | 仅 AAC |
 
-FLV 目前**只能写**：`probe` / `play` 还不认它，产物可以用别的播放器打开，
-但引擎自己读不回来。Ogg 产物不做末帧裁剪（end trimming），解码出来的尾部
-最多比源多一个包的样本（≤ 120 ms）。
+FLV 读写都支持（`.flv`：H.264 + AAC / MP3）；Ogg 产物不做末帧裁剪（end trimming），
+解码出来的尾部最多比源多一个包的样本（≤ 120 ms）。
 
 **协议**：HTTP(S)、HLS、DASH。
 

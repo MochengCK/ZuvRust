@@ -75,7 +75,7 @@
 | crate | 职责 | 关键点 |
 |---|---|---|
 | `me-core` | 时间基/轨道/采样/字节读写/随机访问字节源 | 只有"数据形状"，没有算法与 IO |
-| `me-container` | MPEG-TS / ISO BMFF / **Matroska（`.mkv` `.webm`）** / Ogg / 裸流（MPEG 音频、ADTS AAC、FLAC）的探测与解封装 | 探测只读头部，绝不读 `mdat`；封面这类大元数据块只跳块头不读载荷 |
+| `me-container` | MPEG-TS / ISO BMFF / **Matroska（`.mkv` `.webm`）** / **FLV** / Ogg / 裸流（MPEG 音频、ADTS AAC、FLAC）的探测与解封装 | 探测只读头部，绝不读 `mdat`；封面这类大元数据块只跳块头不读载荷 |
 | `me-decode` | 自研解码（AAC / MP3 / FLAC / Opus / **AV1 / VP8 / VP9 软解**）+ 平台硬解（H.264 / HEVC：macOS VideoToolbox / Windows Media Foundation + D3D11VA / Linux VA-API；AV1 另有 macOS 硬解）| 硬解优先、自研软解兜底；完全不依赖任何第三方解码库 |
 | `me-mux` | 多轨交织 + TS / fMP4 / Matroska / FLV / Ogg / 裸流封装 + 形态转换 | 只搬字节，不重编码 |
 | `me-net` | HLS / DASH / HTTP / 自研 AES / URL / XML | 不碰容器解析 |
@@ -91,7 +91,7 @@
 | crate | 状态 | 测试 |
 |---|---|---|
 | `me-core` | 完成 | 47 |
-| `me-container` | 完成（TS 188/192/204、ISO BMFF、fMP4 分片、**Matroska / WebM**、Ogg/Opus、裸 MP3 / ADTS AAC / FLAC） | 133 |
+| `me-container` | 完成（TS 188/192/204、ISO BMFF、fMP4 分片、**Matroska / WebM**、**FLV**、Ogg/Opus、裸 MP3 / ADTS AAC / FLAC） | 149 |
 | `me-decode` | 完成（AAC / MP3 / FLAC / **Opus 全链**：CELT 与 SILK 两条编码路径 + 混合模式 + 冗余帧 + 两侧丢包隐藏与舒适噪声）；**AV1 硬解已接、自研软解已能出像素**（OBU / 序列头 / 颜色配置 / **整段非压缩帧头** / **瓦片切分与算术解码器（§8.2）** / **分区树（§5.11.4）** / **块级语法（§5.11.1/§5.11.5 + 系数）** ✅ 14 条真实参照流逐位精确 / **帧内预测（§7.11.2）** / **反量化 + 反变换（§7.12.4/§7.13）** / **环路滤波：去块（§7.14）+ CDEF（§7.15）+ 环路恢复（§7.17）** / **超分上采样（§7.16）** / **帧间预测（含复合、局部仿射与全局 warp、OBMC、interintra）** / **胶片颗粒合成（§7.18.3）** / **屏幕内容流：`intrabc`（§5.11.5）与 palette（§5.11.18/19）** ✅ 与 dav1d 逐像素一致）；**H.264 三平台硬解已接**（macOS VideoToolbox / Windows Media Foundation + D3D11 / Linux VA-API，共用 `h264.rs` 的解析层）；**HEVC 三平台硬解已接**（Main 8 位 4:2:0：macOS VideoToolbox / Windows D3D11VA / Linux VA-API，解析层 `h265.rs`，Linux 暂无 `/dev/dri` 真机验证）；**VP8 / VP9 自研软解已接**（Profile 0，8 位 4:2:0） | 515 |
 | `me-mux` | 完成（交织、TS、fMP4、**Matroska/.mkv 封装**、**FLV**、**Ogg/Opus**、**裸 MP3**、Annex-B↔AVCC、Opus/VP9 配置盒） | 89 |
 | `me-net` | 完成（HLS 全标签+LL-HLS、DASH+自研 XML、HTTP、自研 AES） | 104 + 2 |
@@ -499,7 +499,9 @@ await engine.close()
       MP3 没有 sequence header，首字节只描述格式/采样率/声道。
     - `onMetaData` 的 `duration` 只能取调用方声明的时长（分片输入的 `mvhd` 常是 0，
       没有声明就不写这一项，写 0 会让播放器显示 0 秒）。
-    - ⚠️ **只能写、不能读**：引擎没有 FLV 解封装，`probe` / `play` 不认 `.flv`。
+    - 读侧（`me-container/src/flv.rs`）同步支持：`probe` / `play` 直接读 `.flv`，
+      解析 `onMetaData` 的 duration / width / height / framerate，H.264 轨按 `avcC`
+      的长度前缀转 Annex-B，AAC 轨保留 AudioSpecificConfig，MP3 首帧补采样率/声道；
       产物用 PyAV（FFmpeg）独立验证过：真实 H.264 + AAC 素材 3 秒 → 解出 75 帧画面、
       132 帧音频，两段素材串接后 Tag 时间戳仍单调。
   - **Ogg（`me-mux/src/ogg.rs`）只有 Opus**：granule = **累计 48 kHz 采样数**，
@@ -558,8 +560,9 @@ await engine.close()
     这个变体；后者的 `CodecPrivate`（`fLaC` 头 + 元数据块序列）与内部的 `dfLa` 载荷
     形态不同，转换还没做。两者都会**明确报错**（并指出是哪个 CodecID），不会静默跳过。
   - 字幕轨与非音视频轨**直接跳过**（`.mkv` 带字幕是常态）；一条能用的轨都没有时才报错。
-  - `seek` 目前是"重头顺序扫到目标附近的关键帧"：没有 Cues 索引，这样**一定对**但慢。
-    合并路径基本不用 seek，要优化得读 `Cues`。
+  - `seek` 优先读 `SeekHead → Cues`（`CueTime` + `CueClusterPosition`）直接跳到目标之前
+    最近的索引 Cluster；没有 `SeekHead`/`Cues` 或落点无效时，仍回退为"重头顺序扫到目标
+    附近的关键帧"，保证一定能落在可用关键帧上。
 - 分片 fMP4 的**索引**（2026-10-06 更新）：**每个分片带 `sidx` 了**（写在它的 `moof` 前，
   覆盖 `moof+mdat` 的字节数与这一段的媒体时长），播放器读一段就能建索引 ——
   seek 能精确落到分片边界，也不必等整条流读完才知道时长。仍**不写** `mehd` / `mfra`：

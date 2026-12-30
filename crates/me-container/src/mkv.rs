@@ -55,6 +55,16 @@ const ID_TAG: u32 = 0x7373;
 const ID_SIMPLE_TAG: u32 = 0x67C8;
 const ID_TAG_NAME: u32 = 0x45A3;
 const ID_TAG_STRING: u32 = 0x4487;
+const ID_SEEK_HEAD: u32 = 0x114D_9B74;
+const ID_SEEK: u32 = 0x4DBB;
+const ID_SEEK_ID: u32 = 0x53AB;
+const ID_SEEK_POSITION: u32 = 0x53AC;
+const ID_CUES: u32 = 0x1C53_BB6B;
+const ID_CUE_POINT: u32 = 0xBB;
+const ID_CUE_TIME: u32 = 0xB3;
+const ID_CUE_TRACK_POSITIONS: u32 = 0xB7;
+const ID_CUE_TRACK: u32 = 0xF7;
+const ID_CUE_CLUSTER_POSITION: u32 = 0xF1;
 const ID_TIMESTAMP_SCALE: u32 = 0x2AD7_B1;
 const ID_DURATION: u32 = 0x4489;
 const ID_TRACKS: u32 = 0x1654_AE6B;
@@ -236,6 +246,13 @@ fn read_element(r: &mut Reader, off: u64) -> Result<Option<Element>> {
 
 // ───────────────────────── 轨道 ─────────────────────────
 
+#[derive(Debug, Clone, Copy)]
+struct CueEntry {
+    time_ticks: u64,
+    track_number: u64,
+    cluster_pos: u64,
+}
+
 struct MkvTrack {
     /// 引擎侧轨道号（= 下标 + 1；muxer 会重新分配）。
     id: u32,
@@ -284,6 +301,12 @@ pub struct MkvDemuxer {
     off: u64,
     /// Segment 数据的结束位置（未知长度时为 `None`）。
     segment_end: Option<u64>,
+    /// Segment 数据起始偏移（Cues 里的 ClusterPosition 相对它）。
+    segment_data_off: u64,
+    /// Cues 索引（按 time_ticks 升序，仅 SeekHead 指到 Cues 时才有）。
+    cues: Vec<CueEntry>,
+    /// 本次解析中 SeekHead 找到的 Cues 绝对偏移（临时状态）。
+    segment_cues_pos: Option<u64>,
     /// 当前 Cluster 的基准时间戳（时基刻度）。
     cluster_ts: i64,
     /// 标题 / 艺术家 / 专辑（Info 的 Title 与 Tags 里的 SimpleTag）
@@ -313,6 +336,9 @@ impl MkvDemuxer {
             by_number: HashMap::new(),
             off: 0,
             segment_end: None,
+            segment_data_off: 0,
+            cues: Vec::new(),
+            segment_cues_pos: None,
             cluster_ts: 0,
             queue: VecDeque::new(),
             pending: HashMap::new(),
@@ -329,6 +355,9 @@ impl MkvDemuxer {
         self.reader = Reader::new(self.reader.src.clone());
         self.off = 0;
         self.segment_end = None;
+        self.segment_data_off = 0;
+        self.cues.clear();
+        self.segment_cues_pos = None;
         self.cluster_ts = 0;
         self.queue.clear();
         self.pending.clear();
@@ -360,6 +389,7 @@ impl MkvDemuxer {
             )));
         }
         self.segment_end = seg.size.map(|s| seg.data_off + s);
+        self.segment_data_off = seg.data_off;
         self.off = seg.data_off;
 
         // ── Segment 内的头部元素 ──
@@ -376,6 +406,8 @@ impl MkvDemuxer {
                 ID_INFO => self.parse_info(elem.data_off, end, &mut scale_ns, &mut duration_ticks)?,
                 ID_TRACKS => self.parse_tracks(elem.data_off, end)?,
                 ID_TAGS => self.parse_tags(elem.data_off, end)?,
+                ID_SEEK_HEAD => self.parse_seek_head(elem.data_off, end)?,
+                ID_CUES => self.parse_cues(elem.data_off, end)?,
                 _ => {}
             }
             self.off = end;
@@ -386,6 +418,22 @@ impl MkvDemuxer {
                 "Matroska 里没有可用的音视频轨（可能只有字幕，或编码不被支持）",
             ));
         }
+
+        // Cues 通常在 Cluster 之后：SeekHead 给出偏移时直接跳过去读，
+        // 不顺序扫 Cluster（流式写入的文件可能没有 SeekHead，那就退回顺序 seek）。
+        if let Some(cue_pos) = self.segment_cues_pos.take() {
+            let ok_end = self.segment_end.unwrap_or(u64::MAX);
+            if cue_pos >= self.segment_data_off && cue_pos < ok_end {
+                if let Some(e) = read_element(&mut self.reader, cue_pos)? {
+                    if e.id == ID_CUES {
+                        if let Some(sz) = e.size {
+                            self.parse_cues(e.data_off, e.data_off + sz)?;
+                        }
+                    }
+                }
+            }
+        }
+        self.cues.sort_by_key(|c| c.time_ticks);
 
         // 时基：块的 timestamp 单位是 TimestampScale（默认 1 ms）⇒ 每秒
         // 10^9 / scale 个刻度。scale 正好 1 ms 时就是 1000，块时间戳可直接用。
@@ -408,6 +456,103 @@ impl MkvDemuxer {
                     self.info.tracks[i].frame_rate = Some((1_000_000_000, ns as u32));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// 解析 Segment 头部里的 SeekHead，记下 Cues 的绝对偏移。
+    fn parse_seek_head(&mut self, off: u64, end: u64) -> Result<()> {
+        let mut cur = off;
+        while cur < end {
+            let Some(e) = read_element(&mut self.reader, cur)? else { break };
+            let Some(sz) = e.size else { break };
+            if e.id == ID_SEEK {
+                let mut seek_id: Option<u32> = None;
+                let mut pos: Option<u64> = None;
+                let mut c = e.data_off;
+                let e_end = e.data_off + sz;
+                while c < e_end {
+                    let Some(x) = read_element(&mut self.reader, c)? else { break };
+                    let Some(xsz) = x.size else { break };
+                    match x.id {
+                        ID_SEEK_ID => {
+                            let raw = self.reader.at(x.data_off, xsz as usize)?;
+                            seek_id = Some(read_uint(raw) as u32);
+                        }
+                        ID_SEEK_POSITION => {
+                            let raw = self.reader.at(x.data_off, xsz as usize)?;
+                            pos = Some(read_uint(raw));
+                        }
+                        _ => {}
+                    }
+                    c = x.data_off + xsz;
+                }
+                if seek_id == Some(ID_CUES) {
+                    if let Some(p) = pos {
+                        self.segment_cues_pos = Some(self.segment_data_off + p);
+                    }
+                }
+            }
+            cur = e.data_off + sz;
+        }
+        Ok(())
+    }
+
+    /// 解析 Cues：每个 CuePoint 的 CueTime + CueTrackPositions（按目标轨保留）。
+    fn parse_cues(&mut self, off: u64, end: u64) -> Result<()> {
+        let mut cur = off;
+        while cur < end {
+            let Some(e) = read_element(&mut self.reader, cur)? else { break };
+            let Some(sz) = e.size else { break };
+            if e.id == ID_CUE_POINT {
+                let mut time: Option<u64> = None;
+                let mut positions: Vec<(u64, u64)> = Vec::new();
+                let mut c = e.data_off;
+                let ce = e.data_off + sz;
+                while c < ce {
+                    let Some(x) = read_element(&mut self.reader, c)? else { break };
+                    let Some(xsz) = x.size else { break };
+                    match x.id {
+                        ID_CUE_TIME => {
+                            let raw = self.reader.at(x.data_off, xsz as usize)?;
+                            time = Some(read_uint(raw));
+                        }
+                        ID_CUE_TRACK_POSITIONS => {
+                            let mut track = 0u64;
+                            let mut cpos: Option<u64> = None;
+                            let mut cc = x.data_off;
+                            let cce = x.data_off + xsz;
+                            while cc < cce {
+                                let Some(y) = read_element(&mut self.reader, cc)? else { break };
+                                let Some(ysz) = y.size else { break };
+                                match y.id {
+                                    ID_CUE_TRACK => {
+                                        let raw = self.reader.at(y.data_off, ysz as usize)?;
+                                        track = read_uint(raw);
+                                    }
+                                    ID_CUE_CLUSTER_POSITION => {
+                                        let raw = self.reader.at(y.data_off, ysz as usize)?;
+                                        cpos = Some(read_uint(raw));
+                                    }
+                                    _ => {}
+                                }
+                                cc = y.data_off + ysz;
+                            }
+                            if let (true, Some(p)) = (track != 0, cpos) {
+                                positions.push((track, p));
+                            }
+                        }
+                        _ => {}
+                    }
+                    c = x.data_off + xsz;
+                }
+                if let Some(t) = time {
+                    for (track_number, cluster_pos) in positions {
+                        self.cues.push(CueEntry { time_ticks: t, track_number, cluster_pos });
+                    }
+                }
+            }
+            cur = e.data_off + sz;
         }
         Ok(())
     }
@@ -879,6 +1024,64 @@ impl MkvDemuxer {
             self.queue.push_back(p);
         }
     }
+
+    /// 用 Cues 直接跳到目标之前最近的 Cluster。返回 `None` 表示没有可用索引，
+    /// 调用方继续走顺序扫描。
+    fn try_seek_cues(&mut self, target_us: i64) -> Result<Option<i64>> {
+        if self.cues.is_empty() {
+            return Ok(None);
+        }
+        let Some(primary_id) = self
+            .tracks
+            .iter()
+            .find(|t| t.kind == MediaKind::Video)
+            .or_else(|| self.tracks.first())
+            .map(|t| t.id)
+        else {
+            return Ok(None);
+        };
+        let Some(primary_number) = self
+            .by_number
+            .iter()
+            .find(|(_, &idx)| self.tracks[idx].id == primary_id)
+            .map(|(&num, _)| num)
+        else {
+            return Ok(None);
+        };
+        let primary_tb = self
+            .info
+            .tracks
+            .iter()
+            .find(|t| t.id == primary_id)
+            .map(|t| t.timebase)
+            .unwrap_or(Timebase::new(1000));
+        let target_ticks = primary_tb.us_to_ticks(target_us);
+        let best = self
+            .cues
+            .iter()
+            .filter(|c| c.track_number == primary_number)
+            .take_while(|c| c.time_ticks as i64 <= target_ticks)
+            .last()
+            .copied();
+        let Some(cue) = best else { return Ok(None) };
+        let abs = self.segment_data_off.saturating_add(cue.cluster_pos);
+        if let Some(end) = self.segment_end {
+            if abs >= end {
+                return Ok(None);
+            }
+        }
+        let Some(elem) = read_element(&mut self.reader, abs)? else { return Ok(None) };
+        if elem.id != ID_CLUSTER {
+            return Ok(None);
+        }
+        self.off = abs;
+        self.cluster_ts = 0;
+        self.queue.clear();
+        self.pending.clear();
+        self.last_dts.clear();
+        self.eof = false;
+        Ok(Some(primary_tb.ticks_to_us(cue.time_ticks as i64)))
+    }
 }
 
 impl Demuxer for MkvDemuxer {
@@ -904,6 +1107,13 @@ impl Demuxer for MkvDemuxer {
         if target_us == 0 {
             self.parse_head()?;
             return Ok(0);
+        }
+
+        // Cues 索引可用时直接跳到目标之前最近的索引 Cluster；没有索引或
+        // 索引落点无效时退回下面的顺序扫描，保证永远落在可用关键帧上。
+        self.parse_head()?;
+        if let Some(landed) = self.try_seek_cues(target_us)? {
+            return Ok(landed);
         }
 
         // 先找“目标之后的第一个关键帧”；目标落在最后一个 GOP 内时后面

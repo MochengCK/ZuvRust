@@ -51,6 +51,7 @@ pub fn open(src: Arc<dyn ReadAt>, source: &str) -> Result<Box<dyn Demuxer>> {
         ContainerFormat::MpegTs => Ok(Box::new(crate::ts::TsDemuxer::new(src, source)?)),
         ContainerFormat::IsoBmff => Ok(Box::new(crate::mp4::Mp4Demuxer::new(src, source)?)),
         ContainerFormat::Matroska => Ok(Box::new(crate::mkv::MkvDemuxer::new(src, source)?)),
+        ContainerFormat::Flv => Ok(Box::new(crate::flv::FlvDemuxer::new(src, source)?)),
         ContainerFormat::Flac => Ok(Box::new(crate::flac_stream::FlacStreamDemuxer::new(src, source)?)),
         ContainerFormat::Ogg => Ok(Box::new(crate::ogg::OggOpusDemuxer::new(src, source)?)),
         ContainerFormat::Adts => Ok(Box::new(crate::adts::AdtsDemuxer::new(src, source)?)),

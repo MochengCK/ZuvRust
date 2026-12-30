@@ -6,6 +6,7 @@ pub mod codec;
 pub mod demux;
 pub mod flac_config;
 pub mod flac_stream;
+pub mod flv;
 pub mod mkv;
 pub mod mp4;
 pub mod mpeg_audio;
@@ -20,6 +21,7 @@ pub use codec::{is_random_access_nal, parse_h264_sps, parse_h265_sps, split_anne
 pub use demux::{open, Demuxer};
 pub use flac_config::{dfla_to_flac_header, flac_header_to_dfla, streaminfo_of_dfla, FLAC_MAGIC};
 pub use flac_stream::FlacStreamDemuxer;
+pub use flv::FlvDemuxer;
 pub use mkv::MkvDemuxer;
 pub use mp4::Mp4Demuxer;
 pub use mpeg_audio::MpegAudioDemuxer;

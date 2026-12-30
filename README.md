@@ -113,8 +113,7 @@ fail explicitly instead of writing a broken file):
 | `.flac` | raw FLAC | FLAC only |
 | `.aac` | raw ADTS | AAC only |
 
-FLV is output-only for now: `probe` / `play` still do not parse FLV, so an FLV
-file can be produced and played elsewhere but not re-opened by the engine.
+FLV is supported for both reading and writing (`.flv`: H.264 + AAC / MP3).
 Ogg output does not apply end trimming, so the decoded tail can be up to one
 packet (≤ 120 ms) longer than the source.
 

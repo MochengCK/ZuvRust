@@ -128,7 +128,7 @@ pub(crate) fn version_value() -> serde_json::Value {
         // `flac` / `adts` / `mpeg-audio` 是"裸流"（没有容器壳，只有一串首尾相接的音频帧）；
         // `ogg` 是真正的容器（页序列，`.opus` 就是它装 Opus）；
         // `matroska` 是 EBML 家族（`.mkv` / `.webm` / `.mka`）。
-        "containers": ["mpeg-ts", "iso-bmff", "matroska", "ogg", "flac", "adts", "mpeg-audio"],
+        "containers": ["mpeg-ts", "iso-bmff", "matroska", "flv", "ogg", "flac", "adts", "mpeg-audio"],
         "protocols": protocols,
         // `concat` = mux 能把同角色的多个输入（分片/分段）按顺序接成一条连续时间轴
         "features": features,

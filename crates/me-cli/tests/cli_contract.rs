@@ -228,7 +228,7 @@ fn version_lists_capabilities_the_host_relies_on() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    for want in ["mpeg-ts", "iso-bmff", "ogg", "flac", "adts", "mpeg-audio"] {
+    for want in ["mpeg-ts", "iso-bmff", "matroska", "flv", "ogg", "flac", "adts", "mpeg-audio"] {
         assert!(containers.contains(&want), "缺少容器 {want}（实际 {containers:?}）");
     }
 
