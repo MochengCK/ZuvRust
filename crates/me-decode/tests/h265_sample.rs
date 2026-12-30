@@ -127,3 +127,65 @@ fn length_prefixed_split_preserves_nals() {
     // 截断的长度前缀必须报错而不是 panic
     assert!(h265::split_length_prefixed(&sample[..sample.len() - 1], 4).is_err());
 }
+
+#[test]
+fn slice_headers_expose_va_fields() {
+    let h = Hvcc::parse(HVCC).unwrap();
+    let sps = h.first_sps().unwrap().clone();
+    let pps = h.pps_for_current_sps().unwrap().clone();
+    let mut ps = PocState::new();
+    let mut headers = Vec::new();
+    for idx in 4..12 {
+        let n = nal(idx);
+        let sh = h265::parse_slice_header(n, &[sps.clone()], &[pps.clone()], &mut ps).unwrap();
+        assert!(sh.first_slice, "样本每张图只有一个切片");
+        assert!(sh.slice_data_byte_offset >= 2);
+        assert!((sh.slice_data_byte_offset as usize) < n.len());
+        headers.push(sh);
+    }
+
+    // 4: IDR（I）
+    let idr = &headers[0];
+    assert_eq!(idr.nal_type, 20);
+    assert_eq!(idr.poc, 0);
+    assert_eq!(idr.slice_type, 2);
+    assert_eq!((idr.num_ref_idx_l0_active, idr.num_ref_idx_l1_active), (0, 0));
+    assert_eq!(idr.slice_qp_delta, 8);
+    assert!(idr.slice_sao_luma && idr.slice_sao_chroma);
+    assert_eq!(idr.five_minus_max_num_merge_cand, 0);
+    assert_eq!(idr.num_entry_point_offsets, 5);
+    assert_eq!(idr.slice_data_byte_offset, 14);
+
+    // 5: TRAIL_R（P，POC 5，带加权预测）
+    let p5 = &headers[1];
+    assert_eq!((p5.nal_type, p5.poc, p5.slice_type), (1, 5, 1));
+    assert_eq!((p5.num_ref_idx_l0_active, p5.num_ref_idx_l1_active), (1, 0));
+    assert!(p5.slice_temporal_mvp_enabled);
+    assert!(p5.collocated_from_l0);
+    assert_eq!(p5.collocated_ref_idx, 0);
+    assert_eq!(p5.slice_qp_delta, 8);
+    assert_eq!((p5.luma_log2_weight_denom, p5.chroma_log2_weight_denom), (7, 6));
+    assert_eq!(p5.rpl_modification_flag, [false, false]);
+    assert_eq!(p5.five_minus_max_num_merge_cand, 3);
+    assert_eq!(p5.num_entry_point_offsets, 5);
+    assert_eq!(p5.slice_data_byte_offset, 18);
+
+    // 6: TRAIL_R（B，POC 3，双向参考）
+    let b3 = &headers[2];
+    assert_eq!((b3.poc, b3.slice_type), (3, 0));
+    assert_eq!((b3.num_ref_idx_l0_active, b3.num_ref_idx_l1_active), (1, 1));
+    assert!(!b3.collocated_from_l0);
+    assert!(!b3.mvd_l1_zero);
+    assert_eq!((b3.luma_log2_weight_denom, b3.chroma_log2_weight_denom), (0, 0));
+    assert_eq!(b3.num_entry_point_offsets, 5);
+    assert_eq!(b3.slice_data_byte_offset, 16);
+
+    // 10: TRAIL_R（P，POC 10，三个 L0 参考）
+    let p10 = &headers[6];
+    assert_eq!((p10.poc, p10.slice_type), (10, 1));
+    assert_eq!((p10.num_ref_idx_l0_active, p10.num_ref_idx_l1_active), (3, 0));
+    assert_eq!((p10.luma_log2_weight_denom, p10.chroma_log2_weight_denom), (7, 6));
+    assert_eq!(p10.slice_qp_delta, 8);
+    assert_eq!(p10.num_entry_point_offsets, 5);
+    assert_eq!(p10.slice_data_byte_offset, 20);
+}

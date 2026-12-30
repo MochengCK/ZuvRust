@@ -287,6 +287,16 @@ fn open_with_mode(mode: DecodeMode, codec: CodecId, config: &[u8]) -> Result<Box
                     }
                 }
             }
+            #[cfg(target_os = "linux")]
+            if use_hardware {
+                match linux::hevc::VaHevcDecoder::open(config) {
+                    Ok(d) => return Ok(Box::new(d)),
+                    Err(e) => {
+                        tracing::warn!("VA-API HEVC 硬解不可用：{e}");
+                        failure = Some(format!("VA-API：{e}"));
+                    }
+                }
+            }
             let reason = failure.unwrap_or_else(|| {
                 format!("{} 上没有可用的 HEVC 硬解", hardware_backend())
             });

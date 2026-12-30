@@ -1013,9 +1013,14 @@ impl PocState {
     }
 }
 
-/// 图首切片（`first_slice_segment_in_pic_flag = 1`）的解析结果。
+/// 一个切片段的完整头部解析结果（VA-API VLD 需要的字段都在这里）。
+///
+/// `first_slice = true` 是图首切片；非首切片（独立切片段）也会被解析，
+/// 依赖型切片段（`dependent_slice_segment_flag = 1`）目前明确报 `Unsupported`。
 #[derive(Debug, Clone, Default)]
 pub struct SliceHeader {
+    pub first_slice: bool,
+    pub slice_segment_address: u32,
     pub nal_type: u8,
     pub temporal_id: u8,
     pub no_output_of_prior_pics_flag: bool,
@@ -1031,6 +1036,39 @@ pub struct SliceHeader {
     /// 切片头里短 RPS 语法占的位数（用于 DXVA 的 `wNumBitsForShortTermRPSInSlice`）。
     pub st_rps_bits: u16,
     pub long_term_rps: Vec<LongTermRef>,
+    pub slice_sao_luma: bool,
+    pub slice_sao_chroma: bool,
+    pub slice_temporal_mvp_enabled: bool,
+    /// 解析后的实际激活参考数（P/B 切片；I 切片为 0）。
+    pub num_ref_idx_l0_active: u16,
+    pub num_ref_idx_l1_active: u16,
+    pub rpl_modification_flag: [bool; 2],
+    pub list_entry_lx: [[u8; 15]; 2],
+    pub mvd_l1_zero: bool,
+    pub cabac_init_flag: bool,
+    pub collocated_from_l0: bool,
+    pub collocated_ref_idx: u8,
+    pub luma_log2_weight_denom: u8,
+    pub chroma_log2_weight_denom: u8,
+    pub luma_weight_l0: [i16; 15],
+    pub luma_offset_l0: [i16; 15],
+    pub chroma_weight_l0: [[i16; 2]; 15],
+    pub chroma_offset_l0: [[i16; 2]; 15],
+    pub luma_weight_l1: [i16; 15],
+    pub luma_offset_l1: [i16; 15],
+    pub chroma_weight_l1: [[i16; 2]; 15],
+    pub chroma_offset_l1: [[i16; 2]; 15],
+    pub slice_qp_delta: i8,
+    pub slice_cb_qp_offset: i8,
+    pub slice_cr_qp_offset: i8,
+    pub slice_deblocking_filter_disabled: bool,
+    pub slice_beta_offset_div2: i8,
+    pub slice_tc_offset_div2: i8,
+    pub slice_loop_filter_across_slices_enabled: bool,
+    pub five_minus_max_num_merge_cand: u8,
+    pub num_entry_point_offsets: u16,
+    /// 从 NAL 头（含 2 字节 NAL 头、按 RBSP 计）到 `slice_data()` 起点的字节偏移。
+    pub slice_data_byte_offset: u32,
 }
 
 impl SliceHeader {
@@ -1119,8 +1157,98 @@ fn parse_long_term_rps(
     Ok(out)
 }
 
-/// 解析图首切片头（只解析到长参考帧；后面的加权预测 / 去块参数属于熵解码
-/// 内部状态，VLD 硬解不需要调用方提供）。
+/// 解析一张权重表（7.3.6.2 `pred_weight_table`）：把 L0/L1 的权重和偏移
+/// 直接算成 VA-API 需要的最终值（不是语法里的 delta）。
+fn parse_pred_weight_table(r: &mut BitReader, sps: &Sps, sh: &mut SliceHeader) -> Result<()> {
+    let luma_denom = r.read_ue()?;
+    if luma_denom > 7 {
+        return Err(bs(format!("luma_log2_weight_denom 越界（{luma_denom}）")));
+    }
+    let chroma_denom = if sps.chroma_format_idc != 0 {
+        let d = r.read_se()?;
+        let c = luma_denom as i32 + d;
+        if !(0..=7).contains(&c) {
+            return Err(bs(format!("chroma_log2_weight_denom 越界（{c}）")));
+        }
+        c as u8
+    } else {
+        luma_denom as u8
+    };
+    sh.luma_log2_weight_denom = luma_denom as u8;
+    sh.chroma_log2_weight_denom = chroma_denom;
+
+    let lists = if sh.slice_type == 0 { 2 } else { 1 };
+    for list in 0..lists {
+        let count = if list == 0 {
+            sh.num_ref_idx_l0_active as usize
+        } else {
+            sh.num_ref_idx_l1_active as usize
+        };
+        if count == 0 || count > 15 {
+            return Err(bs(format!("加权预测的参考帧数非法（{count}）")));
+        }
+        let luma_flags = r.read_bits(count as u8)? as u32;
+        let chroma_flags = if sps.chroma_format_idc != 0 {
+            r.read_bits(count as u8)? as u32
+        } else {
+            0
+        };
+        for i in 0..count {
+            let flag_bit = 1u32 << (count - 1 - i);
+            let (lw, lo) = if luma_flags & flag_bit != 0 {
+                let dl = r.read_se()?;
+                if !(-128..=127).contains(&dl) {
+                    return Err(bs(format!("delta_luma_weight 越界（{dl}）")));
+                }
+                let off = r.read_se()?;
+                if !(-128..=127).contains(&off) {
+                    return Err(bs(format!("luma_offset 越界（{off}）")));
+                }
+                (((1i32 << luma_denom) + dl) as i16, off as i16)
+            } else {
+                ((1i32 << luma_denom) as i16, 0)
+            };
+            let (cw, co) = if chroma_flags & flag_bit != 0 {
+                let mut w = [0i16; 2];
+                let mut o = [0i16; 2];
+                for j in 0..2 {
+                    let dw = r.read_se()?;
+                    if !(-128..=127).contains(&dw) {
+                        return Err(bs(format!("delta_chroma_weight 越界（{dw}）")));
+                    }
+                    let doff = r.read_se()?;
+                    if !(-(1 << 17)..=(1 << 17)).contains(&doff) {
+                        return Err(bs(format!("delta_chroma_offset 越界（{doff}）")));
+                    }
+                    let ww = (1i32 << chroma_denom) + dw;
+                    let oo = (doff - ((128 * ww) >> chroma_denom) + 128).clamp(-128, 127);
+                    w[j] = ww as i16;
+                    o[j] = oo as i16;
+                }
+                (w, o)
+            } else {
+                ([1i32 << chroma_denom as i32; 2].map(|v| v as i16), [0i16; 2])
+            };
+            if list == 0 {
+                sh.luma_weight_l0[i] = lw;
+                sh.luma_offset_l0[i] = lo;
+                sh.chroma_weight_l0[i] = cw;
+                sh.chroma_offset_l0[i] = co;
+            } else {
+                sh.luma_weight_l1[i] = lw;
+                sh.luma_offset_l1[i] = lo;
+                sh.chroma_weight_l1[i] = cw;
+                sh.chroma_offset_l1[i] = co;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 解析一个切片段的完整头部（含首/非首独立切片段）。
+///
+/// VLD 硬解（DXVA / VA-API）需要的切片级参数一直解析到 `byte_alignment()`，
+/// 并给出 [`SliceHeader::slice_data_byte_offset`]（按 RBSP 计、含 2 字节 NAL 头）。
 pub fn parse_slice_header(
     nal: &[u8],
     sps_list: &[Sps],
@@ -1135,9 +1263,6 @@ pub fn parse_slice_header(
     let body = rbsp_body(nal)?;
     let mut r = BitReader::new(&body);
     let first = r.read_bit()? == 1;
-    if !first {
-        return Err(bs("只解析每张图的首个切片头"));
-    }
     let irap = is_irap(nt);
     let idr = is_idr(nt);
     let no_output_of_prior_pics_flag = if irap { r.read_bit()? == 1 } else { false };
@@ -1150,12 +1275,41 @@ pub fn parse_slice_header(
         .iter()
         .find(|s| s.id == pps.sps_id)
         .ok_or_else(|| bs(format!("PPS {pps_id} 引用的 SPS {} 不存在", pps.sps_id)))?;
+
+    let mut slice_segment_address = 0u32;
+    if !first {
+        let dependent = if pps.dependent_slice_segments_enabled {
+            r.read_bit()? == 1
+        } else {
+            false
+        };
+        if dependent {
+            return Err(MediaError::Unsupported(
+                "HEVC 依赖型切片段（dependent_slice_segment_flag=1）暂不支持".into(),
+            ));
+        }
+        let addr_bits = ceil_log2((sps.ctb_width * sps.ctb_height) as usize) as u8;
+        let addr = if addr_bits > 0 { r.read_bits(addr_bits)? as u32 } else { 0 };
+        if addr >= sps.ctb_width * sps.ctb_height {
+            return Err(bs(format!(
+                "切片地址越界（{addr} >= CTB 数 {}）",
+                sps.ctb_width * sps.ctb_height
+            )));
+        }
+        slice_segment_address = addr;
+    }
+
     for _ in 0..pps.num_extra_slice_header_bits {
         r.skip_bits(1)?;
     }
     let slice_type = r.read_ue()? as u8;
     if slice_type > 2 {
         return Err(bs(format!("未知的 HEVC 切片类型（{slice_type}）")));
+    }
+    if irap && slice_type != 2 {
+        return Err(bs(format!(
+            "IRAP 图里出现非 I 切片（slice_type={slice_type}）"
+        )));
     }
     let pic_output_flag = if pps.output_flag_present {
         r.read_bit()? == 1
@@ -1168,11 +1322,21 @@ pub fn parse_slice_header(
 
     let (poc_lsb, poc) = if idr {
         // IDR 没有 slice_pic_order_cnt_lsb，POC 恒为 0
-        let poc = poc_state.compute(sps, nt, tid, 0);
+        let poc = if first {
+            poc_state.compute(sps, nt, tid, 0)
+        } else {
+            let mut tmp = poc_state.clone();
+            tmp.compute(sps, nt, tid, 0)
+        };
         (0u32, poc)
     } else {
         let lsb = r.read_bits(sps.log2_max_pic_order_cnt_lsb)? as u32;
-        let poc = poc_state.compute(sps, nt, tid, lsb);
+        let poc = if first {
+            poc_state.compute(sps, nt, tid, lsb)
+        } else {
+            let mut tmp = poc_state.clone();
+            tmp.compute(sps, nt, tid, lsb)
+        };
         (lsb, poc)
     };
 
@@ -1181,6 +1345,7 @@ pub fn parse_slice_header(
     let mut st_rps_ref_delta_pocs = 0u8;
     let mut st_rps_bits = 0u16;
     let mut long_term_rps = Vec::new();
+    let mut slice_temporal_mvp_enabled = false;
     if !idr {
         let sps_flag = r.read_bit()? == 1;
         // FFmpeg 的 `short_term_ref_pic_set_size` 不含最前面这个
@@ -1215,9 +1380,23 @@ pub fn parse_slice_header(
         let bits = r.position_bits().saturating_sub(start_bits);
         st_rps_bits = bits.min(u16::MAX as usize) as u16;
         long_term_rps = parse_long_term_rps(&mut r, sps, poc, poc_lsb)?;
+        if sps.temporal_mvp_enabled {
+            slice_temporal_mvp_enabled = r.read_bit()? == 1;
+        }
     }
 
-    Ok(SliceHeader {
+    let mut slice_sao_luma = false;
+    let mut slice_sao_chroma = false;
+    if sps.sao_enabled {
+        slice_sao_luma = r.read_bit()? == 1;
+        if sps.chroma_format_idc != 0 {
+            slice_sao_chroma = r.read_bit()? == 1;
+        }
+    }
+
+    let mut hdr = SliceHeader {
+        first_slice: first,
+        slice_segment_address,
         nal_type: nt,
         temporal_id: tid,
         no_output_of_prior_pics_flag,
@@ -1231,7 +1410,184 @@ pub fn parse_slice_header(
         st_rps_ref_delta_pocs,
         st_rps_bits,
         long_term_rps,
-    })
+        slice_sao_luma,
+        slice_sao_chroma,
+        slice_temporal_mvp_enabled,
+        collocated_from_l0: true,
+        ..SliceHeader::default()
+    };
+
+    if slice_type == 0 || slice_type == 1 {
+        let is_b = slice_type == 0;
+        let mut l0 = pps.num_ref_idx_l0_default_active;
+        let mut l1 = if is_b { pps.num_ref_idx_l1_default_active } else { 0 };
+        if r.read_bit()? == 1 {
+            l0 = (r.read_ue()? + 1).min(u16::MAX as u32) as u16;
+            if is_b {
+                l1 = (r.read_ue()? + 1).min(u16::MAX as u32) as u16;
+            }
+        }
+        if l0 == 0 || l0 > 15 || l1 > 15 {
+            return Err(MediaError::Unsupported(format!(
+                "HEVC 切片参考帧数超出支持上限 15（L0={l0}，L1={l1}）"
+            )));
+        }
+        hdr.num_ref_idx_l0_active = l0;
+        hdr.num_ref_idx_l1_active = l1;
+
+        // 当前图 RPS 里 used_by_curr_pic 的总数决定列表修改用几位下标
+        let nb_total = hdr.short_term_rps.entries.iter().filter(|(_, used)| *used).count()
+            + hdr.long_term_rps.iter().filter(|r| r.used).count();
+        if nb_total == 0 {
+            return Err(bs("P/B 切片的参考帧集里没有任何被当前图使用的参考帧"));
+        }
+        if nb_total > 15 {
+            return Err(MediaError::Unsupported(format!(
+                "HEVC 当前图参考帧数 {nb_total} 超出支持上限 15"
+            )));
+        }
+        if pps.lists_modification_present && nb_total > 1 {
+            let bits = ceil_log2(nb_total) as u8;
+            hdr.rpl_modification_flag[0] = r.read_bit()? == 1;
+            if hdr.rpl_modification_flag[0] {
+                for i in 0..l0 as usize {
+                    let idx = if bits > 0 { r.read_bits(bits)? as u8 } else { 0 };
+                    if idx as usize >= nb_total {
+                        return Err(bs(format!("列表 0 的参考帧下标越界（{idx} / {nb_total}）")));
+                    }
+                    hdr.list_entry_lx[0][i] = idx;
+                }
+            }
+            if is_b {
+                hdr.rpl_modification_flag[1] = r.read_bit()? == 1;
+                if hdr.rpl_modification_flag[1] {
+                    for i in 0..l1 as usize {
+                        let idx = if bits > 0 { r.read_bits(bits)? as u8 } else { 0 };
+                        if idx as usize >= nb_total {
+                            return Err(bs(format!(
+                                "列表 1 的参考帧下标越界（{idx} / {nb_total}）"
+                            )));
+                        }
+                        hdr.list_entry_lx[1][i] = idx;
+                    }
+                }
+            }
+        }
+        if is_b {
+            hdr.mvd_l1_zero = r.read_bit()? == 1;
+        }
+        if pps.cabac_init_present {
+            hdr.cabac_init_flag = r.read_bit()? == 1;
+        }
+        if hdr.slice_temporal_mvp_enabled {
+            if is_b {
+                hdr.collocated_from_l0 = r.read_bit()? == 1;
+            }
+            let collocated_count = if hdr.collocated_from_l0 { l0 } else { l1 };
+            if collocated_count > 1 {
+                let idx = r.read_ue()?;
+                if idx >= collocated_count as u32 {
+                    return Err(bs(format!(
+                        "collocated_ref_idx 越界（{idx} / {collocated_count}）"
+                    )));
+                }
+                hdr.collocated_ref_idx = idx as u8;
+            }
+        }
+        if (slice_type == 1 && pps.weighted_pred) || (is_b && pps.weighted_bipred) {
+            parse_pred_weight_table(&mut r, sps, &mut hdr)?;
+        }
+        let five_minus = r.read_ue()?;
+        if five_minus > 4 {
+            return Err(bs(format!("five_minus_max_num_merge_cand 越界（{five_minus}）")));
+        }
+        hdr.five_minus_max_num_merge_cand = five_minus as u8;
+    }
+
+    let qp_delta = r.read_se()?;
+    if !(-128..=127).contains(&qp_delta) {
+        return Err(bs(format!("slice_qp_delta 越界（{qp_delta}）")));
+    }
+    hdr.slice_qp_delta = qp_delta as i8;
+
+    if pps.chroma_qp_offsets_present {
+        let cb = r.read_se()?;
+        let cr = r.read_se()?;
+        if !(-12..=12).contains(&cb) || !(-12..=12).contains(&cr) {
+            return Err(bs(format!("切片色度 QP 偏移越界（cb={cb}, cr={cr}）")));
+        }
+        hdr.slice_cb_qp_offset = cb as i8;
+        hdr.slice_cr_qp_offset = cr as i8;
+    }
+
+    let (disabled, beta, tc) = if pps.deblocking_filter_control_present {
+        let mut override_flag = false;
+        if pps.deblocking_filter_override_enabled {
+            override_flag = r.read_bit()? == 1;
+        }
+        if override_flag {
+            let d = r.read_bit()? == 1;
+            if d {
+                (true, 0i8, 0i8)
+            } else {
+                let b = r.read_se()?;
+                let t = r.read_se()?;
+                if !(-6..=6).contains(&b) || !(-6..=6).contains(&t) {
+                    return Err(bs(format!("切片去块偏移越界（beta={b}, tc={t}）")));
+                }
+                (false, b as i8, t as i8)
+            }
+        } else {
+            (pps.disable_dbf, pps.beta_offset_div2, pps.tc_offset_div2)
+        }
+    } else {
+        (false, 0i8, 0i8)
+    };
+    hdr.slice_deblocking_filter_disabled = disabled;
+    hdr.slice_beta_offset_div2 = beta;
+    hdr.slice_tc_offset_div2 = tc;
+
+    hdr.slice_loop_filter_across_slices_enabled = if pps.seq_loop_filter_across_slices_enabled
+        && (hdr.slice_sao_luma || hdr.slice_sao_chroma || !disabled)
+    {
+        r.read_bit()? == 1
+    } else {
+        pps.seq_loop_filter_across_slices_enabled
+    };
+
+    if pps.tiles_enabled || pps.entropy_coding_sync_enabled {
+        let n = r.read_ue()?;
+        if n > u16::MAX as u32 || n as usize > r.remaining_bits() {
+            return Err(bs(format!("num_entry_point_offsets 非法（{n}）")));
+        }
+        hdr.num_entry_point_offsets = n as u16;
+        if n > 0 {
+            let offset_len = r.read_ue()? + 1;
+            if !(1..=32).contains(&offset_len) {
+                return Err(bs(format!("offset_len_minus1 非法（{offset_len}）")));
+            }
+            for _ in 0..n {
+                let _ = r.read_bits(offset_len as u8)?;
+            }
+        }
+    }
+
+    if pps.slice_header_extension_present {
+        let len = r.read_ue()? as usize;
+        if len.saturating_mul(8) > r.remaining_bits() {
+            return Err(bs(format!("slice_header_extension 长度非法（{len}）")));
+        }
+        r.skip_bits(len * 8)?;
+    }
+
+    // byte_alignment(): 一个 1 位，后面补 0 到字节边界
+    if r.read_bit()? != 1 {
+        return Err(bs("切片头结尾的 byte_alignment 位不是 1"));
+    }
+    let bits = r.position_bits();
+    let aligned = (bits + 7) & !7;
+    hdr.slice_data_byte_offset = (2 + aligned / 8) as u32;
+    Ok(hdr)
 }
 
 /// 把一个长度前缀采样（`[长度][NAL]…`）拆成 NAL 单元（与 H.264 共用实现）。

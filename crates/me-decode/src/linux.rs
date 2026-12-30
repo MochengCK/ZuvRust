@@ -67,6 +67,7 @@ const VA_PROFILE_H264_BASELINE: VAProfile = 5;
 const VA_PROFILE_H264_MAIN: VAProfile = 6;
 const VA_PROFILE_H264_HIGH: VAProfile = 7;
 const VA_PROFILE_H264_CONSTRAINED_BASELINE: VAProfile = 13;
+const VA_PROFILE_HEVC_MAIN: VAProfile = 17;
 const VA_ENTRYPOINT_VLD: VAEntrypoint = 1;
 
 const VA_RT_FORMAT_YUV420: u32 = 0x0000_0001;
@@ -498,63 +499,78 @@ fn open_display(libs: &'static VaLibs) -> Result<(std::fs::File, VADisplay)> {
     )))
 }
 
-/// 探测（进程内缓存：探测要开设备，不能每次问都来一遍）。
-/// 返回驱动名 —— `None` 就是"这台机器没有可用的 VA-API 硬解"。
+/// 探测某个编码的 VA-API VLD 入口（进程内缓存：探测要开设备，不能每次问都来一遍）。
+/// 返回驱动名 —— `None` 就是"这台机器没有对应编码的可用 VA-API 硬解"。
+fn probe_profiles(label: &str, profiles: &[VAProfile]) -> Option<String> {
+    let libs = libs()?;
+    let (file, display) = open_display(libs).ok()?;
+    let vendor = unsafe {
+        let p = (libs.va.query_vendor_string)(display);
+        if p.is_null() {
+            String::from("未知驱动")
+        } else {
+            CStr::from_ptr(p).to_string_lossy().trim().to_string()
+        }
+    };
+    // 候选 profile 里**任意一个**能列出 VLD 入口，就说明能硬解这个编码
+    let mut available = false;
+    for &profile in profiles {
+        let mut entrypoints: [VAEntrypoint; 8] = [0; 8];
+        let mut count: c_int = 0;
+        let status = unsafe {
+            (libs.va.query_config_entrypoints)(
+                display,
+                profile,
+                entrypoints.as_mut_ptr(),
+                &mut count,
+            )
+        };
+        if status == VA_STATUS_SUCCESS
+            && count > 0
+            && entrypoints[..(count.min(8) as usize)].contains(&VA_ENTRYPOINT_VLD)
+        {
+            available = true;
+            break;
+        }
+    }
+    unsafe { (libs.va.terminate)(display) };
+    drop(file);
+    if !available {
+        tracing::info!("VA-API 起来了（{vendor}）但没有 {label} VLD 入口");
+        return None;
+    }
+    tracing::info!("VA-API 可用（{label}）：{vendor}");
+    Some(vendor)
+}
+
 fn probe() -> Option<&'static str> {
     static PROBE: OnceLock<Option<String>> = OnceLock::new();
     PROBE
         .get_or_init(|| {
-            let libs = libs()?;
-            let (file, display) = open_display(libs).ok()?;
-            let vendor = unsafe {
-                let p = (libs.va.query_vendor_string)(display);
-                if p.is_null() {
-                    String::from("未知驱动")
-                } else {
-                    CStr::from_ptr(p).to_string_lossy().trim().to_string()
-                }
-            };
-            // 三个 profile 里**任意一个**能列出 VLD 入口，就说明能硬解 H.264
-            let mut available = false;
-            for profile in [
-                VA_PROFILE_H264_CONSTRAINED_BASELINE,
-                VA_PROFILE_H264_MAIN,
-                VA_PROFILE_H264_HIGH,
-            ] {
-                let mut entrypoints: [VAEntrypoint; 8] = [0; 8];
-                let mut count: c_int = 0;
-                let status = unsafe {
-                    (libs.va.query_config_entrypoints)(
-                        display,
-                        profile,
-                        entrypoints.as_mut_ptr(),
-                        &mut count,
-                    )
-                };
-                if status == VA_STATUS_SUCCESS
-                    && count > 0
-                    && entrypoints[..(count.min(8) as usize)].contains(&VA_ENTRYPOINT_VLD)
-                {
-                    available = true;
-                    break;
-                }
-            }
-            unsafe { (libs.va.terminate)(display) };
-            drop(file);
-            if !available {
-                tracing::info!("VA-API 起来了（{vendor}）但没有 H.264 VLD 入口");
-                return None;
-            }
-            tracing::info!("VA-API 可用：{vendor}");
-            Some(vendor)
+            probe_profiles(
+                "H.264",
+                &[
+                    VA_PROFILE_H264_CONSTRAINED_BASELINE,
+                    VA_PROFILE_H264_MAIN,
+                    VA_PROFILE_H264_HIGH,
+                ],
+            )
         })
         .as_deref()
 }
 
-/// 这台机器上有没有 VA-API 硬解（这个后端只接了 H.264）。
+fn probe_hevc() -> Option<&'static str> {
+    static PROBE: OnceLock<Option<String>> = OnceLock::new();
+    PROBE
+        .get_or_init(|| probe_profiles("HEVC", &[VA_PROFILE_HEVC_MAIN]))
+        .as_deref()
+}
+
+/// 这台机器上有没有 VA-API 硬解（H.264 与 HEVC Main）。
 pub fn hardware_decode_available(codec: &CodecId) -> bool {
     match codec {
         CodecId::H264 => probe().is_some(),
+        CodecId::H265 => probe_hevc().is_some(),
         _ => false,
     }
 }
@@ -1395,9 +1411,11 @@ impl VaDecoder {
         let h = self.display_height as usize;
         let mut out = vec![0u8; VideoFrame::expected_len(self.display_width, self.display_height)];
         // 裁剪偏移：单位是 CropUnit（4:2:0 时亮度的 1 个单位 = 2 个样本，色度 = 1 个样本）
+        // NV12 色度是 CbCr 交织：水平裁 1 个色度样本要跳过 2 字节，所以色度 x 偏移
+        // 与亮度一样是 units * 2。
         let y_x = (self.crop_left_units * 2) as usize;
         let y_y = (self.crop_top_units * 2) as usize;
-        let c_x = self.crop_left_units as usize;
+        let c_x = (self.crop_left_units * 2) as usize;
         let c_y = self.crop_top_units as usize;
         let y_len = w * h;
         unsafe {
@@ -1597,6 +1615,8 @@ impl Drop for VaDecoder {
     }
 }
 
+pub(crate) mod hevc;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1607,14 +1627,16 @@ mod tests {
     #[test]
     fn probe_is_safe_without_a_gpu() {
         let available = hardware_decode_available(&CodecId::H264);
+        let hevc = hardware_decode_available(&CodecId::H265);
         println!(
-            "VA-API 探测：h264={available} driver={:?}",
-            probe()
+            "VA-API 探测：h264={available} driver={:?} hevc={hevc} driver={:?}",
+            probe(),
+            probe_hevc()
         );
-        // 这个后端只接 H.264
+        // 这个后端只接 H.264 与 HEVC Main
         assert!(!hardware_decode_available(&CodecId::Av1));
         assert!(!hardware_decode_available(&CodecId::Vp9));
-        assert!(!hardware_decode_available(&CodecId::H265));
+        assert_eq!(hevc, probe_hevc().is_some());
     }
 
     /// 探测不到时，开解码器要给一句**能读懂的话**（而不是崩在空指针上）。
