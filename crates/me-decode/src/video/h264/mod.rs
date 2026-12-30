@@ -33,7 +33,7 @@
 //! | 重建接线 | 取参考样本（宏块级 + **块级**可用性）→ 预测 → 加残差 → 写回 | [`reconstruct`] ✅ 能出帧（`ME_DECODE=software` 已跑通）|
 //! | 去块滤波 | §8.7 遍历顺序、阈值（表 8-16/8-17）、`bS < 4` 与 `bS == 4` 两套滤波器、亮度与色度、逐位置帧间 `bS` | [`deblock`] ✅ |
 //! | 帧间预测（**P 切片**）| §8.4.1 运动矢量预测（按 ref 匹配数分支）、§8.4.2 六抽头 + 双线性亚像素插值、加权预测 | [`inter`] ✅ 单参考列表 |
-//! | 参考帧管理 | 滑动窗口标记、POC（type 0 / 2）、按 POC 输出重排 | [`H264Decoder::decode_picture`] ✅ |
+//! | 参考帧管理 | 滑动窗口 / MMCO 自适应参考帧标记、frame_num 跳号推断、POC（type 0 / 2）、按 POC 输出重排 | [`H264Decoder::decode_picture`] ✅ |
 //! | 帧间预测（B 切片）| 双向预测、空间 direct（L0/L1 推导）、显式/隐式双向加权 | [`inter`] / [`reconstruct`] ✅ |
 //! | §8.7 去块的帧间 bS | `bS = 2/1` 两档（非零系数、运动矢量/参考索引差异）| [`deblock`] ✅（逐 4×4 位置；色度按对应亮度边）|
 //!
@@ -233,6 +233,12 @@ pub struct H264Decoder {
     refs: Vec<RefFrame>,
     /// 参考帧上限（`max_num_ref_frames`）。
     max_refs: usize,
+    /// 长期参考帧索引上限（`MaxLongTermFrameIdx`）；`None` 表示 -1（没有长期参考帧）。
+    max_long_term_frame_idx: Option<u32>,
+    /// 上一张参考图的 `frame_num`（§8.2.5.3 frame_num 跳号推断用）。
+    prev_ref_frame_num: Option<u32>,
+    /// §8.2.5.3 推断出的不存在的短期参考帧占用的 DPB 槽位数
+    gap_placeholders: usize,
     /// POC 推导需要的"上一张参考图的 lsb/msb"（§8.2.1.1）。
     poc: PocState,
 }
@@ -242,6 +248,8 @@ struct RefFrame {
     frame: FrameBuf,
     frame_num: u32,
     poc: i32,
+    /// `Some(idx)` = 长期参考帧（LongTermFrameIdx）；`None` = 短期参考帧
+    long_term_frame_idx: Option<u32>,
     /// 该帧解码后的 4×4 运动信息（B 切片 direct 读同位帧用，存放的是去块前语法值）
     motion: mb::MotionSnapshot,
 }
@@ -286,6 +294,9 @@ impl H264Decoder {
             pictures: 0,
             refs: Vec::new(),
             max_refs,
+            max_long_term_frame_idx: None,
+            prev_ref_frame_num: None,
+            gap_placeholders: 0,
             poc: PocState::default(),
         })
     }
@@ -513,6 +524,9 @@ impl H264Decoder {
                 );
             }
         }
+        // §8.2.5.3：frame_num 跳号时，缺失的帧按「不存在的短期参考帧」处理，
+        // 会按滑动窗口顶掉 DPB 里最老的短期参考帧（不产生输出画面）。
+        self.handle_frame_num_gaps(&first, sps);
         let poc = self.compute_poc(&first, sps);
         // 参考帧列表要在解码切片数据之前建好：B 切片的 direct 模式读同位帧运动信息，
         // 解码宏块层也要用到（L1 默认排序依赖当前 POC）。
@@ -618,10 +632,22 @@ impl H264Decoder {
         // §8.7：去块滤波在整张图重建完成之后做（所以帧内预测读的是去块前样本）
         deblock::deblock_picture(&mut frame, &mut info, &slices[0].pps, &first)?;
 
-        // 参考帧管理：滑动窗口（没有 MMCO 的那一档，参数集层已经拒掉了 MMCO）
+        // 参考帧管理（§8.2.5）：IDR 清空 DPB；非 IDR 按 adaptive_ref_pic_marking
+        // 的 MMCO 指令或滑动窗口维护 DPB，然后把当前图登记为参考帧。
         if first.is_reference() {
+            let mut current_long_term_idx = None;
             if first.idr {
                 self.refs.clear();
+                self.max_long_term_frame_idx = None;
+                self.gap_placeholders = 0;
+            } else if first.dec_ref_pic_marking.adaptive {
+                for op in &first.dec_ref_pic_marking.ops {
+                    self.apply_mmco(*op, &first, sps, &mut current_long_term_idx)?;
+                }
+            }
+            if !first.idr && !first.dec_ref_pic_marking.adaptive {
+                // 滑动窗口：DPB 满时把最老的短期参考帧标为不再参考（长期帧保留）
+                self.slide_window_for_new_ref();
             }
             self.refs.insert(
                 0,
@@ -629,12 +655,17 @@ impl H264Decoder {
                     frame: frame.clone(),
                     frame_num: first.frame_num,
                     poc,
+                    long_term_frame_idx: current_long_term_idx,
                     motion,
                 },
             );
-            while self.refs.len() > self.max_refs {
-                self.refs.pop();
+            // 自适应标记由码流负责腾位；这里只做兜底，避免坏流把 DPB 撑爆
+            while self.refs.len() + self.gap_placeholders > self.max_refs {
+                if !self.evict_oldest_short_term() {
+                    break;
+                }
             }
+            self.prev_ref_frame_num = Some(first.frame_num);
         }
 
         // 显示顺序：POC 小的先出。没有 B 帧时 reorder = 0，这里就是"解一张出一张"。
@@ -645,6 +676,161 @@ impl H264Decoder {
         });
         flushed_before_idr.extend(self.take_ready());
         Ok(flushed_before_idr)
+    }
+
+    /// §8.2.5.3：非 IDR 参考图发现 frame_num 跳号时，为每个缺失的 frame_num
+    /// 按滑动窗口腾出一个短期参考帧槽位（缺失帧本身不输出，也不进入参考列表）。
+    fn handle_frame_num_gaps(&mut self, h: &SliceHeader, sps: &Sps) {
+        if h.idr || !h.is_reference() || !sps.gaps_in_frame_num_value_allowed_flag {
+            return;
+        }
+        let max_pic_num = 1u32 << sps.log2_max_frame_num;
+        let mask = max_pic_num - 1;
+        let Some(prev) = self.prev_ref_frame_num else {
+            return;
+        };
+        let expected = (prev + 1) & mask;
+        if h.frame_num == expected {
+            return;
+        }
+        let missing = (h.frame_num.wrapping_sub(expected)) & mask;
+        for _ in 0..missing {
+            self.slide_window_for_new_ref();
+            self.gap_placeholders += 1;
+        }
+    }
+
+    /// 为一张即将插入的参考帧腾位：DPB 满时移除最老的短期参考帧
+    /// （长期参考帧不参与滑动窗口淘汰）。
+    fn slide_window_for_new_ref(&mut self) {
+        while self.refs.len() + self.gap_placeholders >= self.max_refs {
+            if !self.evict_oldest_short_term() {
+                break;
+            }
+        }
+    }
+
+    /// 淘汰最老的短期参考帧；不存在短期参考帧时再淘汰一个不存在的帧占位。
+    fn evict_oldest_short_term(&mut self) -> bool {
+        if let Some(pos) = self
+            .refs
+            .iter()
+            .rposition(|r| r.long_term_frame_idx.is_none())
+        {
+            self.refs.remove(pos);
+            return true;
+        }
+        if self.gap_placeholders > 0 {
+            self.gap_placeholders -= 1;
+            return true;
+        }
+        false
+    }
+
+    /// 按 §8.2.5.1/§8.2.5.2 执行一条 MMCO 指令（8.2.5.2.1~8.2.5.2.6）。
+    fn apply_mmco(
+        &mut self,
+        op: h264::Mmco,
+        h: &SliceHeader,
+        sps: &Sps,
+        current_long_term_idx: &mut Option<u32>,
+    ) -> Result<()> {
+        let max_pic_num = 1u32 << sps.log2_max_frame_num;
+        let mask = max_pic_num - 1;
+        match op {
+            h264::Mmco::MarkShortUnused {
+                difference_of_pic_nums_minus1,
+            } => {
+                let pic_num = h
+                    .frame_num
+                    .wrapping_sub(difference_of_pic_nums_minus1 + 1)
+                    & mask;
+                // 短期参考帧按 frame_num 匹配；被标记未使用的帧立即移出 DPB
+                if let Some(pos) = self
+                    .refs
+                    .iter()
+                    .position(|r| r.long_term_frame_idx.is_none() && r.frame_num == pic_num)
+                {
+                    self.refs.remove(pos);
+                }
+            }
+            h264::Mmco::MarkLongUnused { long_term_pic_num } => {
+                if let Some(pos) = self
+                    .refs
+                    .iter()
+                    .position(|r| r.long_term_frame_idx == Some(long_term_pic_num))
+                {
+                    self.refs.remove(pos);
+                }
+            }
+            h264::Mmco::MarkShortLong {
+                difference_of_pic_nums_minus1,
+                long_term_frame_idx,
+            } => {
+                let pic_num = h
+                    .frame_num
+                    .wrapping_sub(difference_of_pic_nums_minus1 + 1)
+                    & mask;
+                let Some(pos) = self
+                    .refs
+                    .iter()
+                    .position(|r| r.long_term_frame_idx.is_none() && r.frame_num == pic_num)
+                else {
+                    return Err(MediaError::Bitstream(format!(
+                        "MMCO 3 要转长期参考的短期帧（frame_num={pic_num}）不在 DPB 里"
+                    )));
+                };
+                // 同一个 long_term_frame_idx 只能指向一张图：先把旧的同索引帧移走
+                if let Some(old) = self
+                    .refs
+                    .iter()
+                    .position(|r| r.long_term_frame_idx == Some(long_term_frame_idx))
+                {
+                    self.refs.remove(old);
+                }
+                let pos = self
+                    .refs
+                    .iter()
+                    .position(|r| r.long_term_frame_idx.is_none() && r.frame_num == pic_num)
+                    .unwrap();
+                self.refs[pos].long_term_frame_idx = Some(long_term_frame_idx);
+            }
+            h264::Mmco::SetMaxLongTermFrameIdx {
+                max_long_term_frame_idx_plus1,
+            } => {
+                let max = if max_long_term_frame_idx_plus1 == 0 {
+                    None
+                } else {
+                    Some(max_long_term_frame_idx_plus1 - 1)
+                };
+                self.max_long_term_frame_idx = max;
+                if let Some(limit) = max {
+                    self.refs
+                        .retain(|r| r.long_term_frame_idx.map_or(true, |idx| idx <= limit));
+                } else {
+                    self.refs.retain(|r| r.long_term_frame_idx.is_none());
+                }
+            }
+            h264::Mmco::MarkAllUnused => {
+                self.refs.clear();
+                self.gap_placeholders = 0;
+                self.max_long_term_frame_idx = None;
+            }
+            h264::Mmco::MarkCurrentLong {
+                long_term_frame_idx,
+            } => {
+                // 当前图还没入 DPB；先移掉复用了同一索引的旧长期帧
+                if let Some(old) = self
+                    .refs
+                    .iter()
+                    .position(|r| r.long_term_frame_idx == Some(long_term_frame_idx))
+                {
+                    self.refs.remove(old);
+                }
+                *current_long_term_idx = Some(long_term_frame_idx);
+            }
+        }
+        Ok(())
     }
 
     /// §8.2.4.2 参考帧列表初始化 + §7.3.3.1 重排（`ref_pic_list_modification`）。

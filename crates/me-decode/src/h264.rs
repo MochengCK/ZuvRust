@@ -14,10 +14,10 @@
 //!
 //! ## 支持口径（超出即明确报 `Unsupported`）
 //!
-//! **8 位 4:2:0 的逐行帧 + 只做滑动窗口参考帧标记**：这是现实里绝大多数 H.264
-//! 素材的形态，也是三个后端能给出**一致行为**的最小交集。隔行/场、10 位色深、
-//! FMO、MMCO、长期参考、SP/SI 切片一律明确报错 —— "猜着解"出来的错色/错位画面
-//! 比一句清楚的不支持难查得多（这是引擎的硬约定）。
+//! **8 位 4:2:0 的逐行帧 + 滑动窗口 / 自适应参考帧标记（MMCO）**，并支持
+//! `gaps_in_frame_num_value_allowed_flag`（frame_num 跳号时按不存在的短期帧推断）。
+//! 隔行/场、10 位色深、FMO、SP/SI 切片、长期参考帧列表重排仍明确报错 ——
+//! "猜着解"出来的错色/错位画面比一句清楚的不支持难查得多（这是引擎的硬约定）。
 //!
 //! 规范引用都指 **ITU-T H.264（ISO/IEC 14496-10）**：语法见 7.3、推导见 8.2。
 
@@ -461,13 +461,6 @@ impl Sps {
                 "H.264 开了宏块级自适应帧场（MBaff），引擎只支持逐行帧".into(),
             ));
         }
-        if self.gaps_in_frame_num_value_allowed_flag {
-            return Err(MediaError::Unsupported(
-                "H.264 声明允许 frame_num 跳号（gaps_in_frame_num_value_allowed_flag=1），\
-                 这一版不实现\"不存在的帧\"补齐"
-                    .into(),
-            ));
-        }
         Ok(())
     }
 }
@@ -776,13 +769,21 @@ pub enum RefListMod {
     LongTerm { long_term_pic_num: u32 },
 }
 
-/// MMCO 指令（7.3.3.3）—— 引擎不支持，留着是为了遇到时报一句准确的话。
+/// MMCO 指令（7.3.3.3）。`code == 0` 是结束标记，不放进列表。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mmco {
-    /// 记下 `difference_of_pic_nums_minus1`（1/3）
-    MarkUnused { difference_of_pic_nums_minus1: u32 },
-    /// 长期参考帧相关（2/3/4/6）
-    LongTerm { code: u32 },
+    /// 1：把指定的短期参考帧标为「不再用作参考」
+    MarkShortUnused { difference_of_pic_nums_minus1: u32 },
+    /// 2：把指定的长期参考帧标为「不再用作参考」
+    MarkLongUnused { long_term_pic_num: u32 },
+    /// 3：把指定的短期参考帧转为长期参考帧并分配 `long_term_frame_idx`
+    MarkShortLong { difference_of_pic_nums_minus1: u32, long_term_frame_idx: u32 },
+    /// 4：设置 `MaxLongTermFrameIdx`
+    SetMaxLongTermFrameIdx { max_long_term_frame_idx_plus1: u32 },
+    /// 5：清空所有参考帧并清掉长期参考帧索引上限
+    MarkAllUnused,
+    /// 6：把当前图标记为长期参考帧并分配 `long_term_frame_idx`
+    MarkCurrentLong { long_term_frame_idx: u32 },
 }
 
 /// 显式加权预测表（7.3.3.2）。
@@ -889,11 +890,6 @@ impl SliceHeader {
         if self.redundant_pic_cnt != 0 {
             return Err(MediaError::Unsupported(
                 "H.264 用了冗余切片（redundant_pic_cnt > 0），引擎不支持".into(),
-            ));
-        }
-        if !self.dec_ref_pic_marking.ops.is_empty() {
-            return Err(MediaError::Unsupported(
-                "H.264 用了自适应参考帧标记（MMCO），引擎只支持滑动窗口标记".into(),
             ));
         }
         if self.dec_ref_pic_marking.long_term_reference {
@@ -1092,26 +1088,25 @@ fn read_mmco_ops(r: &mut BitReader) -> Result<Vec<Mmco>> {
     let mut out = Vec::new();
     loop {
         let code = r.read_ue()?;
-        if code == 0 {
-            break;
-        }
         match code {
-            1 | 3 => out.push(Mmco::MarkUnused {
+            0 => break,
+            1 => out.push(Mmco::MarkShortUnused {
                 difference_of_pic_nums_minus1: r.read_ue()?,
             }),
-            2 => {
-                let _long_term_pic_num = r.read_ue()?;
-                out.push(Mmco::LongTerm { code });
-            }
-            4 => {
-                let _max_long_term_frame_idx_plus1 = r.read_ue()?;
-                out.push(Mmco::LongTerm { code });
-            }
-            5 => out.push(Mmco::LongTerm { code }),
-            6 => {
-                let _long_term_frame_idx = r.read_ue()?;
-                out.push(Mmco::LongTerm { code });
-            }
+            2 => out.push(Mmco::MarkLongUnused {
+                long_term_pic_num: r.read_ue()?,
+            }),
+            3 => out.push(Mmco::MarkShortLong {
+                difference_of_pic_nums_minus1: r.read_ue()?,
+                long_term_frame_idx: r.read_ue()?,
+            }),
+            4 => out.push(Mmco::SetMaxLongTermFrameIdx {
+                max_long_term_frame_idx_plus1: r.read_ue()?,
+            }),
+            5 => out.push(Mmco::MarkAllUnused),
+            6 => out.push(Mmco::MarkCurrentLong {
+                long_term_frame_idx: r.read_ue()?,
+            }),
             other => {
                 return Err(MediaError::Bitstream(format!(
                     "MMCO 指令 {other} 不在规范里"
@@ -1834,7 +1829,9 @@ mod tests {
         w.bit(false);
         w.f(0b1000_0000, 8);
         let sps = Sps::parse(&w.finish()).unwrap();
-        assert!(format!("{}", sps.check_supported().unwrap_err()).contains("跳号"));
+        assert!(sps.gaps_in_frame_num_value_allowed_flag);
+        // frame_num 跳号现在是软解/硬解都支持的合法构造
+        sps.check_supported().unwrap();
     }
 
     #[test]
@@ -2056,7 +2053,7 @@ mod tests {
     }
 
     #[test]
-    fn slice_header_rejects_mmco() {
+    fn slice_header_parses_mmco_ops() {
         let sps = Sps::default();
         let pps = Pps::default();
         let mut w = Bits::default();
@@ -2067,16 +2064,32 @@ mod tests {
         w.f(1, 4); // frame_num
         w.f(0, 4); // poc lsb
         w.bit(true); // adaptive_ref_pic_marking_mode_flag = 1 → MMCO
-        w.ue(1); // mmco 1
+        w.ue(1); // mmco 1: 短期帧标未用
         w.ue(0); // difference_of_pic_nums_minus1
+        w.ue(3); // mmco 3: 短期转长期
+        w.ue(1); // difference_of_pic_nums_minus1
+        w.ue(2); // long_term_frame_idx
+        w.ue(4); // mmco 4: 设置长期索引上限
+        w.ue(3); // max_long_term_frame_idx_plus1
+        w.ue(6); // mmco 6: 当前图标长期
+        w.ue(1); // long_term_frame_idx
         w.ue(0); // 结束
         w.se(0); // slice_qp_delta
         let nal = w.finish();
         let sh = parse_slice_header(&nal, &sps, &pps).unwrap();
-        assert_eq!(sh.dec_ref_pic_marking.ops.len(), 1);
-        let e = sh.check_supported().unwrap_err();
-        assert!(matches!(e, MediaError::Unsupported(_)));
-        assert!(format!("{e}").contains("MMCO"), "{e}");
+        assert_eq!(
+            sh.dec_ref_pic_marking.ops,
+            vec![
+                Mmco::MarkShortUnused { difference_of_pic_nums_minus1: 0 },
+                Mmco::MarkShortLong {
+                    difference_of_pic_nums_minus1: 1,
+                    long_term_frame_idx: 2,
+                },
+                Mmco::SetMaxLongTermFrameIdx { max_long_term_frame_idx_plus1: 3 },
+                Mmco::MarkCurrentLong { long_term_frame_idx: 1 },
+            ]
+        );
+        sh.check_supported().unwrap();
     }
 
     /// 拿一个最简 I 切片头当底子（POC 测试只关心少数几个字段，其余随意）。
