@@ -915,22 +915,12 @@ mod tests {
 
     #[test]
     fn h264_session_opens_with_real_parameter_sets() {
-        // 一组真实的 SPS/PPS（640×360，来自 CLI 契约测试里用的那组）。
-        // 这条测试的价值：`VtDecoder` 把 H.264 与 AV1 的会话/回调机制合并之后，
-        // **桌面端播放的主路径（H.264 硬解）必须仍然建得起会话** —— 建格式描述与
-        // 建会话都不需要真码流，所以这里不喂帧也能验。
-        let sps: [u8; 27] = [
-            0x67, 0x42, 0x00, 0x1E, 0x95, 0xA8, 0x28, 0x0F, 0x00, 0x44, 0xFC, 0xB8, 0x08, 0x80,
-            0x00, 0x03, 0x00, 0x08, 0x00, 0x00, 0x03, 0x01, 0xE0, 0x78, 0xB1, 0x6C, 0x90,
-        ];
-        let pps: [u8; 4] = [0x68, 0xCE, 0x3C, 0x80];
-        let mut avcc = vec![1u8, 0x42, 0x00, 0x1E, 0xFF, 0xE1];
-        avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
-        avcc.extend_from_slice(&sps);
-        avcc.push(0x01);
-        avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
-        avcc.extend_from_slice(&pps);
-
+        // 三个硬解后端共用的合法逐行帧参数集（640×368 编码尺寸，8 位 4:2:0）。
+        // 必须能过 `h264::Config::parse` 的全部口径检查，否则测的就不是 VT 建会话，
+        // 而是夹具本身被共识层拒掉。这条测试的价值：`VtDecoder` 把 H.264 与 AV1 的
+        // 会话/回调机制合并之后，**桌面端播放的主路径（H.264 硬解）必须仍然建得起
+        // 会话** —— 建格式描述与建会话都不需要真码流，所以这里不喂帧也能验。
+        let avcc = crate::h264::tests_support::mini_avcc();
         let dec = VtDecoder::open_h264(&avcc).expect("H.264 会话应当能建起来（这台机器有硬解）");
         assert_eq!(dec.backend(), "videotoolbox");
         assert_eq!(dec.config, avcc, "配置要留在手里（诊断/重建会话要用）");
