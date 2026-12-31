@@ -252,6 +252,36 @@ impl Default for Sps {
     }
 }
 
+/// 表 A-1 的 `MaxDpbMbs`（某个 level 允许的 DPB 宏块数）。
+///
+/// level 1b 是 `level_idc = 11` 且带 `constraint_set3_flag`（约束标志字节的 bit4），
+/// 也有封装直接写 9。未知 level 按 6.2 档的上限算 —— 取大不取小，只会多留几帧
+/// 缓冲，不会把合法的重排窗口算少。
+fn max_dpb_mbs(level_idc: u8, constraint_flags: u8) -> u32 {
+    match level_idc {
+        9 => 396,                                      // 1b
+        10 => 396,                                     // 1
+        11 if (constraint_flags & 0x10) != 0 => 396,   // 1b
+        11 => 900,                                     // 1.1
+        12 => 2376,                                    // 1.2
+        13 => 2376,                                    // 1.3
+        20 => 2376,                                    // 2
+        21 => 4752,                                    // 2.1
+        22 => 8100,                                    // 2.2
+        30 => 8100,                                    // 3
+        31 => 18000,                                   // 3.1
+        32 => 20480,                                   // 3.2
+        40 => 32768,                                   // 4
+        41 => 32768,                                   // 4.1
+        42 => 34816,                                   // 4.2
+        50 => 110400,                                  // 5
+        51 => 184320,                                  // 5.1
+        52 => 184320,                                  // 5.2
+        60 | 61 | 62 => 696320,                        // 6 / 6.1 / 6.2
+        _ => 696320,
+    }
+}
+
 impl Sps {
     /// 解析一个 SPS（入参是**完整 NAL**，含头字节）。
     pub fn parse(nal: &[u8]) -> Result<Sps> {
@@ -402,13 +432,14 @@ impl Sps {
     /// 规范隐含的 `MaxDpbFrames`（VUI 没写时的代替值）：
     /// `min(MaxDpbMbs / (PicWidthInMbs * FrameHeightInMbs), 16)`。
     ///
-    /// `MaxDpbMbs` 随 level 变，这里取 5.1 档的 16×1024（最大档）：
-    /// 取大不取小 —— 它只影响"我们愿意缓冲多少帧"，取大了顶多多占几帧内存，
-    /// 取小了会把合法的输出顺序缓冲算少，画面顺序就错了。
+    /// `MaxDpbMbs` 必须按 `level_idc` 查表 A-1：以前写死 16×1024，4K（32400 个宏块）
+    /// 一除就得 0，重排窗口跟着变 0 —— 带 B 帧的 4K 片源会按**解码顺序**吐帧。
     pub fn implied_max_dpb_frames(&self) -> u32 {
-        const MAX_DPB_MBS: u32 = 16 * 1024;
-        let mbs = (self.pic_width_in_mbs * self.pic_height_in_map_units).max(1);
-        (MAX_DPB_MBS / mbs).min(16)
+        let frame_mbs = (self.pic_width_in_mbs
+            * self.pic_height_in_map_units
+            * (2 - self.frame_mbs_only_flag as u32))
+            .max(1);
+        (max_dpb_mbs(self.level_idc, self.constraint_flags) / frame_mbs).min(16)
     }
 
     /// 输出顺序缓冲的深度：重排窗口多大，解码器就得压住多少帧才能按显示顺序吐出。
@@ -1184,19 +1215,25 @@ impl PocState {
             0 => {
                 let max_lsb = 1i32 << sps.log2_max_pic_order_cnt_lsb;
                 let lsb = sh.pic_order_cnt_lsb as i32;
+                // 8.2.1.1：`PicOrderCntMsb` 是拿 `prevPicOrderCntMsb` 算出来的**本次**值。
+                // 跨 lsb 回绕时（比如 254 → 0）只有参考图才把新 msb 写回状态；
+                // 非参考帧（层级 B 里的常见形态）看完就扔，不能顺手改掉 prev_msb ——
+                // 改了会让下一帧（参考图）把回绕后的 msb 当成 0，POC 直接掉回原始 lsb，
+                // 重排窗口按错的 POC 吐帧，画面就倒跳。
+                let mut msb = self.prev_poc_msb;
                 if !sh.idr {
                     let prev_lsb = self.prev_poc_lsb as i32;
                     if lsb < prev_lsb && prev_lsb - lsb >= max_lsb / 2 {
-                        self.prev_poc_msb += max_lsb;
+                        msb += max_lsb;
                     } else if lsb > prev_lsb && lsb - prev_lsb > max_lsb / 2 {
-                        self.prev_poc_msb -= max_lsb;
+                        msb -= max_lsb;
                     }
                 }
-                let top = self.prev_poc_msb + lsb;
+                let top = msb + lsb;
                 let bottom = top + sh.delta_pic_order_cnt_bottom;
                 if sh.is_reference() {
                     self.prev_poc_lsb = sh.pic_order_cnt_lsb;
-                    self.prev_poc_msb = top - lsb;
+                    self.prev_poc_msb = msb;
                 }
                 Ok(top.min(bottom))
             }
@@ -2155,8 +2192,44 @@ mod tests {
         w.f(0x67, 8);
         build_sps(&mut w, 66, 40, 23);
         let sps = Sps::parse(&w.finish()).unwrap();
-        // 640×368：MaxDpbMbs(5.1 档) / (40*23) = 16384/920 = 17 → 上限 16
-        assert_eq!(sps.max_num_reorder_frames(), 16);
+        // 640×368、level 3.0：MaxDpbMbs(3.0)=8100，8100 / (40*23=920) = 8
+        assert_eq!(sps.level_idc, 30);
+        assert_eq!(sps.max_num_reorder_frames(), 8);
+        sps.check_supported().unwrap();
+    }
+
+    #[test]
+    fn sps_4k_without_vui_restriction_gets_level_dpb_frames() {
+        // 真实踩到的坑：3840×2160@L5.1 的 SPS 里 bitstream_restriction_flag=0，
+        // MaxDpbMbs(5.1)=184320 / 32400 = 5；以前写死 16384，一除得 0 → 重排窗口 0。
+        let mut w = Bits::default();
+        w.f(0x67, 8);
+        w.f(100, 8); // High
+        w.f(0, 8);
+        w.f(51, 8); // level 5.1
+        w.ue(0); // sps id
+        w.ue(1); // chroma_format_idc
+        w.ue(0); // bit_depth_luma_minus8
+        w.ue(0); // bit_depth_chroma_minus8
+        w.bit(false); // qpprime_y_zero_transform_bypass_flag
+        w.bit(false); // seq_scaling_matrix_present_flag
+        w.ue(0); // log2_max_frame_num_minus4
+        w.ue(0); // pic_order_cnt_type
+        w.ue(0); // log2_max_pic_order_cnt_lsb_minus4
+        w.ue(4); // max_num_ref_frames
+        w.bit(false); // gaps
+        w.ue(239); // width 240 mbs → 3840
+        w.ue(134); // height 135 mbs → 2160
+        w.bit(true); // frame_mbs_only
+        w.bit(true); // direct_8x8
+        w.bit(false); // cropping
+        w.bit(false); // vui
+        w.f(0b1000_0000, 8);
+        let sps = Sps::parse(&w.finish()).unwrap();
+        assert_eq!(sps.width(), 3840);
+        assert_eq!(sps.height(), 2160);
+        assert_eq!(sps.implied_max_dpb_frames(), 5);
+        assert_eq!(sps.max_num_reorder_frames(), 5);
         sps.check_supported().unwrap();
     }
 
@@ -2523,6 +2596,45 @@ mod tests {
         assert_eq!(st.compute(&sps, &mk(false, 3, false)).unwrap(), 3);
         // 非参考帧不动 prev_*（prev 是"上一个参考图"的量），所以这里 POC = 5 而不是负数
         assert_eq!(st.compute(&sps, &mk(false, 5, true)).unwrap(), 5);
+    }
+
+    #[test]
+    fn poc_type0_wrap_with_non_reference_frame_keeps_msb() {
+        // 实测 4K 样片的形态（log2_max_pic_order_cnt_lsb = 8）：lsb 从 248 过 254 回绕到 0，
+        // 中间夹着非参考帧。非参考帧算出 msb 只用于自己，不能写回状态。
+        let sps = Sps {
+            log2_max_frame_num: 8,
+            log2_max_pic_order_cnt_lsb: 8,
+            ..Sps::default()
+        };
+        let mk = |idr: bool, lsb: u32, reference: bool| SliceHeader {
+            idr,
+            nal_ref_idc: if reference { 1 } else { 0 },
+            pic_order_cnt_lsb: lsb,
+            ..base_slice()
+        };
+        let mut st = PocState::new();
+        assert_eq!(st.compute(&sps, &mk(true, 0, true)).unwrap(), 0);
+        // 先顺着走一段，把 prev 推到回绕前（lsb 248/252 一带）
+        assert_eq!(st.compute(&sps, &mk(false, 124, true)).unwrap(), 124);
+        assert_eq!(st.compute(&sps, &mk(false, 128, true)).unwrap(), 128);
+        assert_eq!(st.compute(&sps, &mk(false, 244, true)).unwrap(), 244);
+        assert_eq!(st.compute(&sps, &mk(false, 248, true)).unwrap(), 248);
+        assert_eq!(st.compute(&sps, &mk(false, 252, true)).unwrap(), 252);
+        assert_eq!(st.compute(&sps, &mk(false, 248, true)).unwrap(), 248);
+        assert_eq!(st.compute(&sps, &mk(false, 246, false)).unwrap(), 246);
+        assert_eq!(st.compute(&sps, &mk(false, 250, false)).unwrap(), 250);
+        // 参考图 lsb 4：跨过 255，msb 加 256 → 260
+        assert_eq!(st.compute(&sps, &mk(false, 4, true)).unwrap(), 260);
+        assert_eq!(st.compute(&sps, &mk(false, 0, true)).unwrap(), 256);
+        // 非参考帧 lsb 254：POC = 254（msb 临时减 256），但 prev 仍是 msb=256/lsb=0
+        assert_eq!(st.compute(&sps, &mk(false, 254, false)).unwrap(), 254);
+        assert_eq!(st.compute(&sps, &mk(false, 2, false)).unwrap(), 258);
+        assert_eq!(st.compute(&sps, &mk(false, 12, true)).unwrap(), 268);
+        assert_eq!(st.compute(&sps, &mk(false, 8, true)).unwrap(), 264);
+        assert_eq!(st.compute(&sps, &mk(false, 6, false)).unwrap(), 262);
+        assert_eq!(st.compute(&sps, &mk(false, 10, false)).unwrap(), 266);
+        assert_eq!(st.compute(&sps, &mk(false, 20, true)).unwrap(), 276);
     }
 
     #[test]

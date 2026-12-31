@@ -1116,6 +1116,10 @@ impl D3d11VaDecoder {
         }
         if first.idr {
             self.flush_pending(out)?;
+            // 新 CVS：POC 从 0 重新数，显示顺序回退的判定基准也跟着清零
+            // （不重置的话，每个 IDR 之后的帧都会被当成"POC 回退"）。 HEVC 那两条路
+            // 在 IDR 处就是这么做的。
+            self.max_emitted_poc = i32::MIN;
             let old_refs: Vec<RefPic> = self.dpb.refs().to_vec();
             self.dpb.clear();
             for r in old_refs {

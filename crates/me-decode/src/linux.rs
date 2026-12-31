@@ -872,6 +872,8 @@ impl VaDecoder {
         // 注意必须先 flush 再释放：旧参考帧可能还在待显示队列里，提前释放会被覆盖。
         if first.idr {
             self.flush_pending(out)?;
+            // 新 CVS：POC 从 0 重新数，显示顺序回退的判定基准也跟着清零。
+            self.max_emitted_poc = i32::MIN;
             let old_refs: Vec<RefPic> = self.dpb.refs().to_vec();
             self.dpb.clear();
             for r in old_refs {
