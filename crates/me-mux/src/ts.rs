@@ -166,6 +166,16 @@ impl TsMuxer {
         let base_us = *self.base_us.get_or_insert(tb.ticks_to_us(p.dts));
         let pts = Timebase::MPEG_TS.us_to_ticks(tb.ticks_to_us(p.pts) - base_us);
         let dts = Timebase::MPEG_TS.us_to_ticks(tb.ticks_to_us(p.dts) - base_us);
+        // MPEG-TS 的 PTS/DTS 是 33 位无符号（模 2^33）刻度，没有负值表示。
+        // 首包建立基准后，后续包若落到基准之前，旧实现 `max(0)` / 掩码回绕
+        // 会把它静默夹成 0（多帧撞在同一时刻）或跳到 26 小时之后；直接报错，
+        // 让调用方先把时间轴归零/交织好。
+        if dts < 0 || pts < 0 {
+            return Err(MediaError::Container(format!(
+                "轨道 {} 的时间戳早于封装基准（pts={} dts={} tick@90k）：TS 无法无损表示负时间戳",
+                p.track_id, pts, dts
+            )));
+        }
         let idx = self
             .tracks
             .iter()
@@ -173,11 +183,7 @@ impl TsMuxer {
             .ok_or_else(|| MediaError::Container(format!("轨道 {} 不在 PMT 里", p.track_id)))?;
 
         // PCR：挂在视频轨上（没有视频就挂第一条音频轨）
-        let pcr_owner = self
-            .tracks
-            .iter()
-            .position(|t| matches!(t.track.kind, MediaKind::Video))
-            .unwrap_or(0);
+        let pcr_owner = pcr_owner_index(&self.tracks);
         if idx == pcr_owner {
             let need = match self.tracks[idx].last_pcr {
                 Some(last) => (dts - last).abs() >= PCR_INTERVAL_TICKS,
@@ -262,6 +268,11 @@ impl TsMuxer {
 
     /// 写 PAT + PMT。
     fn write_sections(&mut self) -> Result<()> {
+        if self.tracks.is_empty() {
+            return Err(MediaError::Container(
+                "TS 还没有声明轨道，写不出 PAT/PMT".into(),
+            ));
+        }
         let pat = build_pat(PMT_PID);
         emit_payload(&mut self.sink, PAT_PID, &mut self.cc_pat, &pat)?;
 
@@ -281,15 +292,14 @@ impl TsMuxer {
     /// 用一个独立的包（`afc = 2`，没有载荷）而不是塞进视频包：
     /// 简单、不会打乱 PES 的字节流，且规范允许。
     fn write_pcr(&mut self, dts_90k: i64) -> Result<()> {
+        let pid = self
+            .tracks
+            .get(pcr_owner_index(&self.tracks))
+            .map(|t| t.pid)
+            .ok_or_else(|| MediaError::Container("TS 没有轨道，无法写 PCR".into()))?;
         let pcr_27m = (dts_90k.max(0) as i128 * 300) as u64;
         let mut p = [0xFFu8; TS_PACKET_LEN];
         p[0] = SYNC;
-        let pid = self
-            .tracks
-            .iter()
-            .find(|t| matches!(t.track.kind, MediaKind::Video))
-            .map(|t| t.pid)
-            .unwrap_or(FIRST_ES_PID);
         p[1] = ((pid >> 8) as u8) & 0x1F;
         p[2] = (pid & 0xFF) as u8;
         p[3] = 0x20; // afc = 2（只有 adaptation field），cc = 0
@@ -323,10 +333,11 @@ fn build_pat(pmt_pid: u16) -> Vec<u8> {
     section_payload(0x00, &section)
 }
 
-/// 给 section 补上长度与 CRC 占位，前面加上 `pointer_field`。
+/// 给 section 补上长度与 **MPEG-2 CRC32**，前面加上 `pointer_field`。
 ///
-/// 长度字段必须算对：解析器是按它来切 section 的，算错就会读到别的包里，
-/// 表现为"PAT/PMT 偶尔解析失败"。CRC32 我们不解也不校验，但字段必须留着。
+/// 长度字段必须算对：解析器是按它来切 section 的，算错就会读到别的包里。
+/// CRC 也必须真的算出来：ffmpeg / VLC 等标准播放器会校验 PAT/PMT 的 CRC，
+/// 填 0 会被整张表丢弃（表现为"能生成但播放器认不出任何轨道"）。
 fn section_payload(table_id: u8, section: &[u8]) -> Vec<u8> {
     let mut s = Vec::with_capacity(section.len() + 8);
     s.push(table_id);
@@ -335,9 +346,37 @@ fn section_payload(table_id: u8, section: &[u8]) -> Vec<u8> {
     s.push((sec_len & 0xFF) as u8);
     s.extend_from_slice(section);
     s.extend_from_slice(&[0, 0, 0, 0]); // CRC32 占位
+    let crc = mpeg2_crc32(&s[..s.len() - 4]);
+    let n = s.len();
+    s[n - 4..].copy_from_slice(&crc.to_be_bytes());
     let mut out = vec![0x00u8]; // pointer_field
     out.extend_from_slice(&s);
     out
+}
+
+/// MPEG-2 传送流 PSI 节用的 CRC-32：多项式 `0x04C11DB7`，不反射，
+/// 初值 `0xFFFFFFFF`，结果不再取反。
+fn mpeg2_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= (b as u32) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ 0x04C1_1DB7
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// PCR 挂在第一条视频轨上；没有视频轨就挂第一条轨。
+fn pcr_owner_index(tracks: &[EsTrack]) -> usize {
+    tracks
+        .iter()
+        .position(|t| matches!(t.track.kind, MediaKind::Video))
+        .unwrap_or(0)
 }
 
 /// PMT：节目里有哪几条基本流、分别是什么编码、语言是什么。
@@ -348,8 +387,9 @@ fn build_pmt(tracks: &[EsTrack]) -> Vec<u8> {
     let mut section = Vec::new();
     section.extend_from_slice(&PROGRAM_NUMBER.to_be_bytes());
     section.extend_from_slice(&[0xC1, 0x00, 0x00]);
-    section.push(0xE0 | ((tracks[0].pid >> 8) as u8 & 0x1F)); // PCR_PID（挂第一条轨）
-    section.push((tracks[0].pid & 0xFF) as u8);
+    let pcr_pid = tracks[pcr_owner_index(tracks)].pid;
+    section.push(0xE0 | ((pcr_pid >> 8) as u8 & 0x1F)); // PCR_PID（与 write_pcr 同一条轨）
+    section.push((pcr_pid & 0xFF) as u8);
     section.extend_from_slice(&[0xF0, 0x00]); // program_info_length = 0
     for t in tracks {
         section.push(t.track.codec.ts_stream_type());
@@ -663,6 +703,83 @@ mod tests {
         let mut d = me_container::TsDemuxer::new(src, "mem").unwrap();
         let p = d.next_packet().unwrap().unwrap();
         assert_eq!(p.data, frame, "已经是 ADTS 的输入必须原样搬运，不能套两层头");
+    }
+
+    #[test]
+    fn psi_sections_have_valid_mpeg2_crc32() {
+        assert_eq!(mpeg2_crc32(b"123456789"), 0x0376_E6E7, "MPEG-2 CRC32 检查值");
+        let data = mux_both();
+        let mut checked = 0;
+        for chunk in data.chunks(TS_PACKET_LEN) {
+            let pid = (((chunk[1] & 0x1F) as u16) << 8) | chunk[2] as u16;
+            if pid != PAT_PID && pid != PMT_PID {
+                continue;
+            }
+            let afc = (chunk[3] >> 4) & 3;
+            let payload_start = if afc == 3 {
+                4 + 1 + chunk[4] as usize
+            } else {
+                4
+            };
+            let ptr = chunk[payload_start] as usize;
+            let sec = &chunk[payload_start + 1 + ptr..];
+            let sec_len = (((sec[1] & 0x0F) as usize) << 8) | sec[2] as usize;
+            let total = 3 + sec_len;
+            assert_eq!(mpeg2_crc32(&sec[..total]), 0, "pid 0x{pid:X} 的 PSI CRC 不对");
+            checked += 1;
+        }
+        assert!(checked >= 2, "至少检查了 PAT 与 PMT");
+    }
+
+    #[test]
+    fn pcr_pid_in_pmt_points_at_the_pid_that_carries_pcr_packets() {
+        // 把音频放在第一条轨：PCR 仍然挂在视频轨上，PMT 的 PCR_PID 必须跟着视频走
+        let mut m = TsMuxer::new();
+        m.set_tracks(&[audio_track(), video_track()]).unwrap();
+        m.write_packet(&video_packet(0, true)).unwrap();
+        m.write_packet(&audio_packet(0)).unwrap();
+        let out = m.finish().unwrap();
+        let mut pmt_pcr_pid = None;
+        let mut pcr_pids = Vec::new();
+        for chunk in out.chunks(TS_PACKET_LEN) {
+            let pid = (((chunk[1] & 0x1F) as u16) << 8) | chunk[2] as u16;
+            let afc = (chunk[3] >> 4) & 3;
+            if afc == 2 && chunk[5] & 0x10 != 0 {
+                pcr_pids.push(pid);
+            }
+            if pid == PMT_PID && pmt_pcr_pid.is_none() {
+                let payload_start = if afc == 3 { 4 + 1 + chunk[4] as usize } else { 4 };
+                let ptr = chunk[payload_start] as usize;
+                let sec = &chunk[payload_start + 1 + ptr..];
+                let pcr = (((sec[8] & 0x1F) as u16) << 8) | sec[9] as u16;
+                pmt_pcr_pid = Some(pcr);
+            }
+        }
+        assert_eq!(pmt_pcr_pid, Some(video_track_pid()));
+        assert!(!pcr_pids.is_empty());
+        assert!(pcr_pids.iter().all(|&p| p == video_track_pid()));
+    }
+
+    fn video_track_pid() -> u16 {
+        // audio 占 0x101、video 占 0x102
+        FIRST_ES_PID + 1
+    }
+
+    #[test]
+    fn finish_without_tracks_is_an_error_not_a_panic() {
+        let mut m = TsMuxer::new();
+        assert!(m.finish().is_err());
+    }
+
+    #[test]
+    fn packet_earlier_than_base_is_rejected_not_clamped_to_zero() {
+        let mut m = TsMuxer::new();
+        m.set_tracks(&[video_track()]).unwrap();
+        m.write_packet(&video_packet(3000, true)).unwrap();
+        let err = m
+            .write_packet(&video_packet(0, false))
+            .expect_err("早于基准的负时间戳必须报错，不能静默夹到 0");
+        assert!(format!("{err}").contains("负时间戳"), "{err}");
     }
 
     #[test]

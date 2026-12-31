@@ -1270,6 +1270,13 @@ fn run_paced(
                 }
             }
 
+            // 预缓冲排空通道期间可能恰好来了 seek：旧 generation 的队列与
+            // "解码结束"信号都必须丢掉，交给下一轮循环重新预缓冲新位置；
+            // 否则会把旧位置的帧当成短片直接快速播出去。
+            if ctrl.generation.load(Ordering::Acquire) != generation {
+                continue;
+            }
+
             if channel_closed {
                 if queue.is_empty() {
                     return Ok(stats);
@@ -1365,6 +1372,12 @@ fn run_paced(
                     break;
                 }
             }
+        }
+
+        // 排空通道后立刻再核对一次 generation：seek 可能在刚才的拉取期间发生，
+        // 不核对的话会从旧队列里弹出一帧旧位置画面送进消费端。
+        if ctrl.generation.load(Ordering::Acquire) != generation {
+            continue;
         }
 
         if queue.is_empty() {

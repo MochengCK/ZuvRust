@@ -61,7 +61,9 @@ impl Timebase {
         // ticks * 1e6 / tps：用 i128 中间量防溢出（90kHz 下 i64 也够，
         // 但 fMP4 里见过 1e9 的时基，乘 1e6 就爆了）
         let v = (ticks as i128) * 1_000_000i128;
-        (v / self.ticks_per_second as i128) as i64
+        // 超长时间戳（或极小时间基）换算后会超过 i64：必须夹到边界，
+        // 直接 `as i64` 是整数截断回绕，会把正时间变成负时间。
+        (v / self.ticks_per_second as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
 
     /// 微秒 → 刻度（四舍五入，保证"换算过去再换回来"不会丢一格）。
@@ -69,7 +71,7 @@ impl Timebase {
         let v = (us as i128) * self.ticks_per_second as i128;
         let half = 500_000i128; // 1e6 / 2
         let r = if v >= 0 { (v + half) / 1_000_000 } else { (v - half) / 1_000_000 };
-        r as i64
+        r.clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
 }
 
@@ -116,5 +118,20 @@ mod tests {
         assert_eq!(Rational::new(1, 90_000).nanos_per_tick(), 11_111);
         assert_eq!(Rational::new(1, 1000).nanos_per_tick(), 1_000_000);
         assert_eq!(Rational::new(0, 1000).nanos_per_tick(), 0);
+    }
+
+    #[test]
+    fn extreme_ticks_clamp_instead_of_wrapping_sign() {
+        let tb = Timebase::new(1);
+        assert_eq!(tb.ticks_to_us(i64::MAX), i64::MAX);
+        assert_eq!(tb.ticks_to_us(i64::MIN), i64::MIN);
+        assert_eq!(tb.us_to_ticks(i64::MAX), 9_223_372_036_855);
+        assert_eq!(tb.us_to_ticks(i64::MIN), -9_223_372_036_855);
+        // 微秒 × 大时基会超出 i64，同样要夹紧而不是回绕
+        let fast = Timebase::new(u32::MAX);
+        assert_eq!(fast.us_to_ticks(i64::MAX), i64::MAX);
+        assert_eq!(fast.us_to_ticks(i64::MIN), i64::MIN);
+        // 正常换算不受影响
+        assert_eq!(Timebase::new(90_000).ticks_to_us(90_000), 1_000_000);
     }
 }

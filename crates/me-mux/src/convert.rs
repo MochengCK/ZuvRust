@@ -28,7 +28,9 @@ use me_container::codec;
 pub fn looks_like_avcc(codec: &CodecId, extradata: &[u8]) -> bool {
     match codec {
         CodecId::H264 => {
-            if extradata.len() < 7 || extradata[0] != 1 {
+            // 第 0 字节版本、第 5 字节 SPS 个数、第 6~7 字节第一个 SPS 长度：
+            // 至少要 8 字节才能读到长度字段（原来写成 < 7，恰好 7 字节时会越界 panic）。
+            if extradata.len() < 8 || extradata[0] != 1 {
                 return false;
             }
             let num_sps = extradata[5] as usize;
@@ -269,6 +271,12 @@ pub fn extradata_to_avcc(codec: &CodecId, extradata: &[u8], nal_len: u8) -> Resu
 
 /// 从 `extradata` 里取 NALU 长度前缀的字节数（`avcC`/`hvcC` 里的 `lengthSizeMinusOne`）。
 pub fn nal_length_size(codec: &CodecId, extradata: &[u8]) -> u8 {
+    // 只有真正的 avcC / hvcC 才能按固定偏移读 lengthSizeMinusOne。Annex-B 参数集
+    // 的第 4 字节是参数集内容（或 3 字节起始码时是 0x67 等 NAL 头），拿它算出来
+    // 的 1~4 是随机值，之后每个采样都会按错误的长度前缀被切开。
+    if !looks_like_avcc(codec, extradata) {
+        return 4;
+    }
     match codec {
         CodecId::H264 => extradata.get(4).map(|b| (b & 0x03) + 1).unwrap_or(4),
         CodecId::H265 => extradata.get(21).map(|b| (b & 0x03) + 1).unwrap_or(4),
@@ -298,24 +306,27 @@ pub fn to_decoder_sample(codec: &CodecId, engine_sample: &[u8], nal_len: u8) -> 
 /// 一条 NAL 都没拆出来时返回空 `Vec`（与历史行为一致）；需要区分"输入形态不对"
 /// 的调用方用 [`annexb_to_avcc_checked`]。
 pub fn annexb_to_avcc(data: &[u8], nal_len: u8) -> Vec<u8> {
-    annexb_to_avcc_inner(data, nal_len).0
+    annexb_to_avcc_inner(data, nal_len, false).unwrap().0
 }
 
-/// 同 [`annexb_to_avcc`]，但明确告诉调用方"这段数据里有没有 NAL"。
+/// 同 [`annexb_to_avcc`]，但明确告诉调用方"这段数据里有没有 NAL"，
+/// 并在 NAL 长度装不进 `nal_len` 字节前缀时返回错误（封装器必须用这个版本：
+/// 静默截断长度字段会写出一个能生成但解码器读错边界的损坏采样）。
 ///
 /// 为什么要有这个版本：封装器的 `convert_sample` 以前先 `split_annexb(...).is_empty()`
 /// 校验一遍、再调 `annexb_to_avcc` 又拆一遍 —— **同一帧被扫两遍、分配两个 Vec**。
 /// 合并是逐帧的热路径（600 秒 1080p 素材 43800 帧，实测这一处占了 `write_packet`
 /// 近一半的时间），所以扫描只做一次、顺带把"空输入"这件事报出来。
-pub fn annexb_to_avcc_checked(data: &[u8], nal_len: u8) -> (Vec<u8>, bool) {
-    annexb_to_avcc_inner(data, nal_len)
+pub fn annexb_to_avcc_checked(data: &[u8], nal_len: u8) -> Result<(Vec<u8>, bool)> {
+    annexb_to_avcc_inner(data, nal_len, true)
 }
 
 /// 单次扫描：边找起始码边把 `长度 + NAL` 写进输出，不再构造中间的切片数组。
 ///
-/// 返回值第二项 = 是否至少拆出一条 NAL。
-fn annexb_to_avcc_inner(data: &[u8], nal_len: u8) -> (Vec<u8>, bool) {
+/// 返回值第二项 = 是否至少拆出一条 NAL。`strict=true` 时 NAL 超长返回错误。
+fn annexb_to_avcc_inner(data: &[u8], nal_len: u8, strict: bool) -> Result<(Vec<u8>, bool)> {
     let nal_len = nal_len.clamp(1, 4) as usize;
+    let max_len = (1usize << (8 * nal_len)) - 1;
     let mut out = Vec::with_capacity(data.len() + nal_len);
     let mut any = false;
     // 当前 NAL 的内容起点（起始码之后）
@@ -333,7 +344,14 @@ fn annexb_to_avcc_inner(data: &[u8], nal_len: u8) -> (Vec<u8>, bool) {
             if let Some(s) = nal_start {
                 let end = if z > 0 && data[z - 1] == 0 { z - 1 } else { z };
                 if end > s {
-                    write_len_prefixed(&mut out, &data[s..end], nal_len);
+                    let nal = &data[s..end];
+                    if strict && nal.len() > max_len {
+                        return Err(MediaError::Bitstream(format!(
+                            "NAL 有 {} 字节，装不进 {nal_len} 字节的长度前缀",
+                            nal.len()
+                        )));
+                    }
+                    write_len_prefixed(&mut out, nal, nal_len);
                     any = true;
                 }
             }
@@ -346,11 +364,18 @@ fn annexb_to_avcc_inner(data: &[u8], nal_len: u8) -> (Vec<u8>, bool) {
     }
     if let Some(s) = nal_start {
         if data.len() > s {
-            write_len_prefixed(&mut out, &data[s..], nal_len);
+            let nal = &data[s..];
+            if strict && nal.len() > max_len {
+                return Err(MediaError::Bitstream(format!(
+                    "NAL 有 {} 字节，装不进 {nal_len} 字节的长度前缀",
+                    nal.len()
+                )));
+            }
+            write_len_prefixed(&mut out, nal, nal_len);
             any = true;
         }
     }
-    (out, any)
+    Ok((out, any))
 }
 
 /// 从 `from` 起找第一个 `0x00` 的下标，一次比较 8 字节（SWAR）。
@@ -541,6 +566,23 @@ mod tests {
     }
 
     #[test]
+    fn short_avcc_is_not_avcc_and_never_panics() {
+        // 恰好 7 字节：旧实现 len<7 放行后读 extradata[7] 会 panic。
+        let seven = [1u8, 0x42, 0, 0x1E, 0xFF, 1, 0];
+        assert!(!looks_like_avcc(&CodecId::H264, &seven));
+        // Annex-B 参数集不能被当成 avcC，nal_length_size 也不能读随机字节。
+        let annexb = annexb_params();
+        assert!(!looks_like_avcc(&CodecId::H264, &annexb));
+        assert_eq!(nal_length_size(&CodecId::H264, &annexb), 4);
+        // 3 字节起始码的 Annex-B：旧实现会把第 4 字节当 lengthSizeMinusOne。
+        let mut three = vec![0u8, 0, 1, 0x67, 0x42, 0x42, 0x42, 0x42];
+        three.extend_from_slice(&crc8_stub());
+        assert_eq!(nal_length_size(&CodecId::H264, &three), 4);
+    }
+
+    fn crc8_stub() -> [u8; 0] { [] }
+
+    #[test]
     fn extradata_converts_both_ways_and_detects_form() {
         let annexb = annexb_params();
         let avcc = annexb_to_avcc_extradata(&CodecId::H264, &annexb, 4).unwrap();
@@ -568,6 +610,19 @@ mod tests {
         // 垃圾字节
         assert!(extradata_to_annexb(&CodecId::H264, &[0x11; 16]).is_err());
         assert!(extradata_to_annexb(&CodecId::H264, &[]).is_err());
+    }
+
+    #[test]
+    fn checked_conversion_rejects_nals_that_overflow_the_length_prefix() {
+        // 300 字节的 NAL 装不进 1 字节长度前缀（上限 255）
+        let mut data = vec![0, 0, 0, 1, 0x65];
+        data.extend(std::iter::repeat(0xAA).take(300));
+        let err = annexb_to_avcc_checked(&data, 1).unwrap_err();
+        assert!(format!("{err}").contains("长度前缀"), "{err}");
+        // 4 字节前缀没问题
+        let (out, any) = annexb_to_avcc_checked(&data, 4).unwrap();
+        assert!(any);
+        assert_eq!(&out[..4], &[0, 0, 1, 45]);
     }
 
     #[test]
@@ -660,7 +715,7 @@ mod tests {
                     "与参照实现不一致：data={data:02X?} nal_len={nal_len}"
                 );
                 // `any` 必须与"参照实现拆出的 NAL 非空"一致
-                let (_, any) = annexb_to_avcc_checked(&data, nal_len);
+                let (_, any) = annexb_to_avcc_checked(&data, nal_len).unwrap();
                 assert_eq!(
                     any,
                     !codec::split_annexb(&data).is_empty(),

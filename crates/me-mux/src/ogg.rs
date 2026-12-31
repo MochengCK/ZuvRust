@@ -37,8 +37,9 @@ const OPUS_RATE: u64 = 48_000;
 /// 一页攒到这么多字节就封页。4 KiB 是常见取值（libogg 默认也是 4 KiB 量级）。
 const PAGE_TARGET: usize = 4096;
 
-/// 一页正文的上限：段表最多 255 项、每项最大 255 字节。
-const MAX_PAGE_BODY: usize = 255 * 255;
+/// 一个不跨页的包能占的最大字节数：段表最多 255 项，且长度是 255 整数倍的包
+/// 还必须额外补一个 0 段收尾，所以最多 254 个 255 字节段 + 一个 254 字节段。
+const MAX_PACKET_BODY: usize = 254 * 255 + 254;
 
 /// 逻辑流的序列号。单流文件里取什么都行，固定值让产物可复现。
 const SERIAL: u32 = 0x5A17_0C2E;
@@ -48,6 +49,8 @@ const SERIAL: u32 = 0x5A17_0C2E;
 struct Page {
     packets: Vec<Vec<u8>>,
     body_len: usize,
+    /// 这一页已经用掉的段表项数（每条 lacing 段一项，上限 255）。
+    segs: usize,
     /// 这一页最后一个包结束时的累计采样数（写页头 granule 用）。
     granule: u64,
 }
@@ -135,8 +138,15 @@ impl OggOpusMuxer {
         self.head = head.raw;
         self.declared = true;
         // 两页头：BOS(OpusHead) + OpusTags。granule 都是 0（这一页没有音频包）。
+        // BOS 立即落盘；OpusTags 像普通页一样先压进 `ready`，让 `finish()` 在
+        // “没有任何音频包”时能给 OpusTags 页带上 EOS（Ogg 规范要求最后一页有 EOS）。
         self.write_page(0x02, 0, &[self.head.clone()])?;
-        self.write_page(0, 0, &[opus_tags()])?;
+        let tags = opus_tags();
+        let mut tags_page = Page::default();
+        tags_page.segs = tags.len() / 255 + 1;
+        tags_page.body_len = tags.len();
+        tags_page.packets.push(tags);
+        self.ready = Some(tags_page);
         Ok(())
     }
 
@@ -153,27 +163,39 @@ impl OggOpusMuxer {
                 &p.data[..p.data.len().min(2)]
             ))
         })?;
-        // 一个包必须能装进一页（255 段 × 255 字节）。
-        if p.data.len() > MAX_PAGE_BODY - 255 {
+        // 一个包必须能装进一页（段表最多 255 项；整 255 倍数的包还要补 0 段）。
+        let packet_segs = p.data.len() / 255 + 1;
+        if packet_segs > 255 {
             return Err(MediaError::Unsupported(format!(
                 "Opus 包 {} 字节，超过 Ogg 单页能装下的上限（{} 字节）",
                 p.data.len(),
-                MAX_PAGE_BODY - 255
+                MAX_PACKET_BODY
             )));
+        }
+        // 段表装不下时先封当前页（不能等到 4 KiB 正文阈值：很多很小的包
+        // 正文还不到一页，段表已经先满 255 项，之前会在 finish 里直接报错）。
+        if self.cur.segs + packet_segs > 255 && !self.cur.packets.is_empty() {
+            self.seal_current_page()?;
         }
         self.total_samples += samples as u64;
         self.cur.body_len += p.data.len();
+        self.cur.segs += packet_segs;
         self.cur.packets.push(p.data.clone());
         self.cur.granule = self.total_samples;
         self.packets_written += 1;
 
         if self.cur.body_len >= PAGE_TARGET {
-            // 上一页现在可以落盘了；当前页接替"待写"的位置。
-            if let Some(prev) = self.ready.take() {
-                self.write_page(0, prev.granule, &prev.packets)?;
-            }
-            self.ready = Some(std::mem::take(&mut self.cur));
+            self.seal_current_page()?;
         }
+        Ok(())
+    }
+
+    /// 把当前页转成"待写页"：旧待写页这时才能落盘（保持页序与 EOS 留给最后一页）。
+    fn seal_current_page(&mut self) -> Result<()> {
+        if let Some(prev) = self.ready.take() {
+            self.write_page(0, prev.granule, &prev.packets)?;
+        }
+        self.ready = Some(std::mem::take(&mut self.cur));
         Ok(())
     }
 
@@ -335,6 +357,50 @@ mod tests {
         // 头两页的包就是 OpusHead / OpusTags
         let h = parse_page_header(&data).unwrap();
         assert!(data[h.header_len..h.page_len()].starts_with(b"OpusHead"));
+    }
+
+    #[test]
+    fn empty_stream_marks_the_tags_page_eos() {
+        let mut m = OggOpusMuxer::new();
+        m.set_tracks(&[opus_track(312)]).unwrap();
+        let data = m.finish().unwrap();
+        let p = pages(&data);
+        assert_eq!(p.len(), 2, "只有 BOS(OpusHead) 与 OpusTags 两页");
+        assert_eq!(p[0].0 & 0x02, 0x02);
+        assert_eq!(p[1].0 & 0x04, 0x04, "没有音频包时 OpusTags 页必须带 EOS");
+        assert_eq!(p[1].1, Some(0));
+    }
+
+    #[test]
+    fn many_small_packets_roll_over_when_the_lacing_table_is_full() {
+        // 300 个 1 字节包：正文不到 4 KiB 阈值，但段表已经超过 255 项。
+        // 必须按段表上限换页，而不是积到 finish 才报错。
+        let mut m = OggOpusMuxer::new();
+        m.set_tracks(&[opus_track(312)]).unwrap();
+        for i in 0..300 {
+            let mut p = packet(i * 960);
+            p.data.truncate(1); // TOC 0x08 单独也合法（20 ms 单帧）
+            m.write_packet(&p).unwrap();
+        }
+        let data = m.finish().unwrap();
+        let pages = pages(&data);
+        assert!(pages.len() >= 4, "300 个小包至少需要 2 个音频页");
+        let mut d = open(data);
+        let mut n = 0;
+        while d.next_packet().unwrap().is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 300);
+    }
+
+    #[test]
+    fn packet_that_cannot_fit_one_ogs_page_is_rejected() {
+        let mut m = OggOpusMuxer::new();
+        m.set_tracks(&[opus_track(312)]).unwrap();
+        let mut p = packet(0);
+        p.data.resize(254 * 255 + 255, 0); // 65025 字节需要 256 个段
+        let err = m.write_packet(&p).unwrap_err();
+        assert!(format!("{err}").contains("上限"), "{err}");
     }
 
     #[test]

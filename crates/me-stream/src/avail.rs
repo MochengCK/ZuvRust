@@ -79,12 +79,13 @@ impl Avail {
     }
 }
 
-/// 一个"随文件刷新"的可用性图（带路径与读入时刻）。
+/// 一个"随文件刷新"的可用性图（带路径与新鲜度时间）。
 #[derive(Debug, Clone)]
 pub struct AvailFile {
     pub avail: Avail,
-    /// 读到这份内容的时刻（用于判过期 —— 用读取时刻而不是文件 mtime：
-    /// 宿主用"临时文件 + rename"原子替换，mtime 语义在跨文件系统时不可靠）。
+    /// 这份内容的生成时刻：取文件的 mtime（宿主用"临时文件 + rename"原子替换，
+    /// 新文件的 mtime 就是刷新时刻）。**不能取读取时刻**——那样每次重新 load
+    /// 都会得到"刚读过所以永远新鲜"的时间，宿主停止刷新后旧图永远不会过期。
     pub loaded_at: SystemTime,
     pub path: PathBuf,
 }
@@ -94,11 +95,25 @@ impl AvailFile {
     pub fn load(path: &Path) -> Option<AvailFile> {
         let text = std::fs::read_to_string(path).ok()?;
         let avail = Avail::parse(&text)?;
-        Some(AvailFile { avail, loaded_at: SystemTime::now(), path: path.to_path_buf() })
+        let loaded_at = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .unwrap_or_else(|_| SystemTime::now());
+        Some(AvailFile { avail, loaded_at, path: path.to_path_buf() })
     }
 
     pub fn is_fresh(&self) -> bool {
-        self.loaded_at.elapsed().map(|d| d < STALE_AFTER).unwrap_or(false)
+        is_fresh_at(self.loaded_at, SystemTime::now())
+    }
+}
+
+/// `generated_at` 相对 `now` 是否还新鲜。
+///
+/// mtime 在未来（系统时钟回拨/跨机器共享目录）按新鲜处理：宁可多信一会儿，
+/// 也不要把正在刷新的图误判过期而退回"读空洞"的老行为。
+fn is_fresh_at(generated_at: SystemTime, now: SystemTime) -> bool {
+    match now.duration_since(generated_at) {
+        Ok(age) => age < STALE_AFTER,
+        Err(_) => true,
     }
 }
 
@@ -164,6 +179,25 @@ mod tests {
         // 位图不够长 → 保守地当作没有
         let short = sample("80");
         assert!(!short.covers(1024, 1025));
+    }
+
+    #[test]
+    fn freshness_is_measured_from_the_map_timestamp_not_load_time() {
+        let now = SystemTime::now();
+        assert!(is_fresh_at(now, now));
+        assert!(is_fresh_at(now - Duration::from_secs(9), now));
+        assert!(!is_fresh_at(now - Duration::from_secs(11), now), "超过阈值必须过期");
+        // 未来时间（时钟回拨/共享盘时钟偏差）按新鲜处理
+        assert!(is_fresh_at(now + Duration::from_secs(60), now));
+
+        let dir = std::env::temp_dir().join(format!("me-avail-fresh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("map.json");
+        std::fs::write(&path, r#"{"fileOffset":0,"pieceLength":1024,"bitfield":"80"}"#).unwrap();
+        let f = AvailFile::load(&path).expect("要能读出来");
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(f.loaded_at, mtime, "新鲜度基准必须是文件 mtime，不是此刻的 now()");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

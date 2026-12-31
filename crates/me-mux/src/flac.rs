@@ -22,6 +22,8 @@ pub struct FlacMuxer {
     header: Vec<u8>,
     header_written: bool,
     packets_written: u64,
+    /// 唯一音频轨的 id（`set_tracks` 记下，写包时核对）。
+    track_id: Option<u32>,
 }
 
 impl Default for FlacMuxer {
@@ -42,7 +44,7 @@ impl FlacMuxer {
     }
 
     fn with_sink(sink: Sink) -> Self {
-        Self { sink, header: Vec::new(), header_written: false, packets_written: 0 }
+        Self { sink, header: Vec::new(), header_written: false, packets_written: 0, track_id: None }
     }
 
     /// 声明轨道：必须**恰好一条 FLAC 音频轨**。
@@ -70,6 +72,7 @@ impl FlacMuxer {
             )));
         }
         self.header = me_container::flac_config::dfla_to_flac_header(&t.extradata)?;
+        self.track_id = Some(t.id);
         Ok(())
     }
 
@@ -77,6 +80,13 @@ impl FlacMuxer {
     pub fn write_packet(&mut self, p: &Packet) -> Result<()> {
         if self.header.is_empty() {
             return Err(MediaError::Container("写采样之前必须先 set_tracks".into()));
+        }
+        if self.track_id.is_some_and(|id| id != p.track_id) {
+            return Err(MediaError::Container(format!(
+                "裸 FLAC 只装一条轨（id={}），收到其它轨 id={} 的采样",
+                self.track_id.unwrap_or(0),
+                p.track_id
+            )));
         }
         if !self.header_written {
             self.sink.write_all(&self.header.clone())?;
@@ -165,6 +175,15 @@ mod tests {
         // 只有一处 fLaC 魔数
         let count = data.windows(4).filter(|w| *w == b"fLaC").count();
         assert_eq!(count, 1, "头只能写一次");
+    }
+
+    #[test]
+    fn rejects_packet_from_another_track() {
+        let mut m = FlacMuxer::new();
+        m.set_tracks(&[flac_track()]).unwrap();
+        let err = m.write_packet(&Packet::new(99, 0, 0, 4096, frame())).unwrap_err();
+        assert!(format!("{err}").contains("id=99"), "{err}");
+        assert_eq!(m.packets_written(), 0, "错轨采样不能落盘");
     }
 
     #[test]

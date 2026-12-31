@@ -892,16 +892,18 @@ impl MkvDemuxer {
         let lacing = (flags & 0x06) >> 1;
 
         let mut p = n_len + 3;
+        if p > data.len() {
+            return Ok(());
+        }
         let frame_count = if lacing == 0 {
             1usize
         } else {
-            let n = *data.get(p).unwrap_or(&0) as usize + 1;
+            // lacing 头缺失的截断块：不能凭空当作 1 帧继续解（旧实现
+            // 会 p 越过末尾、吐出一个空包并推进 last_dts）
+            let Some(&n) = data.get(p) else { return Ok(()) };
             p += 1;
-            n
+            n as usize + 1
         };
-        if frame_count == 0 {
-            return Ok(());
-        }
 
         // 先算出前 n-1 帧的长度（最后一帧吃掉剩下的全部）
         let mut sizes: Vec<usize> = Vec::with_capacity(frame_count.saturating_sub(1));
@@ -1193,8 +1195,14 @@ impl Demuxer for MkvDemuxer {
                     }
                     last_kf_us = Some(us);
                     landed = us;
-                } else if us >= search_us {
-                    rescued.push(p);
+                } else {
+                    // 只保留可能与目标/落点重叠的非主轨包：开始时间在
+                    // search_us 之后，或其显示区间跨过 search_us
+                    let q_start = us;
+                    let q_end = q_start + p_tb.ticks_to_us(p.duration as i64);
+                    if q_start >= search_us || q_end >= search_us {
+                        rescued.push(p);
+                    }
                 }
             }
             if dbg {

@@ -153,10 +153,10 @@ pub fn parse_announce_response(body: &[u8]) -> Result<AnnounceResponse> {
     };
 
     Ok(AnnounceResponse {
-        interval: v.get_int("interval").unwrap_or(0).max(0) as u32,
-        min_interval: v.get_int("min interval").map(|x| x.max(0) as u32),
-        complete: v.get_int("complete").unwrap_or(0).max(0) as u32,
-        incomplete: v.get_int("incomplete").unwrap_or(0).max(0) as u32,
+        interval: clamp_u32(v.get_int("interval").unwrap_or(0)),
+        min_interval: v.get_int("min interval").map(clamp_u32),
+        complete: clamp_u32(v.get_int("complete").unwrap_or(0)),
+        incomplete: clamp_u32(v.get_int("incomplete").unwrap_or(0)),
         peers,
         peers6,
         warning: v.get_str("warning message"),
@@ -172,8 +172,18 @@ pub fn announce_http(
     url: &str,
     req: &AnnounceRequest,
 ) -> Result<AnnounceResponse> {
-    let sep = if url.contains('?') { '&' } else { '?' };
-    let full = format!("{url}{sep}{}", req.to_query());
+    // 片段标识（`#...`）必须留在 query 后面：直接往末尾拼会把参数塞进 fragment，
+    // tracker 只看得到路径，表现为"请求发出去了但 tracker 当没收到参数"。
+    // 同时 URL 自己已带 query 时用 `&` 接，不能拼出两个 `?`。
+    let (base, fragment) = match url.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (url, None),
+    };
+    let sep = if base.contains('?') { '&' } else { '?' };
+    let full = match fragment {
+        Some(f) => format!("{base}{sep}{}#{f}", req.to_query()),
+        None => format!("{base}{sep}{}", req.to_query()),
+    };
     let body = http.get(&full)?;
     parse_announce_response(&body)
 }
@@ -302,16 +312,28 @@ fn be_u32(p: &[u8]) -> u32 {
     u32::from_be_bytes([p[0], p[1], p[2], p[3]])
 }
 
+/// tracker 返回的计数/间隔钳到 u32：负数按 0，超大值饱和到 u32::MAX
+/// （旧写法 `x.max(0) as u32` 会把 2^32+60 截成 60，让超长间隔变成疯狂重试）。
+fn clamp_u32(v: i64) -> u32 {
+    v.clamp(0, u32::MAX as i64) as u32
+}
+
 /// BEP 23 compact IPv4：每 6 字节 = 4 字节 IP（大端）+ 2 字节端口（大端）。
 ///
 /// 末尾不足 6 字节的残片**直接忽略**：与其为一个残缺条目报错，
 /// 不如把已经拿到的 peer 用上（这些 peer 全都要经过后续的握手校验）。
 fn parse_compact_v4(b: &[u8]) -> Vec<SocketAddr> {
     b.chunks_exact(6)
-        .map(|c| {
+        .filter_map(|c| {
             let ip = [c[0], c[1], c[2], c[3]];
             let port = u16::from_be_bytes([c[4], c[5]]);
-            SocketAddr::from((ip, port))
+            // 端口 0 与 0.0.0.0/8 不是可拨号地址（常见于 tracker 的占位/垃圾条目），
+            // 放进候选池只会白白占用连接槽。
+            if port == 0 || ip[0] == 0 {
+                None
+            } else {
+                Some(SocketAddr::from((ip, port)))
+            }
         })
         .collect()
 }
@@ -322,11 +344,16 @@ fn parse_compact_v4(b: &[u8]) -> Vec<SocketAddr> {
 /// 4 字节读法，结果每个 IPv6 peer 都被读成 `0.0.0.0`（外加一个错位的端口）。
 fn parse_compact_v6(b: &[u8]) -> Vec<SocketAddr> {
     b.chunks_exact(18)
-        .map(|c| {
+        .filter_map(|c| {
             let mut ip = [0u8; 16];
             ip.copy_from_slice(&c[..16]);
             let port = u16::from_be_bytes([c[16], c[17]]);
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip)), port)
+            let addr = Ipv6Addr::from(ip);
+            if port == 0 || addr.is_unspecified() {
+                None
+            } else {
+                Some(SocketAddr::new(IpAddr::V6(addr), port))
+            }
         })
         .collect()
 }
@@ -347,7 +374,7 @@ fn parse_peer_list(v: &BValue, want_v6: bool) -> Vec<SocketAddr> {
         let Ok(ip) = ip_s.parse::<IpAddr>() else {
             continue;
         };
-        if ip.is_ipv6() != want_v6 || !(0..=65535).contains(&port) {
+        if ip.is_ipv6() != want_v6 || !(1..=65535).contains(&port) || ip.is_unspecified() {
             continue;
         }
         out.push(SocketAddr::new(ip, port as u16));
@@ -738,4 +765,53 @@ mod tests {
         partial.extend_from_slice(&[1, 2, 3]);
         assert_eq!(UdpAnnounce::parse_announce_response(&partial).unwrap().1.peers.len(), 2);
     }
+    #[test]
+    fn tracker_parsing_rejects_unusable_peers_and_clamps_counts() {
+        let mut d = BTreeMap::new();
+        d.insert(b"interval".to_vec(), BValue::Int(60));
+        d.insert(b"complete".to_vec(), BValue::Int(i64::from(u32::MAX) + 100));
+        d.insert(
+            b"peers".to_vec(),
+            BValue::Bytes(compact_v4(&[
+                ([0, 0, 0, 0], 6881),
+                ([10, 1, 2, 3], 0),
+                ([10, 1, 2, 4], 6881),
+            ])),
+        );
+        let r = parse_announce_response(&BValue::Dict(d).encode()).unwrap();
+        assert_eq!(r.peers, vec!["10.1.2.4:6881".parse().unwrap()]);
+        assert_eq!(r.complete, u32::MAX, "超大计数必须饱和而不是回绕成小数");
+        // 非 compact 的端口 0 / unspecified 地址也要被过滤
+        let mut d = BTreeMap::new();
+        d.insert(
+            b"peers".to_vec(),
+            BValue::List(vec![
+                BValue::Dict(BTreeMap::from([
+                    (b"ip".to_vec(), BValue::Bytes(b"1.2.3.4".to_vec())),
+                    (b"port".to_vec(), BValue::Int(0)),
+                ])),
+                BValue::Dict(BTreeMap::from([
+                    (b"ip".to_vec(), BValue::Bytes(b"0.0.0.0".to_vec())),
+                    (b"port".to_vec(), BValue::Int(1234)),
+                ])),
+            ]),
+        );
+        let r = parse_announce_response(&BValue::Dict(d).encode()).unwrap();
+        assert!(r.peers.is_empty());
+    }
+
+    #[test]
+    fn announce_http_keeps_fragment_after_query() {
+        let body = BValue::Dict(BTreeMap::from([(b"interval".to_vec(), BValue::Int(1))])).encode();
+        let http = MockHttp {
+            body,
+            last_url: Mutex::new(None),
+        };
+        announce_http(&http, "http://tracker.example/announce#frag", &req()).unwrap();
+        let url = http.last_url.lock().unwrap().clone().unwrap();
+        assert!(url.starts_with("http://tracker.example/announce?"), "{url}");
+        assert!(url.ends_with("#frag"), "fragment 必须在 query 之后：{url}");
+        assert!(!url.contains("?#"), "query 不能被塞进 fragment：{url}");
+    }
+
 }

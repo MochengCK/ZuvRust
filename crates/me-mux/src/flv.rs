@@ -231,7 +231,16 @@ impl FlvMuxer {
         let dts_us = tb.ticks_to_us(p.dts);
         let pts_us = tb.ticks_to_us(p.pts);
         let base = *self.base_us.get_or_insert(dts_us);
-        let ts_ms = ((dts_us - base).max(0) / 1000) as u32;
+        // FLV 视频 Tag 的时间戳是 DTS（另有 CompositionTime 表 PTS-DTS）；
+        // 音频没有 CTS 字段，时间戳必须直接写 PTS。
+        let tag_us = if is_video { dts_us } else { pts_us };
+        let rel_ms = tag_us.saturating_sub(base).max(0) / 1000;
+        let ts_ms = u32::try_from(rel_ms).map_err(|_| {
+            MediaError::Unsupported(format!(
+                "轨道 {} 的时间戳 {rel_ms} ms 超出 FLV 的 32 位毫秒范围",
+                p.track_id
+            ))
+        })?;
 
         if is_video {
             let (nal_len, keyframe) = {
@@ -590,6 +599,33 @@ mod tests {
         assert_eq!(flags, 0x04, "只有画面时 audio 标志位必须是 0");
         let last = tags.last().expect("要有画面 Tag");
         assert_eq!(&last.body[5..], &[0, 0, 0, 3, 0x65, 0xAA, 0xBB], "SPS/PPS 不该重复出现");
+    }
+
+    #[test]
+    fn audio_tags_use_pts_not_dts() {
+        let mut m = FlvMuxer::new();
+        m.set_tracks(&[audio_track()]).unwrap();
+        // 音频没有 CTS 字段：dts=0 / pts=4410（100ms）必须体现在 Tag 时间戳上
+        m.write_packet(&Packet::new(2, 4410, 0, 1024, vec![0x21, 0x10, 0x05, 0x55]))
+            .unwrap();
+        let data = m.finish().unwrap();
+        let (_, tags) = parse_tags(&data);
+        assert_eq!(tags.last().unwrap().ts, 100);
+    }
+
+    #[test]
+    fn timestamp_beyond_32_bit_milliseconds_is_an_error() {
+        let mut t = audio_track();
+        t.timebase = Timebase::new(1000); // 1 刻度 = 1ms
+        let mut m = FlvMuxer::new();
+        m.set_tracks(&[t]).unwrap();
+        m.write_packet(&Packet::new(2, 0, 0, 1024, vec![0x21, 0x10, 0x05, 0x55]))
+            .unwrap();
+        // 4_294_967_296ms > u32::MAX(4_294_967_295)
+        let err = m
+            .write_packet(&Packet::new(2, 4_294_967_296, 4_294_967_296, 1024, vec![0x21]))
+            .unwrap_err();
+        assert!(format!("{err}").contains("32 位毫秒"), "{err}");
     }
 
     #[test]

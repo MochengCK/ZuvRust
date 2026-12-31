@@ -22,6 +22,8 @@
 //!    的那个分片 —— 它们收在 [`MediaPlaylist::pending_parts`] 里，
 //!    低延迟起播要靠它，绝不能悄悄丢掉。
 
+use std::collections::HashMap;
+
 use me_core::error::{MediaError, Result};
 
 use crate::crypto::{self, AesKey};
@@ -177,6 +179,9 @@ impl KeyInfo {
 pub struct InitMap {
     pub uri: String,
     pub byte_range: Option<ByteRange>,
+    /// 声明该 MAP 时的加密状态快照（BEP 之外的 HLS 规范：EXT-X-KEY 同样作用于
+    /// 其后声明的 Media Initialization Section）。缺省 IV 已按紧随其后的分片序号固化。
+    pub key: Option<KeyInfo>,
 }
 
 /// `#EXT-X-PART`：LL-HLS 的部分分片。
@@ -443,8 +448,15 @@ fn parse_media(text: &str, base_url: &str) -> Result<MediaPlaylist> {
                 }
                 "EXT-X-MAP" => {
                     let attrs = parse_attributes(value.unwrap_or(""));
-                    current_map =
-                        parse_map(&attrs, base_url, prev_range_end(&pl.segments))?;
+                    // 初始化段也受当前 EXT-X-KEY 约束；缺省 IV 取紧随其后的分片序号。
+                    let map_seq = pl.media_sequence + pl.segments.len() as u64;
+                    let map_key = current_key.as_ref().map(|k| k.for_sequence(map_seq));
+                    current_map = parse_map(
+                        &attrs,
+                        base_url,
+                        prev_range_end(&pl.segments),
+                        map_key,
+                    )?;
                     if pl.init_map.is_none() {
                         pl.init_map = current_map.clone();
                     }
@@ -599,6 +611,7 @@ fn parse_map(
     attrs: &[(String, String)],
     base_url: &str,
     prev_end: Option<u64>,
+    key: Option<KeyInfo>,
 ) -> Result<Option<InitMap>> {
     let Some(uri) = attr_get(attrs, "URI") else {
         return Ok(None);
@@ -612,6 +625,7 @@ fn parse_map(
     Ok(Some(InitMap {
         uri: url::resolve(base_url, &uri),
         byte_range,
+        key,
     }))
 }
 
@@ -641,7 +655,9 @@ fn parse_byte_range(s: &str, prev_end: Option<u64>, missing_start: Option<u64>) 
             .parse()
             .map_err(|_| MediaError::protocol(format!("#EXT-X-BYTERANGE 的起始偏移非法: {s}")))?,
         None => match prev_end {
-            Some(e) => e + 1,
+            Some(e) => e.checked_add(1).ok_or_else(|| {
+                MediaError::protocol(format!("#EXT-X-BYTERANGE 起始偏移溢出: {s}"))
+            })?,
             None => missing_start.ok_or_else(|| {
                 MediaError::protocol(format!(
                     "#EXT-X-BYTERANGE 省略了起始偏移，但它前面没有分片可续: {s}"
@@ -702,7 +718,13 @@ fn secs_to_us(secs: f64) -> Option<i64> {
     if !secs.is_finite() || secs < 0.0 {
         return None;
     }
-    Some((secs * 1_000_000.0).round() as i64)
+    let us = (secs * 1_000_000.0).round();
+    // 超过 i64::MAX 微秒（约 29 万年）的时长是畸形输入；`as i64` 会饱和成
+    // i64::MAX，几个分片相加就溢出。这里直接拒绝，让调用方报协议错误。
+    if us > i64::MAX as f64 {
+        return None;
+    }
+    Some(us as i64)
 }
 
 // ---------------------------------------------------------------------------
@@ -792,6 +814,21 @@ fn attr_yes(attrs: &[(String, String)], name: &str) -> bool {
 ///   载荷片段，fMP4 里是 `cbcs` 模式），与整段 CBC 完全是两回事；
 ///   硬按 CBC 解会得到"能跑但花屏"的结果，比报错难排查得多。
 pub fn decrypt(key: &KeyInfo, client: &HttpClient, data: Vec<u8>) -> Result<Vec<u8>> {
+    let mut cache = HashMap::new();
+    decrypt_with_key_cache(key, client, data, &mut cache)
+}
+
+/// 与 [`decrypt`] 相同，但复用调用方的密钥缓存（key URI → 16 字节裸密钥）。
+///
+/// 同一份加密清单里的几百个分片通常共用同一个 `EXT-X-KEY`；不缓存的话每个
+/// 分片都要再发一次 HTTP 请求取密钥，既拖慢首播/seek，也放大 CDN 请求量。
+/// 缓存按 URL 精确匹配；取密钥失败不写入缓存，后续分片仍可重试。
+pub fn decrypt_with_key_cache(
+    key: &KeyInfo,
+    client: &HttpClient,
+    data: Vec<u8>,
+    cache: &mut HashMap<String, Vec<u8>>,
+) -> Result<Vec<u8>> {
     match key.method {
         KeyMethod::None => Ok(data),
         KeyMethod::SampleAes => Err(MediaError::Unsupported(
@@ -811,8 +848,18 @@ pub fn decrypt(key: &KeyInfo, client: &HttpClient, data: Vec<u8>) -> Result<Vec<
                 .uri
                 .as_ref()
                 .ok_or_else(|| MediaError::protocol("#EXT-X-KEY 没有 URI，无法取密钥"))?;
-            let body = client.get(uri)?;
-            let raw = crypto::decode_key_body(&body, 16)?;
+            let raw = match cache.get(uri) {
+                Some(k) => k.clone(),
+                None => {
+                    let body = client.get(uri)?;
+                    let raw = crypto::decode_key_body(&body, 16)?;
+                    // 防止畸形清单用海量不同 key URI 撑爆内存。
+                    if cache.len() < 1024 {
+                        cache.insert(uri.clone(), raw.clone());
+                    }
+                    raw
+                }
+            };
             let aes = AesKey::from_bytes(&raw)?;
             let iv = key.iv.unwrap_or([0u8; 16]);
             crypto::aes_cbc_decrypt(&aes, &iv, &data)
@@ -954,6 +1001,12 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.to_string().contains("起始偏移"), "实际: {e}");
+    }
+
+    #[test]
+    fn byterange_implicit_start_overflow_is_an_error() {
+        let e = parse_byte_range("10", Some(u64::MAX), None).unwrap_err();
+        assert!(e.to_string().contains("溢出"), "实际: {e}");
     }
 
     #[test]
@@ -1176,6 +1229,32 @@ mod tests {
             pl.segments[1].map.as_ref().map(|m| m.uri.as_str()),
             Some("http://cdn.example.com/live/stream/init2.mp4")
         );
+    }
+
+    #[test]
+    fn map_declared_under_an_ext_x_key_carries_the_key_snapshot() {
+        let pl = media(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:5\n\
+             #EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x0000000000000000000000000000002a\n\
+             #EXT-X-MAP:URI=\"init.mp4\"\n\
+             #EXT-X-KEY:METHOD=NONE\n\
+             #EXTINF:4,\na0.m4s\n#EXT-X-ENDLIST\n",
+        );
+        let map = pl.segments[0].map.as_ref().expect("分片应携带 MAP 快照");
+        let key = map.key.as_ref().expect("MAP 声明时的 AES-128 密钥必须被快照");
+        assert_eq!(key.method, KeyMethod::Aes128);
+        assert_eq!(key.uri.as_deref(), Some("http://cdn.example.com/live/stream/key.bin"));
+        assert!(pl.segments[0].key.is_none(), "MAP 之后的 METHOD=NONE 已把分片恢复为明文");
+        // 缺省 IV 由“紧随 MAP 之后的分片序号”推导（media_sequence=5）
+        let pl2 = media(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:5\n\
+             #EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXT-X-MAP:URI=\"init.mp4\"\n\
+             #EXTINF:4,\na0.m4s\n#EXT-X-ENDLIST\n",
+        );
+        let key2 = pl2.segments[0].map.as_ref().unwrap().key.as_ref().unwrap();
+        let mut want_iv = [0u8; 16];
+        want_iv[15] = 5;
+        assert_eq!(key2.iv, Some(want_iv));
     }
 
     #[test]

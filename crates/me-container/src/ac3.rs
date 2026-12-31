@@ -104,6 +104,12 @@ pub fn parse_dac3(frame: &[u8]) -> Option<Dac3> {
     let mut r = BitReader::new(&frame[4..]);
     let fscod = r.read(2)?;
     let frmsizecod = r.read(6)?;
+    // fscod = 3 是保留值；frmsizecod 只有 0..=37 对应合法采样率/码率组合
+    // （38、39 在 A/52 帧长表里是非法项）。放过去会生成带非法 dac3 的
+    // 文件，播放器解析这一包时直接拒收。
+    if fscod == 3 || frmsizecod > 37 {
+        return None;
+    }
     let bsid = r.read(5)?;
     let bsmod = r.read(3)?;
     let acmod = r.read(3)?;
@@ -191,11 +197,11 @@ mod tests {
     #[test]
     fn parses_a_51_frame_with_lfe() {
         // 5.1（acmod=7）：cmixlev + surmixlev 两条都要跳，且带 LFE
-        let f = ac3_frame(0, 38, 8, 0, 7, 1);
+        let f = ac3_frame(0, 36, 8, 0, 7, 1);
         let d = parse_dac3(&f).expect("应当认出来");
         assert_eq!(d.acmod, 7);
         assert_eq!(d.lfeon, 1, "LFE 开关跳错位就会读到 0");
-        assert_eq!(d.bit_rate_code, 19);
+        assert_eq!(d.bit_rate_code, 18);
     }
 
     #[test]
@@ -228,6 +234,10 @@ mod tests {
         assert!(parse_dac3(&[]).is_none());
         assert!(parse_dac3(&[0x0B, 0x77]).is_none(), "太短");
         assert!(parse_dac3(&[0xFF, 0xFB, 0x90, 0x00, 0, 0, 0, 0]).is_none(), "那是 MP3 的同步字");
+        // fscod=3（保留）与 frmsizecod=38/39（帧长表非法项）必须拒绝
+        assert!(parse_dac3(&ac3_frame(3, 0, 8, 0, 2, 0)).is_none(), "fscod=3 保留值");
+        assert!(parse_dac3(&ac3_frame(0, 38, 8, 0, 2, 0)).is_none(), "frmsizecod=38 非法");
+        assert!(parse_dac3(&ac3_frame(0, 39, 8, 0, 2, 0)).is_none(), "frmsizecod=39 非法");
         assert!(
             parse_dac3(&[0x0B, 0x77, 0, 0, 0, 0, 0, 0, 0, 0]).is_some(),
             "同步字对了就该认（字段可以是 0）"

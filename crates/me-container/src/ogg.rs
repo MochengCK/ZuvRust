@@ -312,11 +312,14 @@ impl RawPage {
     /// `skip_open`：页首是"续包但手里没有前半段"（丢页 / 从中间接入）—— 规范要求
     /// **不许解**这个包，于是把它的字节整段丢掉。丢掉它不影响我们手里这些包的 pts：
     /// 它们是按"该页 granule 往前推"摆放的，缺的那个包在它们前面。
-    fn split(&self, carry: &mut Vec<u8>, skip_open: bool) -> Result<(Vec<Vec<u8>>, Vec<u64>)> {
+    fn split_packets(&self, carry: &mut Vec<u8>, skip_open: bool) -> Vec<Vec<u8>> {
         let mut data = Vec::new();
-        let mut spans = Vec::new();
         let mut pos = 0usize;
         let mut skipping = skip_open;
+        if skip_open {
+            // 从中间接入 / 丢页：手里残留的上一页半包不属于这里，先清掉
+            carry.clear();
+        }
         for &lacing in &self.lacings {
             let chunk = &self.body[pos..pos + lacing as usize];
             pos += lacing as usize;
@@ -328,16 +331,29 @@ impl RawPage {
             }
             carry.extend_from_slice(chunk);
             if lacing < 255 {
-                let whole = std::mem::take(carry);
-                let (samples, _) = toc_duration(&whole).ok_or_else(|| {
-                    MediaError::Bitstream("Ogg Opus: 包开头的 TOC 解不出时长".into())
-                })?;
-                spans.push(samples as u64);
-                data.push(whole);
+                // 完整包：这里只切包、不解析 Opus TOC（头包不是 Opus 包）
+                data.push(std::mem::take(carry));
             }
         }
         if skipping {
             carry.clear(); // 整页都是那个坏包的续段
+        }
+        data
+    }
+
+    /// 切出"在这一页结束"的包（跨页未完成的半包留在 `carry` 里），返回每个包的时长。
+    ///
+    /// `skip_open`：页首是"续包但手里没有前半段"（丢页 / 从中间接入）—— 规范要求
+    /// **不许解**这个包，于是把它的字节整段丢掉。丢掉它不影响我们手里这些包的 pts：
+    /// 它们是按"该页 granule 往前推"摆放的，缺的那个包在它们前面。
+    fn split(&self, carry: &mut Vec<u8>, skip_open: bool) -> Result<(Vec<Vec<u8>>, Vec<u64>)> {
+        let data = self.split_packets(carry, skip_open);
+        let mut spans = Vec::with_capacity(data.len());
+        for whole in &data {
+            let (samples, _) = toc_duration(whole).ok_or_else(|| {
+                MediaError::Bitstream("Ogg Opus: 包开头的 TOC 解不出时长".into())
+            })?;
+            spans.push(samples as u64);
         }
         Ok((data, spans))
     }
@@ -438,10 +454,9 @@ impl OggOpusDemuxer {
             )));
         }
         self.serial = first.header.serial;
-        let mut scratch = Vec::new();
-        let (head_packets, _) = first.split(&mut scratch, false)?;
-        let first_packet = head_packets
-            .into_iter()
+        self.carry.clear();
+        let mut packets = first.split_packets(&mut self.carry, false).into_iter();
+        let first_packet = packets
             .next()
             .ok_or_else(|| MediaError::container("Ogg 第一页里没有完整的包"))?;
         self.head = parse_opus_head(&first_packet)?;
@@ -452,9 +467,12 @@ impl OggOpusDemuxer {
             )));
         }
         // 头两个包是 OpusHead 与 OpusTags，已经用掉一个。注意 **`OpusTags` 可以跨页**
-        // （带封面时几 MB 很常见），所以必须按"包"数、带着 carry，不能按"页"数。
+        // （带封面时几 MB 很常见），也可能与音频包同页：必须按"包"推进，
+        // 并且头包不能用 Opus TOC 去解析（它们不是 Opus 音频包）。
         self.headers_left = 1;
-        self.carry.clear();
+        if self.finish_headers_on_page(&first, packets.collect())? {
+            return Ok(());
+        }
         loop {
             let Some(page) = self.read_page()? else {
                 return Ok(()); // 只有头、没有音频：也开得起来（时长按 0 报）
@@ -463,26 +481,100 @@ impl OggOpusDemuxer {
                 continue;
             }
             if self.headers_left > 0 {
-                let (data, _) = page.split(&mut self.carry, false)?;
-                self.headers_left = self.headers_left.saturating_sub(data.len() as u8);
+                let packets = page.split_packets(&mut self.carry, false);
+                if self.finish_headers_on_page(&page, packets)? {
+                    return Ok(());
+                }
+                if self.headers_left == 0 {
+                    // 头包刚齐，但同一页末尾还开了个没完成的音频包（半包在 carry）
+                    if !self.carry.is_empty() {
+                        self.audio_start = page.start;
+                        self.last_seq = Some(page.header.page_sequence);
+                        return Ok(());
+                    }
+                    if page.header.is_eos() {
+                        self.eof = true;
+                        return Ok(());
+                    }
+                } else if page.header.is_eos() {
+                    self.eof = true;
+                    return Ok(());
+                }
                 continue;
             }
-            // 第一条音频页：定位 + 反推流的起始 granule，然后**这一页就地吐出去**
-            // （已经在手里了，不能重读 —— 重读会把跨页的 carry 丢掉）
-            // 这一页页首若是续包，前半段一定不在手里（头包刚跳完、carry 是空的）——
-            // 规范要求这种情况**不许解**那个包（拼起来的是残缺数据）
-            let skip_open = page.header.is_continued();
+            // 第一条音频页：可能本页还没有任何完整包（granule = -1），
+            // 照样要记下 last_seq，后面的丢页检测才有参照。
+            let skip_open = page.header.is_continued() && self.carry.is_empty();
             self.audio_start = page.start;
-            if let Some(g) = page.header.granule {
-                self.initial_granule = g.saturating_sub(page.span(skip_open)?);
-            }
-            self.next_granule = self.initial_granule;
             self.last_seq = Some(page.header.page_sequence);
-            self.consume_page(&page, skip_open)?;
-            if page.header.is_eos() {
-                self.eof = true;
-            }
+            let (data, spans) = page.split(&mut self.carry, skip_open)?;
+            self.start_audio_from_packets(&page, &data, &spans);
             return Ok(());
+        }
+    }
+
+    /// 处理一页的包：先消耗剩余头包（OpusTags 可能跨页），头包齐了之后
+    /// 同页剩余的音频包立即作为首批音频入队并定位 `audio_start`。
+    ///
+    /// 返回 true 表示本页已产出音频（`read_headers` 可以结束）。
+    /// 旧实现一页只要有头包就整页 `continue` 丢掉：OpusTags 与音频同页时
+    /// 音频包会静默消失，跨页头包又会被拿去按 Opus TOC 解析而误报错。
+    fn finish_headers_on_page(
+        &mut self,
+        page: &RawPage,
+        packets: Vec<Vec<u8>>,
+    ) -> Result<bool> {
+        let mut idx = 0usize;
+        while self.headers_left > 0 && idx < packets.len() {
+            idx += 1;
+            self.headers_left -= 1;
+        }
+        if self.headers_left > 0 {
+            return Ok(false); // 头包还没齐，等下一页续上 carry
+        }
+        let audio = &packets[idx..];
+        if audio.is_empty() {
+            return Ok(false);
+        }
+        let mut spans = Vec::with_capacity(audio.len());
+        for pkt in audio {
+            let (samples, _) = toc_duration(pkt).ok_or_else(|| {
+                MediaError::Bitstream("Ogg Opus: 包开头的 TOC 解不出时长".into())
+            })?;
+            spans.push(samples as u64);
+        }
+        self.audio_start = page.start;
+        self.last_seq = Some(page.header.page_sequence);
+        self.start_audio_from_packets(page, audio, &spans);
+        Ok(true)
+    }
+
+    fn start_audio_from_packets(
+        &mut self,
+        page: &RawPage,
+        audio: &[Vec<u8>],
+        spans: &[u64],
+    ) {
+        let total: u64 = spans.iter().sum();
+        if let Some(g) = page.header.granule {
+            self.initial_granule = g.saturating_sub(total);
+        }
+        self.next_granule = self.initial_granule;
+        let mut at = match page.header.granule {
+            Some(g) if !page.header.is_eos() => g.saturating_sub(total),
+            _ => self.next_granule,
+        };
+        for (i, d) in audio.iter().enumerate() {
+            let samples = spans[i] as u32;
+            let pts = at.saturating_sub(self.initial_granule) as i64;
+            at += spans[i];
+            let mut pkt = Packet::new(1, pts, pts, samples, d.clone());
+            pkt.keyframe = true; // Opus 每个包可独立解
+            self.pending.push_back(pkt);
+        }
+        self.next_granule = at;
+        if page.header.is_eos() {
+            self.eof = true;
         }
     }
 
@@ -1204,6 +1296,61 @@ mod tests {
             "起始 granule 由第一页反推（2880 − 960 = 1920），第一个**可解**包就是 pts 0"
         );
         assert_eq!(first.duration, 960);
+    }
+
+    #[test]
+    fn tags_and_audio_on_the_same_page_are_both_kept() {
+        let serial = 21;
+        let mut data = page(0x02, 0, serial, 0, &[opus_head(2, 0, 0)]);
+        data.extend_from_slice(&page(
+            0x00,
+            1920,
+            serial,
+            1,
+            &[tags(), opus_packet(1, 0, 20), opus_packet(1, 0, 20)],
+        ));
+        data.extend_from_slice(&page(0x04, 3840, serial, 2, &[opus_packet(1, 0, 20)]));
+        let mut d = open(data);
+        let mut got = Vec::new();
+        while let Some(p) = d.next_packet().unwrap() {
+            got.push((p.pts, p.duration));
+        }
+        assert_eq!(
+            got,
+            vec![(0, 960), (960, 960), (1920, 960)],
+            "与 OpusTags 同页的音频包不能丢，后续页 pts 也要接上"
+        );
+    }
+
+    #[test]
+    fn spanning_opus_tags_is_not_parsed_as_an_opus_audio_packet() {
+        let serial = 22;
+        let mut data = page(0x02, 0, serial, 0, &[opus_head(2, 0, 0)]);
+        // OpusTags 占两页：内容故意不是合法 Opus TOC（0x03 且帧数为 0）
+        data.extend_from_slice(&page_raw(
+            0x00,
+            -1,
+            serial,
+            1,
+            &[(vec![0x03u8; 255], false)],
+        ));
+        data.extend_from_slice(&page_raw(
+            0x01,
+            960,
+            serial,
+            2,
+            &[
+                (vec![0u8; 45], true), // 与上一页 255 字节拼成 300 字节的 OpusTags
+                (opus_packet(1, 0, 20), true),
+            ],
+        ));
+        data.extend_from_slice(&page(0x04, 1920, serial, 3, &[opus_packet(1, 0, 20)]));
+        let mut d = open(data);
+        let mut got = Vec::new();
+        while let Some(p) = d.next_packet().unwrap() {
+            got.push((p.pts, p.duration));
+        }
+        assert_eq!(got, vec![(0, 960), (960, 960)]);
     }
 
     #[test]

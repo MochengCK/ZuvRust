@@ -224,7 +224,7 @@ impl FlvDemuxer {
                     if pkt_type != 1 {
                         continue;
                     }
-                    let cts = i32::from_be_bytes([0, tag.body[2], tag.body[3], tag.body[4]]) as i64;
+                    let cts = decode_avc_cts(&tag.body[2..5]);
                     let raw = &tag.body[5..];
                     let data = codec::length_prefixed_to_annexb(raw, self.video_nal_len);
                     let keyframe = frame_type == 1 || has_idr_nal(&data);
@@ -602,6 +602,24 @@ impl<'a> AmfReader<'a> {
     }
 }
 
+/// 解码 FLV AVCVIDEOPACKET 的 CompositionTime 字段（3 字节大端）。
+///
+/// 规范（Adobe FLV spec / Enhanced RTMP）明确 CTS 是 24 位**有符号**整数
+/// （SI24，范围 -8388608..=8388607），编码时直接取低 24 位二进制补码。
+/// 旧实现用 `[0, b0, b1, b2]` 当无符号 24 位解析：负 CTS（启用 B 帧且
+/// 首帧 PTS 小于 DTS 时常见）会变成 ~1677 万毫秒的超大正值，导致
+/// PTS/DTS 顺序崩坏、音画严重不同步、seek 目标全部错位。
+fn decode_avc_cts(bytes: &[u8]) -> i64 {
+    let raw = ((bytes[0] as i32) << 16) | ((bytes[1] as i32) << 8) | bytes[2] as i32;
+    // 24 位符号扩展
+    let signed = if raw & 0x0080_0000 != 0 {
+        raw | !0x00FF_FFFF
+    } else {
+        raw
+    };
+    signed as i64
+}
+
 impl crate::demux::Demuxer for FlvDemuxer {
     fn info(&self) -> MediaInfo {
         self.info.clone()
@@ -637,7 +655,7 @@ impl crate::demux::Demuxer for FlvDemuxer {
                 if tag.body.len() < 5 || tag.body[1] != 1 || tag.body[0] & 0x0F != 7 {
                     continue;
                 }
-                let cts = i32::from_be_bytes([0, tag.body[2], tag.body[3], tag.body[4]]) as i64;
+                let cts = decode_avc_cts(&tag.body[2..5]);
                 let raw = &tag.body[5..];
                 let annexb = codec::length_prefixed_to_annexb(raw, self.video_nal_len);
                 let key = tag.body[0] >> 4 == 1 || has_idr_nal(&annexb);
@@ -819,5 +837,32 @@ mod tests {
         assert_eq!(d.seek(150_000).unwrap(), 180_000);
         let p = d.next_packet().unwrap().unwrap();
         assert_eq!(p.pts, 180);
+    }
+
+    #[test]
+    fn negative_composition_time_is_sign_extended() {
+        assert_eq!(decode_avc_cts(&[0x00, 0x00, 0x00]), 0);
+        assert_eq!(decode_avc_cts(&[0x00, 0x00, 0x50]), 80);
+        assert_eq!(decode_avc_cts(&[0x7F, 0xFF, 0xFF]), 8_388_607);
+        assert_eq!(decode_avc_cts(&[0xFF, 0xFF, 0xD8]), -40);
+        assert_eq!(decode_avc_cts(&[0x80, 0x00, 0x00]), -8_388_608);
+    }
+
+    #[test]
+    fn emits_negative_cts_and_seeks_by_decoded_pts() {
+        let mut f = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00".to_vec();
+        let mut vcfg = vec![0x17, 0, 0, 0, 0];
+        vcfg.extend_from_slice(&avcc());
+        f.extend_from_slice(&tag(TAG_VIDEO, 0, &vcfg));
+        // 关键帧 dts=1000ms, CTS=-40ms → pts=960ms
+        let vp = vec![0x17, 1, 0xFF, 0xFF, 0xD8, 0, 0, 0, 1, 0x65];
+        f.extend_from_slice(&tag(TAG_VIDEO, 1000, &vp));
+        let mut d = FlvDemuxer::new(Arc::new(Cursor::new(f)), "neg.flv").unwrap();
+        let p = d.next_packet().unwrap().unwrap();
+        assert_eq!(p.dts, 1000);
+        assert_eq!(p.pts, 960, "负 CTS 必须符号扩展为 dts-40，而非 1677 万");
+        assert!(p.keyframe);
+        // PTS 已倒退到 960ms：seek(950ms) 应命中该关键帧
+        assert_eq!(d.seek(950_000).unwrap(), 960_000);
     }
 }

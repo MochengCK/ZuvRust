@@ -498,8 +498,10 @@ impl FlacStreamDemuxer {
 
 /// 在 `buf` 里从 `from` 开始找第一个合法帧头（**CRC-8 必须是好的**）。
 fn find_header(buf: &[u8], from: usize) -> Option<usize> {
-    (from..buf.len().saturating_sub(MIN_FRAME_BYTES))
-        .find(|&off| parse_frame_header(&buf[off..]).is_some())
+    // 含右端点：恰好从 `len - MIN_FRAME_BYTES` 开始的帧只占最后 MIN_FRAME_BYTES
+    // 字节，旧写法 `..` 会把它漏掉（窗口/文件末尾恰好卡在那里时找不到帧头）。
+    let last = buf.len().saturating_sub(MIN_FRAME_BYTES);
+    (from..=last).find(|&off| parse_frame_header(&buf[off..]).is_some())
 }
 
 /// 在当前帧内部找"下一帧的起点"。
@@ -626,6 +628,27 @@ mod tests {
         assert_eq!(si.channels, 2);
         assert_eq!(si.bits_per_sample, 24);
         assert_eq!(si.total_samples, 123_456_789);
+    }
+
+    #[test]
+    fn find_header_includes_the_last_window_position() {
+        let h = frame_header(4096, 9); // 9 字节 >= MIN_FRAME_BYTES(8)
+        let mut buf = vec![0u8; MIN_FRAME_BYTES - 1];
+        buf.extend_from_slice(&h);
+        // 帧头恰好从 len - MIN_FRAME_BYTES 开始（最后 8 字节装不下 9 字节头，
+        // 所以这里把有效头放在能放下的最靠后位置再断言不漏）
+        let mut buf2 = vec![0u8; 5];
+        buf2.extend_from_slice(&h);
+        let last_start = buf2.len().saturating_sub(MIN_FRAME_BYTES);
+        assert_eq!(find_header(&buf2, 0), Some(5.min(last_start)), "最后一段窗口内的帧头必须被扫到");
+        // 仅恰好 MIN_FRAME_BYTES 长的缓冲里放一个 6 字节合法帧头 + 2 字节填充：
+        // 旧实现 upper = len - MIN = 0 → 区间 0..0 为空，连 offset 0 都不检查。
+        let mut short = vec![0xFFu8, 0xF8, 0x19, 0x10, 0x00];
+        short.push(crc8(&short));
+        short.extend_from_slice(&[0x00, 0x00]);
+        assert_eq!(short.len(), MIN_FRAME_BYTES);
+        assert!(parse_frame_header(&short).is_some(), "样例帧头本身必须合法");
+        assert_eq!(find_header(&short, 0), Some(0), "len == MIN_FRAME_BYTES 时 offset 0 不能被漏掉");
     }
 
     #[test]

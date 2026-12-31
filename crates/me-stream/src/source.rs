@@ -252,6 +252,19 @@ impl GrowingFileSource {
         std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
     }
 
+    /// 可用性检查的范围终点：夹到已知文件/种子末尾，避免 EOF 附近的缓冲区
+    /// 越过最终长度去查一个不存在的片（那样会误判为"还没下到"而空等）。
+    fn avail_check_end(&self, offset: u64, want: u64, avail: &crate::avail::Avail) -> u64 {
+        let end = offset.saturating_add(want);
+        if self.has_expected.load(Ordering::SeqCst) {
+            return end.min(self.expected_len.load(Ordering::SeqCst));
+        }
+        if avail.total > avail.file_offset {
+            return end.min(avail.total - avail.file_offset);
+        }
+        end
+    }
+
     /// 读一次（用缓存句柄，见 [`read_once_impl`]）。
     fn read_once(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         read_once_impl(&self.path, &self.handle, offset, buf)
@@ -307,7 +320,14 @@ impl ReadAt for GrowingFileSource {
         // 一到位就继续；超时语义与"等文件长大"一致。
         if let Some(map_path) = self.opts.availability.clone() {
             if let Some(avail) = crate::avail::AvailFile::load(&map_path) {
-                if avail.is_fresh() && !avail.avail.covers(offset, offset + buf.len() as u64) {
+                // 读请求按固定大小的缓冲区来，最后一次读经常会越过文件末尾
+                // （例如停在最后一片内的 offset 再要 64 KiB）。文件末尾之外根本没有
+                // 对应的种子片，直接拿 offset+buf.len() 去查可用性图会永远命中
+                // "最后一片之后的未下载位" → 每次读到结尾都白等一个 wait_timeout。
+                // 这里把检查范围夹到已知的最终文件长度（expected_len；未知时用
+                // 种子总长减本文件起点这个上界）。
+                let check_end = self.avail_check_end(offset, buf.len() as u64, &avail.avail);
+                if avail.is_fresh() && !avail.avail.covers(offset, check_end) {
                     self.avail_waits.fetch_add(1, Ordering::SeqCst);
                     tracing::info!(
                         offset,
@@ -330,7 +350,7 @@ impl ReadAt for GrowingFileSource {
                             // 图变旧了（宿主不再刷新）：不再拦着 —— 退回老行为，
                             // 否则播放会被一张过期的图永久卡住。
                             Some(a) if !a.is_fresh() => break,
-                            Some(a) if a.avail.covers(offset, offset + buf.len() as u64) => break,
+                            Some(a) if a.avail.covers(offset, check_end) => break,
                             // 图坏了/还是没到：继续等
                             _ => continue,
                         }
@@ -657,19 +677,48 @@ pub fn open_hls(client: &HttpClient, url: &str, opts: &OpenOptions) -> Result<Hl
     };
 
     let mut chain = me_core::ChainedSource::new();
-    // init 段（fMP4 的 HLS 有它）
-    if let Some(map) = &media.init_map {
-        let seg = build_segment_source(client, &map.uri, map.byte_range.as_ref(), None)?;
-        let len = seg.len().unwrap_or(0);
-        chain.push(0, len, seg);
-    }
+    let mut key_cache = std::collections::HashMap::new();
+    // 按分片实际携带的 `#EXT-X-MAP` 插入初始化段：
+    // - 片段中途换 `EXT-X-MAP`（不连续/换编码参数）时，新的 init 必须插在对应分片前；
+    // - 只声明在后面的 MAP 不能被错误地放到最开头；
+    // - MAP 也可能跟随 `EXT-X-KEY` 加密，必须连同其密钥快照一起解密。
+    let mut pushed_map: Option<hls::InitMap> = None;
+    let mut segment_total_us: i64 = 0;
     for seg in &media.segments {
-        let src = build_segment_source(client, &seg.uri, seg.byte_range.as_ref(), seg.key.as_ref())?;
-        let len = src.len().unwrap_or(0);
+        if let Some(map) = &seg.map {
+            if pushed_map.as_ref() != Some(map) {
+                let init = build_segment_source(
+                    client,
+                    &map.uri,
+                    map.byte_range.as_ref(),
+                    map.key.as_ref(),
+                    &mut key_cache,
+                )?;
+                let len = init.len().ok_or_else(|| {
+                    MediaError::Protocol(format!(
+                        "HLS 初始化段长度未知（没有 Content-Length）：{}",
+                        map.uri
+                    ))
+                })?;
+                chain.push(chain.len().unwrap_or(0), len, init);
+                pushed_map = Some(map.clone());
+            }
+        }
+        let src = build_segment_source(
+            client,
+            &seg.uri,
+            seg.byte_range.as_ref(),
+            seg.key.as_ref(),
+            &mut key_cache,
+        )?;
+        let len = src.len().ok_or_else(|| {
+            MediaError::Protocol(format!("HLS 分片长度未知（没有 Content-Length）：{}", seg.uri))
+        })?;
         chain.push(chain.len().unwrap_or(0), len, src);
+        segment_total_us = segment_total_us.saturating_add(seg.duration_us);
     }
     let duration_us = if media.end_list {
-        Some(media.segments.iter().map(|s| s.duration_us).sum())
+        Some(segment_total_us)
     } else {
         None
     };
@@ -693,6 +742,7 @@ pub fn open_dash_tracks(client: &HttpClient, url: &str, opts: &OpenOptions) -> R
         .first_period()
         .ok_or_else(|| MediaError::Protocol(format!("MPD 里没有 Period：{url}")))?;
     let mut out = Vec::new();
+    let period_duration_us = mpd.duration_us.or(period.duration_us);
     for content_type in ["video", "audio"] {
         let Some(rep) = dash::pick_representation(
             &period.adaptations,
@@ -702,34 +752,54 @@ pub fn open_dash_tracks(client: &HttpClient, url: &str, opts: &OpenOptions) -> R
         ) else {
             continue;
         };
-        let template = rep.segment_template.as_ref().or(period
-            .adaptations
-            .iter()
-            .find(|a| a.representations.iter().any(|r| r.id == rep.id))
-            .and_then(|a| a.segment_template.as_ref()));
-        let Some(template) = template else {
-            return Err(MediaError::Unsupported(
-                "这条 MPD 用的是 SegmentList/单文件，暂不支持（只有 SegmentTemplate 能展开）".into(),
-            ));
-        };
-        let timescale = template.timescale.max(1);
-        let period_ticks = mpd.period_duration_ticks(period, timescale);
+        // 模板展开出来的是**相对 URL**，起点是 Representation 继承下来的
+        // `<BaseURL>`（MPD → Period → AdaptationSet → Representation 逐层叠加，
+        // 可能指向 CDN 域名/子目录），不是清单自己的 URL。直接拿 MPD 地址去 resolve
+        // 会把分片请求发到清单所在的源站目录，CDN/子目录型清单全部 404。
+        // BaseURL 为空时才退回用 MPD 地址。
+        let base = rep
+            .base_urls
+            .first()
+            .map(String::as_str)
+            .filter(|b| !b.is_empty())
+            .unwrap_or(url);
         let mut chain = me_core::ChainedSource::new();
-        // 模板展开出来的是**相对 URL**，必须按 MPD 的地址解析成绝对地址 ——
-        // 直接把相对地址丢给 HTTP 客户端会连请求都发不出去（解析失败被吞掉），
-        // 表现为"拼出来的流是 0 字节"
-        if let Some(init) = template.initialization_url(&rep.id, rep.bandwidth) {
-            let init = me_net::url::resolve(url, &init);
-            let src = client.get_source(&init)?;
-            let len = src.len().unwrap_or(0);
-            chain.push(0, len, src);
-        }
-        let segs = template.media_urls(&rep.id, rep.bandwidth, period_ticks);
-        for (u, _start, _dur) in &segs {
-            let abs = me_net::url::resolve(url, u);
-            let src = client.get_source(&abs)?;
-            let len = src.len().unwrap_or(0);
-            chain.push(chain.len().unwrap_or(0), len, src);
+        let segment_count;
+        if let Some(template) = rep.segment_template.as_ref() {
+            let timescale = template.timescale.max(1);
+            let period_ticks = mpd.period_duration_ticks(period, timescale);
+            if let Some(init) = template.initialization_url(&rep.id, rep.bandwidth) {
+                let init = me_net::url::resolve(base, &init);
+                push_chain_source(&mut chain, client, &init)?;
+            }
+            let segs = template.media_urls_bounded(
+                &rep.id,
+                rep.bandwidth,
+                period_ticks,
+                dash::MAX_SEGMENTS,
+            )?;
+            for (u, _start, _dur) in &segs {
+                let abs = me_net::url::resolve(base, u);
+                push_chain_source(&mut chain, client, &abs)?;
+            }
+            segment_count = segs.len();
+        } else if let Some(list) = rep.segment_list.as_ref() {
+            // SegmentList 的 URL 在解析阶段已经按各层 BaseURL 绝对化；
+            // 再 resolve 一次对绝对地址是幂等的。
+            if let Some(init) = list.init.as_deref() {
+                let init = me_net::url::resolve(base, init);
+                push_chain_source(&mut chain, client, &init)?;
+            }
+            for u in &list.urls {
+                let abs = me_net::url::resolve(base, u);
+                push_chain_source(&mut chain, client, &abs)?;
+            }
+            segment_count = list.urls.len();
+        } else {
+            // 既没有 SegmentTemplate 也没有 SegmentList：DASH 单文件形态，
+            // Representation 的 BaseURL 直接指向整段媒体文件（如 movie.mp4）。
+            push_chain_source(&mut chain, client, base)?;
+            segment_count = 1;
         }
         out.push(DashTrack {
             source: Arc::new(chain),
@@ -737,8 +807,8 @@ pub fn open_dash_tracks(client: &HttpClient, url: &str, opts: &OpenOptions) -> R
             codec: rep.codecs.clone(),
             mime: rep.mime.clone(),
             representation_id: rep.id.clone(),
-            duration_us: mpd.duration_us,
-            segment_count: segs.len(),
+            duration_us: period_duration_us,
+            segment_count,
         });
     }
     if out.is_empty() {
@@ -756,12 +826,43 @@ pub fn open_dash_tracks(client: &HttpClient, url: &str, opts: &OpenOptions) -> R
 ///   CBC 是按 16 字节块链式解密的，取中间一段必须先有它前面所有块的密文；
 ///   要惰性就得"按块对齐地拉 + 从上一个关键块解起"，复杂且容易解错 ——
 ///   而 HLS 分片通常只有几百 KB，整段放内存是划算的取舍。
+/// 取一条 HTTP 资源并保证 `len()` 已知（`ChainedSource` 按段长定位，长度为 0
+/// 的段会让整条拼接流读不出任何字节）。
+///
+/// `HEAD` 失败或响应里没有 `Content-Length`（分块传输等）时，`get_source`
+/// 得到的是"长度未知"的 `HttpSource`；这里退化为整段 GET 落内存，长度必然已知。
+/// 只用于分片/单文件这类本来就需要可定位的段，不会把大文件整段吞进来
+/// （大文件走 `get_source` 时长度通常已知）。
+#[cfg(feature = "net")]
+fn pinned_http_source(client: &HttpClient, uri: &str) -> Result<Arc<dyn ReadAt>> {
+    let src = client.get_source(uri)?;
+    if src.len().is_some() {
+        return Ok(src);
+    }
+    let data = client.get(uri)?;
+    Ok(Arc::new(me_core::Cursor::new(data)))
+}
+
+/// 往拼接链尾部追加一段：起点取当前链长，段长取源的 `len()`。
+#[cfg(feature = "net")]
+fn push_chain_source(
+    chain: &mut me_core::ChainedSource,
+    client: &HttpClient,
+    uri: &str,
+) -> Result<()> {
+    let src = pinned_http_source(client, uri)?;
+    let len = src.len().unwrap_or(0);
+    chain.push(chain.len().unwrap_or(0), len, src);
+    Ok(())
+}
+
 #[cfg(feature = "net")]
 fn build_segment_source(
     client: &HttpClient,
     uri: &str,
     range: Option<&hls::ByteRange>,
     key: Option<&hls::KeyInfo>,
+    key_cache: &mut std::collections::HashMap<String, Vec<u8>>,
 ) -> Result<Arc<dyn ReadAt>> {
     if let Some(k) = key {
         if k.method != hls::KeyMethod::None {
@@ -769,35 +870,49 @@ fn build_segment_source(
                 Some(r) => {
                     let resp = client.get_range(uri, r.start, r.end)?;
                     if !resp.partial {
-                        // 服务器无视 Range 回了全量：自己按偏移切，别把整段当分片
-                        let s = r.start as usize;
-                        let e = match r.end {
-                            Some(e) => (e as usize + 1).min(resp.data.len()),
-                            None => resp.data.len(),
+                        // 服务器无视 Range 回了全量：自己按偏移切，别把整段当分片。
+                        // 用 u64 算边界再转 usize，避免 r.end == u64::MAX 时 +1 溢出/32 位截断。
+                        let total = resp.data.len() as u64;
+                        let s64 = r.start.min(total);
+                        let e64 = match r.end {
+                            Some(e) => e.saturating_add(1).min(total),
+                            None => total,
                         };
-                        resp.data.get(s..e).map(|d| d.to_vec()).ok_or_else(|| {
-                            MediaError::Protocol(format!("字节范围 {r:?} 超出实际响应长度：{uri}"))
-                        })?
+                        let (s, e) = (s64 as usize, e64 as usize);
+                        if e < s {
+                            return Err(MediaError::Protocol(format!(
+                                "字节范围 {r:?} 超出实际响应长度：{uri}"
+                            )));
+                        }
+                        resp.data[s..e].to_vec()
                     } else {
                         resp.data
                     }
                 }
                 None => client.get(uri)?,
             };
-            let plain = hls::decrypt(k, client, raw)?;
+            let plain = hls::decrypt_with_key_cache(k, client, raw, key_cache)?;
             return Ok(Arc::new(me_core::Cursor::new(plain)));
         }
     }
     match range {
         Some(r) => {
+            if let Some(e) = r.end {
+                let base = client.get_source(uri)?;
+                let len = e.saturating_sub(r.start) + 1;
+                return Ok(Arc::new(RangeSource::new(base, r.start, len)));
+            }
+            // 无上界的范围（解析器目前总会给出长度，这里只做防御）：源长度未知时
+            // 同样退化为整段 GET，再按起始偏移切到末尾。
             let base = client.get_source(uri)?;
-            let len = match r.end {
-                Some(e) => e.saturating_sub(r.start) + 1,
-                None => base.len().unwrap_or(0).saturating_sub(r.start),
-            };
-            Ok(Arc::new(RangeSource::new(base, r.start, len)))
+            if let Some(total) = base.len() {
+                return Ok(Arc::new(RangeSource::new(base, r.start, total.saturating_sub(r.start))));
+            }
+            let data = client.get(uri)?;
+            let start = (r.start as usize).min(data.len());
+            Ok(Arc::new(me_core::Cursor::new(data[start..].to_vec())))
         }
-        None => client.get_source(uri),
+        None => pinned_http_source(client, uri),
     }
 }
 
@@ -1311,6 +1426,83 @@ mod tests {
     }
 
     #[cfg(feature = "net")]
+    #[test]
+    fn hls_encrypted_init_map_is_decrypted_with_its_own_key_snapshot() {
+        // 同样的已知向量：key/iv/ct 对应明文 "ZuvRust-AES128!!"（32 字节密文）。
+        let key = "000102030405060708090a0b0c0d0e0f";
+        let iv = "101112131415161718191a1b1c1d1e1f";
+        let ct = hex_to_bytes("e8cc4920a4734cddc5c68f25628bdb6acc1f8e31a593f189c923ab53d89973ef");
+        let playlist = format!(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+             #EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x{iv}\n\
+             #EXT-X-MAP:URI=\"init.enc\"\n\
+             #EXT-X-KEY:METHOD=NONE\n\
+             #EXTINF:2.0,\nplain.ts\n#EXT-X-ENDLIST\n"
+        );
+        let server = TestServer::serve(vec![
+            ("/p.m3u8", Route::text(playlist)),
+            ("/key.bin", Route::new(hex_to_bytes(key))),
+            ("/init.enc", Route::new(ct)),
+            ("/plain.ts", Route::new(b"SEGMENT".to_vec())),
+        ]);
+        let client = default_client().unwrap();
+        let hls = open_hls(&client, &server.url("/p.m3u8"), &OpenOptions::default()).unwrap();
+        let mut want = b"ZuvRust-AES128!!".to_vec();
+        want.extend_from_slice(b"SEGMENT");
+        assert_eq!(read_all(&hls.source), want, "加密的初始化段必须随快照密钥一起解密");
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn hls_mid_playlist_map_switch_inserts_new_init_before_its_segment() {
+        let playlist = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+                        #EXT-X-MAP:URI=\"init1.mp4\"\n\
+                        #EXTINF:2.0,\nseg1.ts\n\
+                        #EXT-X-DISCONTINUITY\n\
+                        #EXT-X-MAP:URI=\"init2.mp4\"\n\
+                        #EXTINF:2.0,\nseg2.ts\n#EXT-X-ENDLIST\n";
+        let server = TestServer::serve(vec![
+            ("/p.m3u8", Route::text(playlist)),
+            ("/init1.mp4", Route::new(b"INIT-ONE".to_vec())),
+            ("/seg1.ts", Route::new(b"SEG-ONE!".to_vec())),
+            ("/init2.mp4", Route::new(b"INIT-TWO".to_vec())),
+            ("/seg2.ts", Route::new(b"SEG-TWO!".to_vec())),
+        ]);
+        let client = default_client().unwrap();
+        let hls = open_hls(&client, &server.url("/p.m3u8"), &OpenOptions::default()).unwrap();
+        assert_eq!(
+            read_all(&hls.source),
+            b"INIT-ONESEG-ONE!INIT-TWOSEG-TWO!".to_vec(),
+            "中途更换 EXT-X-MAP 时，新 init 必须插在对应分片之前"
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn hls_encrypted_playlist_fetches_shared_key_once() {
+        let key = "000102030405060708090a0b0c0d0e0f";
+        let iv = "101112131415161718191a1b1c1d1e1f";
+        let ct = hex_to_bytes("e8cc4920a4734cddc5c68f25628bdb6acc1f8e31a593f189c923ab53d89973ef");
+        let playlist = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n\
+             #EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x{iv}\n\
+             #EXTINF:2.0,\nseg1.ts\n#EXTINF:2.0,\nseg2.ts\n#EXT-X-ENDLIST\n"
+        );
+        let server = TestServer::serve(vec![
+            ("/p.m3u8", Route::text(playlist)),
+            ("/key.bin", Route::new(hex_to_bytes(key))),
+            ("/seg1.ts", Route::new(ct.clone())),
+            ("/seg2.ts", Route::new(ct)),
+        ]);
+        let client = default_client().unwrap();
+        let hls = open_hls(&client, &server.url("/p.m3u8"), &OpenOptions::default()).unwrap();
+        let mut want = b"ZuvRust-AES128!!".to_vec();
+        want.extend_from_slice(b"ZuvRust-AES128!!");
+        assert_eq!(read_all(&hls.source), want);
+        assert_eq!(server.request_count("key.bin"), 1, "多个分片共用同一密钥时只应取一次");
+    }
+
+    #[cfg(feature = "net")]
     fn hex_to_bytes(s: &str) -> Vec<u8> {
         (0..s.len() / 2)
             .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
@@ -1394,5 +1586,155 @@ mod tests {
         let hls = open_hls(&client, &server.url("/live.m3u8"), &OpenOptions::default()).unwrap();
         assert!(hls.is_live, "没有 ENDLIST 就是直播");
         assert_eq!(hls.duration_us, None, "直播不该报时长（报了宿主会画一个假进度条）");
+    }
+    #[cfg(feature = "net")]
+    #[test]
+    fn dash_segments_resolve_against_representation_base_url() {
+        // MPD 在 /s.mpd，但 <BaseURL>cdn/</BaseURL> 把分片都放在 /cdn/ 下。
+        // 旧实现拿清单地址 /s.mpd 去 resolve 模板，会去请求 /init-v0.mp4 等错误路径。
+        let mpd = r#"<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S">
+  <BaseURL>cdn/</BaseURL>
+  <Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="2000" startNumber="1"
+                       initialization="init-$RepresentationID$.mp4"
+                       media="seg-$RepresentationID$-$Number$.m4s"/>
+      <Representation id="v0" bandwidth="1000000" width="640" height="360"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let init = vec![0x11u8; 20];
+        let seg1 = vec![0x22u8; 30];
+        let seg2 = vec![0x33u8; 30];
+        let server = TestServer::serve(vec![
+            ("/s.mpd", Route::text(mpd)),
+            ("/cdn/init-v0.mp4", Route::new(init.clone())),
+            ("/cdn/seg-v0-1.m4s", Route::new(seg1.clone())),
+            ("/cdn/seg-v0-2.m4s", Route::new(seg2.clone())),
+        ]);
+        let client = default_client().unwrap();
+        let tracks = open_dash_tracks(&client, &server.url("/s.mpd"), &OpenOptions::default()).unwrap();
+        assert_eq!(tracks.len(), 1);
+        let mut want = Vec::new();
+        want.extend_from_slice(&init);
+        want.extend_from_slice(&seg1);
+        want.extend_from_slice(&seg2);
+        assert_eq!(read_all(&tracks[0].source), want, "BaseURL 下的 init + 分段必须拼对");
+        assert!(
+            server.request_count("/cdn/") >= 3,
+            "请求必须落在 BaseURL 目录下，实际：{:?}",
+            server.requests()
+        );
+    }
+
+    #[test]
+    fn availability_check_clamps_at_the_final_file_length() {
+        // 文件最终 4096 字节（片长 4096，正好一片），可用性图只标了第 0 片。
+        // 从 4000 读 200 字节会跨到"片 1"（不存在）：旧实现拿 4200 去 covers，
+        // 一直判定片 1 没下到，空等到 wait_timeout 后返回 NeedMore。
+        let path = temp_path("avail-eof");
+        std::fs::write(&path, vec![0x5Au8; 4096]).unwrap();
+        let map_path = temp_path("avail-eof-map");
+        std::fs::write(
+            &map_path,
+            r#"{"fileOffset":0,"pieceLength":4096,"total":4096,"bitfield":"80"}"#,
+        )
+        .unwrap();
+        let opts = GrowingOptions {
+            availability: Some(map_path.clone()),
+            poll_interval: Duration::from_millis(10),
+            wait_timeout: Duration::from_millis(200),
+            ..Default::default()
+        };
+        let src = GrowingFileSource::new(&path, opts);
+        src.set_expected_len(Some(4096));
+        let mut buf = [0u8; 200];
+        let started = Instant::now();
+        let n = src.read_at(4000, &mut buf).expect("EOF 附近不应因越界片等待超时");
+        assert_eq!(n, 96, "只能读到文件末尾的实际字节");
+        assert!(started.elapsed() < Duration::from_millis(150), "不应该空等可用性图：{:?}", started.elapsed());
+        assert_eq!(src.availability_waits(), 0, "范围夹到文件长度后是全可用的，不该进入等待");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&map_path);
+    }
+
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn hls_segments_without_content_length_still_concatenate() {
+        // HEAD 拿不到 Content-Length（分块/关闭连接定界）时，旧实现把段长当 0，
+        // 拼出来的链长度是 0，播放器读不到任何字节。这里必须退回整段拉取并拼对。
+        let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\na.ts\n#EXTINF:2.0,\nb.ts\n#EXT-X-ENDLIST\n";
+        let server = TestServer::serve(vec![
+            ("/p.m3u8", Route::text(playlist)),
+            ("/a.ts", Route::new(vec![1u8; 12]).unknown_length()),
+            ("/b.ts", Route::new(vec![2u8; 8]).unknown_length()),
+        ]);
+        let client = default_client().unwrap();
+        let hls = open_hls(&client, &server.url("/p.m3u8"), &OpenOptions::default()).unwrap();
+        let mut want = vec![1u8; 12];
+        want.extend_from_slice(&[2u8; 8]);
+        assert_eq!(read_all(&hls.source), want, "没有 Content-Length 的分片也要能拼成完整流");
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn dash_segment_list_track_concatenates_init_and_urls() {
+        let mpd = r#"<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S">
+  <Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4" codecs="avc1.64001f">
+      <Representation id="v0" bandwidth="1000000" width="640" height="360">
+        <BaseURL>cd/</BaseURL>
+        <SegmentList timescale="1000" duration="2000">
+          <Initialization sourceURL="init.mp4"/>
+          <SegmentURL media="s1.m4s"/>
+          <SegmentURL media="s2.m4s"/>
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let server = TestServer::serve(vec![
+            ("/s.mpd", Route::text(mpd)),
+            ("/cd/init.mp4", Route::new(vec![0x10u8; 4])),
+            ("/cd/s1.m4s", Route::new(vec![0x20u8; 5])),
+            ("/cd/s2.m4s", Route::new(vec![0x30u8; 6])),
+        ]);
+        let client = default_client().unwrap();
+        let tracks = open_dash_tracks(&client, &server.url("/s.mpd"), &OpenOptions::default()).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].segment_count, 2, "SegmentList 列出两段");
+        let mut want = vec![0x10u8; 4];
+        want.extend_from_slice(&[0x20u8; 5]);
+        want.extend_from_slice(&[0x30u8; 6]);
+        assert_eq!(read_all(&tracks[0].source), want, "init + SegmentList 的各段要按序拼好");
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn dash_single_file_representation_uses_base_url() {
+        let mpd = r#"<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S">
+  <Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4" codecs="avc1.64001f">
+      <Representation id="v0" bandwidth="1000000" width="640" height="360">
+        <BaseURL>movie.mp4</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let movie: Vec<u8> = (0u8..40).collect();
+        let server = TestServer::serve(vec![
+            ("/dir/s.mpd", Route::text(mpd)),
+            ("/dir/movie.mp4", Route::new(movie.clone())),
+        ]);
+        let client = default_client().unwrap();
+        let tracks = open_dash_tracks(&client, &server.url("/dir/s.mpd"), &OpenOptions::default()).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].segment_count, 1);
+        assert_eq!(read_all(&tracks[0].source), movie, "单文件 DASH 的 Representation 直接读 BaseURL 指向的文件");
     }
 }

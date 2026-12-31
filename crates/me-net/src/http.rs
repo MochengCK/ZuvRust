@@ -38,6 +38,12 @@ const CONNECT_TIMEOUT_SECS: u64 = 10;
 const RESOLVE_TIMEOUT_SECS: u64 = 5;
 /// 响应体**读空闲**上限：连续这么久读不到任何字节就判定为僵死连接。
 pub const READ_IDLE_TIMEOUT_SECS: u64 = 10;
+/// 单次 HTTP 响应体（清单/密钥/整段 Range 回退）允许占用的上限。
+///
+/// 清单和密钥本该只有几 KB，正常分片也有明确的 `Content-Range`；没有上限时，
+/// 一个恶意/故障服务端只要持续灌数据，就能让读线程一直 `extend` 到 OOM。
+/// 512 MiB 远高于任何正常的清单/单分片，同时保住内存边界。
+const MAX_BODY_BYTES: usize = 512 * 1024 * 1024;
 
 /// 调用方**不许**设置的头。理由分两类：
 /// - `host` / `content-length` / `connection` / `transfer-encoding`：属于传输层，
@@ -199,14 +205,25 @@ impl HttpClient {
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim().to_string());
-        let content_range = h
+        let raw_content_range = h
             .get("content-range")
             .and_then(|v| v.to_str().ok())
-            .and_then(parse_content_range);
+            .map(|v| v.trim().to_string());
+        let content_range = match &raw_content_range {
+            Some(s) => Some(parse_content_range(s).ok_or_else(|| {
+                MediaError::protocol(format!("HTTP 206 的 Content-Range 非法: {s:?}"))
+            })?),
+            None => None,
+        };
         let final_url = resp.get_uri().to_string();
 
         match status {
             206 => {
+                // 206 的内容必须从我们请求的 start 开始。中间缓存/代理配错时可能
+                // 回一段「合法 206 但偏移不同」的数据；不校验就会把别人的字节当成
+                // 目标偏移写进解码器/缓存，表现为随机花屏或校验失败。
+                // Content-Range 格式非法时上面已经直接报错（不能当"缺省"放过）。
+                validate_partial_start(start, content_range)?;
                 let data = read_body_with_idle_timeout(resp.into_body(), READ_IDLE_TIMEOUT_SECS)?;
                 Ok(RangeResponse {
                     data,
@@ -316,7 +333,10 @@ impl ReadAt for HttpSource {
                 return Ok(0);
             }
         }
-        let want_end = offset + buf.len() as u64 - 1;
+        // offset 接近 u64::MAX 时 `offset + len - 1` 会溢出（debug 直接 panic，
+        // release 回绕成 0 发出错误的 Range）。用饱和加法，请求一个极右区间
+        // 由服务端按自身长度截断/返回 416，而不是本地算出反向区间。
+        let want_end = offset.saturating_add(buf.len() as u64 - 1);
         let end = match self.len {
             Some(len) => want_end.min(len - 1),
             None => want_end,
@@ -355,10 +375,13 @@ fn sanitize_headers(raw: &[(String, String)]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for (name, value) in raw {
         let name = name.trim().to_ascii_lowercase();
-        if name.is_empty() || FORBIDDEN_HEADERS.contains(&name.as_str()) {
+        if name.is_empty()
+            || FORBIDDEN_HEADERS.contains(&name.as_str())
+            || !is_valid_header_name(&name)
+        {
             continue;
         }
-        if contains_crlf(&name) || contains_crlf(value) {
+        if contains_ctl(value) {
             continue;
         }
         let value = value.trim().to_string();
@@ -374,16 +397,81 @@ fn contains_crlf(s: &str) -> bool {
     s.contains('\r') || s.contains('\n')
 }
 
+/// HTTP 头值里的控制字符（允许水平制表符）：`\0`、回车换行、DEL 等都不能进请求头。
+/// 只拦 CR/LF 不够 —— 某些 http 库/代理会把其他控制字符视作行分隔或拒绝。
+fn contains_ctl(s: &str) -> bool {
+    s.chars().any(|c| (c.is_control() && c != '\t') || c == '\u{7f}')
+}
+
+/// RFC 9110 `token`：HTTP 头名只允许 tchar（字母数字与 `!#$%&'*+-.^_`|~`）。
+/// 带空格、冒号、非 ASCII 的名字在构造请求时可能失败/被静默丢弃，这里提前剔除。
+fn is_valid_header_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+                        | b'^' | b'_' | b'`' | b'|' | b'~'
+                )
+        })
+}
+
+/// 206 响应的 `Content-Range` 起始偏移必须等于请求的 `start`。
+///
+/// 没有 `Content-Range` 时保持历史宽容行为（部分简陋 CDN 会省略）；带了就必须对，
+/// 否则说明代理/服务器返回了别的区间。
+fn validate_partial_start(
+    requested_start: u64,
+    content_range: Option<(u64, Option<u64>)>,
+) -> Result<()> {
+    if let Some((got_start, _)) = content_range {
+        if got_start != requested_start {
+            return Err(MediaError::protocol(format!(
+                "206 响应的 Content-Range 从 {got_start} 开始，但请求的是 {requested_start}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// 解析 `Content-Range: bytes 0-1023/4096` → `(0, Some(4096))`；`/*` 时第二项为 `None`。
+///
+/// 必须严格校验整段格式：旧实现只取 `start`、忽略 `end` 是否合法，
+/// 形如 `bytes 100-garbage/4096` 也能解析出 `(100, Some(4096))`，
+/// 让后续 `validate_partial_start` 误以为区间合法。规范要求：
+/// - 单位是 `bytes`（大小写不敏感）；
+/// - `start-end` 里两端都是十进制数字，且 `end >= start`；
+/// - 总长是 `*` 或数字，且若给出则必须 `> end`（区间是闭区间）。
 fn parse_content_range(s: &str) -> Option<(u64, Option<u64>)> {
     let s = s.trim();
-    let rest = s.strip_prefix("bytes")?.trim_start();
+    let (unit, rest) = s.split_once(char::is_whitespace)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let rest = rest.trim_start();
     let (range, total) = rest.split_once('/')?;
-    let (start, _end) = range.trim().split_once('-')?;
-    let start: u64 = start.trim().parse().ok()?;
+    let (start, end) = range.trim().split_once('-')?;
+    let parse_num = |t: &str| -> Option<u64> {
+        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        t.parse().ok()
+    };
+    let start = parse_num(start.trim())?;
+    let end = parse_num(end.trim())?;
+    if end < start {
+        return None;
+    }
     let total = match total.trim() {
         "*" => None,
-        t => Some(t.parse().ok()?),
+        t => {
+            let n = parse_num(t)?;
+            if n <= end {
+                return None;
+            }
+            Some(n)
+        }
     };
     Some((start, total))
 }
@@ -397,13 +485,27 @@ fn parse_content_range(s: &str) -> Option<(u64, Option<u64>)> {
 /// 才会退出。这是"能主动打断阻塞读"的必然代价（ureq 3 没有暴露 socket 级的
 /// `SO_RCVTIMEO`），而且只发生在真正僵死的连接上，不会在正常路径上泄漏。
 fn read_body_with_idle_timeout(body: ureq::Body, idle_secs: u64) -> Result<Vec<u8>> {
-    read_to_end_with_idle_timeout(body.into_reader(), Duration::from_secs(idle_secs))
+    read_to_end_with_limit(
+        body.into_reader(),
+        Duration::from_secs(idle_secs),
+        MAX_BODY_BYTES,
+    )
 }
 
 /// [`read_body_with_idle_timeout`] 的泛型内核，抽出来是为了能用假 reader 单测。
 fn read_to_end_with_idle_timeout(
+    reader: impl Read + Send + 'static,
+    idle: Duration,
+) -> Result<Vec<u8>> {
+    read_to_end_with_limit(reader, idle, MAX_BODY_BYTES)
+}
+
+/// 读空闲超时 + 累计上限。超过 `limit` 立刻报错并释放接收端，
+/// 读线程下一次 `send` 失败后自然退出，不会无限扩张内存。
+fn read_to_end_with_limit(
     mut reader: impl Read + Send + 'static,
     idle: Duration,
+    limit: usize,
 ) -> Result<Vec<u8>> {
     let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<Vec<u8>>>();
     std::thread::Builder::new()
@@ -433,7 +535,15 @@ fn read_to_end_with_idle_timeout(
     let mut out = Vec::new();
     loop {
         match rx.recv_timeout(idle) {
-            Ok(Ok(chunk)) => out.extend_from_slice(&chunk),
+            Ok(Ok(chunk)) => {
+                if out.len().saturating_add(chunk.len()) > limit {
+                    return Err(MediaError::protocol(format!(
+                        "HTTP 响应体超过 {} 字节上限，已中止读取",
+                        limit
+                    )));
+                }
+                out.extend_from_slice(&chunk);
+            }
             Ok(Err(e)) => {
                 return Err(MediaError::protocol(format!("读取响应体失败: {e}")));
             }
@@ -527,6 +637,15 @@ mod tests {
     }
 
     #[test]
+    fn partial_response_must_start_at_requested_offset() {
+        assert!(validate_partial_start(100, Some((100, Some(4096)))).is_ok());
+        assert!(validate_partial_start(100, None).is_ok());
+        assert!(validate_partial_start(0, Some((0, None))).is_ok());
+        assert!(validate_partial_start(100, Some((0, Some(4096)))).is_err());
+        assert!(validate_partial_start(100, Some((99, Some(4096)))).is_err());
+    }
+
+    #[test]
     fn parse_content_range_forms() {
         assert_eq!(
             parse_content_range("bytes 0-1023/4096"),
@@ -542,6 +661,46 @@ mod tests {
         assert_eq!(parse_content_range("items 0-1/2"), None);
         assert_eq!(parse_content_range("bytes abc"), None);
         assert_eq!(parse_content_range(""), None);
+        // 单位大小写不敏感、多余空白容忍
+        assert_eq!(parse_content_range("BYTES 0-0/1"), Some((0, Some(1))));
+        // end 非法 / 反向区间 / 总长 <= end / 缺 end 都不能解析成功
+        assert_eq!(parse_content_range("bytes 100-garbage/4096"), None);
+        assert_eq!(parse_content_range("bytes 100-/4096"), None);
+        assert_eq!(parse_content_range("bytes 200-100/4096"), None);
+        assert_eq!(parse_content_range("bytes 0-4095/4096"), Some((0, Some(4096))));
+        assert_eq!(parse_content_range("bytes 0-4096/4096"), None);
+        assert_eq!(parse_content_range("bytes 0-10/5"), None);
+    }
+
+    #[test]
+    fn sanitize_rejects_invalid_header_names_and_control_chars() {
+        let raw = vec![
+            ("Bad Name".into(), "v".into()),
+            ("X:Bad".into(), "v".into()),
+            ("X-Null".into(), "v\0tail".into()),
+            ("X-Tab".into(), "a\tb".into()),
+            ("X-Ok_1".into(), " fine ".into()),
+        ];
+        let out = sanitize_headers(&raw);
+        // 水平制表符在 HTTP 字段值里合法（HTAB 允许），保留；其余被剔除。
+        assert_eq!(
+            out,
+            vec![
+                ("x-tab".to_string(), "a\tb".to_string()),
+                ("x-ok_1".to_string(), "fine".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn body_limit_is_enforced_and_stops_early() {
+        // 读取端超过上限立刻报错，不会把剩余块全收进来
+        let r = DripReader {
+            left: 100,
+            gap: Duration::from_millis(1),
+        };
+        let err = read_to_end_with_limit(r, Duration::from_secs(5), 10).unwrap_err();
+        assert!(err.to_string().contains("上限"), "实际: {err}");
     }
 
     // ---- 读空闲超时 ----

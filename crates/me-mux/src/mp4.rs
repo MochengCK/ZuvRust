@@ -774,7 +774,7 @@ impl Mp4Muxer {
                 // 输入必须是 Annex-B（全引擎约定）。判断"是不是长度前缀"用
                 // "按 Annex-B 拆出来有没有 NAL" —— 拆不出来说明形态不对，报错而不是瞎转。
                 // 扫描与转换合并成一次（以前先 split 校验、再 split 转换，同一帧扫两遍）。
-                let (out, any) = convert::annexb_to_avcc_checked(&p.data, nal_len);
+                let (out, any) = convert::annexb_to_avcc_checked(&p.data, nal_len)?;
                 if !any {
                     return Err(MediaError::Bitstream(format!(
                         "轨道 {} 的视频采样不是 Annex-B（找不到起始码）",
@@ -885,6 +885,24 @@ impl Mp4Muxer {
         let payload_len: i64 = sizes.iter().sum();
         let mdat_len = 8 + payload_len;
 
+        // ── 32 位字段上限校验：宁可明确报错，也不静默截断写出坏索引 ──
+        // `mdat` box 长度是 32 位（本封装器不写 64 位 largesize 形式）；
+        // `sidx` 的 referenced_size 只有 31 位（reference_type 占最高位）；
+        // `subsegment_duration` 固定 32 位（不会随 sidx version 1 变宽）。
+        // 旧实现直接 `as u32` / `& 0x7fff_ffff` / clamp，越界时会产出
+        // 指向错误字节数与错误时长的索引，播放器 seek 直接错位。
+        if mdat_len > u32::MAX as i64 {
+            return Err(MediaError::Container(format!(
+                "单个分片的 mdat 有 {mdat_len} 字节，超过 32 位 box 长度上限"
+            )));
+        }
+        let referenced_size = moof_len + mdat_len;
+        if referenced_size > 0x7fff_ffff {
+            return Err(MediaError::Container(format!(
+                "单个分片有 {referenced_size} 字节，超过 sidx referenced_size 的 31 位上限"
+            )));
+        }
+
         // ── `sidx`（SegmentIndexBox，§8.16.3）：**每个分片一个**，紧贴在 `moof` 前 ──
         //
         // 分片 fMP4 的 `moov` 里 `mvhd.duration` 是 0（写 moov 时还不知道总时长），
@@ -914,15 +932,22 @@ impl Mp4Muxer {
             end_pts = end_pts.max(pts + s.duration as i64);
         }
         let starts_with_sap = reference.samples.first().is_some_and(|s| s.keyframe);
+        let subsegment_duration = (end_pts - earliest_pts).max(0);
+        if subsegment_duration > u32::MAX as i64 {
+            return Err(MediaError::Container(format!(
+                "分片在时基 {} 下的跨度 {subsegment_duration} 超过 sidx 32 位时长上限",
+                reference.timescale
+            )));
+        }
         let mut idx = ByteWriter::with_capacity(64);
         write_sidx(
             &mut idx,
             reference.timescale,
             reference_id,
             earliest_pts,
-            (end_pts - earliest_pts).max(0),
+            subsegment_duration,
             starts_with_sap,
-            moof_len + mdat_len,
+            referenced_size,
         );
 
         // 分片一写完就落盘：**内存占用只与一个分片有关，与产物总大小无关**。
@@ -987,7 +1012,9 @@ fn write_sidx(
     referenced_size: i64,
 ) {
     let ept = earliest_presentation_time.max(0);
-    let dur = subsegment_duration.clamp(0, u32::MAX as i64);
+    // 调用方（flush_fragment）已经校验过：subsegment_duration 与 referenced_size
+    // 都在各自 32/31 位字段范围内，这里不再静默截断。
+    let dur = subsegment_duration;
     let version: u8 = if ept > u32::MAX as i64 { 1 } else { 0 };
     let at = full_box_open(w, b"sidx", version, 0);
     w.u32_be(reference_id);
@@ -1001,8 +1028,8 @@ fn write_sidx(
     }
     w.u16_be(0); // reserved
     w.u16_be(1); // reference_count
-    // 引用项：reference_type = 0（直接指向媒体），referenced_size ≤ 2³¹−1（分片不会更大）
-    w.u32_be((referenced_size.max(0) as u32) & 0x7fff_ffff);
+    // 引用项：reference_type = 0（直接指向媒体），referenced_size ≤ 2³¹−1（调用方已校验）
+    w.u32_be(referenced_size as u32);
     w.u32_be(dur as u32);
     // `starts_with_SAP=1, SAP_type=1, SAP_delta_time=0` = 0x9000_0000（与 ffmpeg 同口径）
     w.u32_be(if starts_with_sap { 0x9000_0000 } else { 0 });
@@ -1064,10 +1091,19 @@ fn write_trak(w: &mut ByteWriter, t: &EsTrack, track_id: u32) -> Result<()> {
     // 文件在写 moov 时还不知道总时长（mvhd/tkhd 的 duration 同样是 0）。
     if t.edit_onset_ticks > 0 {
         let edts_at = box_open(w, b"edts");
-        let elst_at = full_box_open(w, b"elst", 0, 0);
+        // elst v0 的 media_time 是有符号 32 位；高时基长片（如 90000 下超过
+        // 6.6 小时，1000 下超过 24.8 天）的裁剪点会越过 i32::MAX，按 v0 写
+        // 出去会变成负数（无效编辑）。越过时改用 v1 的 64 位字段。
+        let big = t.edit_onset_ticks > i32::MAX as i64;
+        let elst_at = full_box_open(w, b"elst", if big { 1 } else { 0 }, 0);
         w.u32_be(1); // entry_count
-        w.u32_be(0); // segment_duration（0 = 到媒体末尾）
-        w.u32_be(t.edit_onset_ticks as u32); // media_time（本轨刻度，有符号位模式一致）
+        if big {
+            w.u64_be(0); // segment_duration（0 = 到媒体末尾）
+            w.u64_be(t.edit_onset_ticks as u64); // media_time（64 位）
+        } else {
+            w.u32_be(0); // segment_duration（0 = 到媒体末尾）
+            w.u32_be(t.edit_onset_ticks as u32); // media_time（32 位）
+        }
         w.u16_be(1); // media_rate_integer = 1.0
         w.u16_be(0); // media_rate_fraction
         box_close(w, elst_at);
@@ -1826,12 +1862,30 @@ fn build_moof<F: Fn(usize) -> i64>(tracks: &[EsTrack], seq: u32, data_offset_of:
         let tfhd_at = full_box_open(&mut w, b"tfhd", 0, TFHD_DEFAULT_BASE_IS_MOOF);
         w.u32_be((i + 1) as u32);
         box_close(&mut w, tfhd_at);
-        // tfdt：这个分片从媒体的哪一刻开始（跨分片必须连续）
-        let tfdt_at = full_box_open(&mut w, b"tfdt", 0, 0);
-        w.u32_be(t.frag_start_dts.unwrap_or(0).max(0) as u32);
+        // tfdt：这个分片从媒体的哪一刻开始（跨分片必须连续）。
+        // 超过 32 位时用 version 1（64 位 baseMediaDecodeTime），否则会回绕成
+        // 一个很小的时间戳，播放器在长片/高时基（如 1e9）后段直接跳回开头。
+        let frag_start = t.frag_start_dts.unwrap_or(0).max(0) as u64;
+        let tfdt_version = if frag_start > u32::MAX as u64 { 1 } else { 0 };
+        let tfdt_at = full_box_open(&mut w, b"tfdt", tfdt_version, 0);
+        if tfdt_version == 1 {
+            w.u64_be(frag_start);
+        } else {
+            w.u32_be(frag_start as u32);
+        }
         box_close(&mut w, tfdt_at);
-        // trun：逐条写时长/大小/标志/合成偏移
-        let trun_at = full_box_open(&mut w, b"trun", 0, 0x0001 | 0x0100 | 0x0200 | 0x0400 | 0x0800);
+        // trun：逐条写时长/大小/标志/合成偏移。
+        // 合成偏移的有符号性由 trun version 决定：version 0 是无符号、version 1
+        // 是有符号。B 帧重排时 cts 常为负；旧实现固定写 version 0 并把负数
+        // 强转成 u32（0xFFFF_xxxx），符合规范的解析器会读成四十多亿刻度，
+        // 时间轴整段错乱。这里按是否出现负偏移选择 version。
+        let signed_cts = t.samples.iter().any(|s| s.cts < 0);
+        let trun_at = full_box_open(
+            &mut w,
+            b"trun",
+            if signed_cts { 1 } else { 0 },
+            0x0001 | 0x0100 | 0x0200 | 0x0400 | 0x0800,
+        );
         w.u32_be(t.samples.len() as u32);
         w.u32_be(data_offset_of(i) as u32);
         for s in &t.samples {
@@ -2563,6 +2617,25 @@ mod tests {
     }
 
     #[test]
+    fn fragmented_edit_onset_beyond_i32_uses_elst_version_1() {
+        // 30k 时基下 80000 秒 = 2.4e9 刻度，越过有符号 32 位；v0 的 media_time
+        // 会写成一个负数，播放器直接认成空编辑/无效。必须升到 v1 写 64 位。
+        let mut m = Mp4Muxer::new();
+        m.set_edit_onset_us(80_000_000_000);
+        m.set_tracks(&[video_track()]).unwrap();
+        m.write_packet(&video_packet(0, true)).unwrap();
+        let data = m.finish().unwrap();
+        let pos = data
+            .windows(4)
+            .position(|w| w == b"elst")
+            .expect("裁剪必须写编辑列表");
+        let elst = &data[pos + 4..];
+        assert_eq!(elst[0], 1, "media_time 越过 i32 必须用 elst v1");
+        let media_time = u64::from_be_bytes(elst[16..24].try_into().unwrap());
+        assert_eq!(media_time, 2_400_000_000);
+    }
+
+    #[test]
     fn empty_muxer_still_produces_a_valid_header() {
         // 一条采样都没有时也要产出"能被解析出轨道"的文件（合并失败的边界场景）
         let mut m = Mp4Muxer::new();
@@ -2904,5 +2977,23 @@ mod tests {
             let p = d.next_packet().unwrap().unwrap();
             assert_eq!(p.data, flac_packet(0).data, "FLAC 裸帧必须原样搬");
         }
+    }
+
+    #[test]
+    fn sidx_duration_overflow_is_an_error_not_a_silent_clamp() {
+        // 时基 1e9，分片设成 6 秒：两条 3 秒采样让分片跨度 6e9 刻度 > u32::MAX。
+        // 旧实现把 sidx 的 subsegment_duration clamp 成 u32::MAX，索引时长直接错。
+        let mut t = video_track();
+        t.timebase = Timebase::new(1_000_000_000);
+        let mut m = Mp4Muxer::new();
+        m.set_fragment_duration_us(6_000_000);
+        m.set_tracks(&[t]).unwrap();
+        let mut p1 = video_packet(0, true);
+        p1.duration = 3_000_000_000;
+        m.write_packet(&p1).unwrap();
+        let mut p2 = video_packet(3_000_000_000, false);
+        p2.duration = 3_000_000_000;
+        let e = m.write_packet(&p2).expect_err("跨度超过 32 位的 sidx 时长必须报错");
+        assert!(matches!(e, MediaError::Container(_)), "实际错误：{e}");
     }
 }

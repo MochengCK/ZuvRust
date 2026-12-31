@@ -37,7 +37,10 @@ impl TrackTimebase {
         if self.ticks_per_second == 0 {
             return 0;
         }
-        ((ticks as i128) * 1_000_000 / self.ticks_per_second as i128) as i64
+        // i128 中间量再夹到 i64：异常时间戳（如 i64::MAX 配 1 Hz 时基）不能让
+        // `as i64` 回绕成负数，否则跨轨排序与 span 相减都会错乱/溢出。
+        ((ticks as i128) * 1_000_000 / self.ticks_per_second as i128)
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
 }
 
@@ -171,7 +174,7 @@ impl Interleaver {
                 .any(|id| !self.finished.contains(&id) && self.pending.get(&id).map(|q| q.is_empty()).unwrap_or(true));
             if waiting {
                 let (min_us, max_us) = self.pending_span();
-                if max_us - min_us <= self.window_us {
+                if max_us.saturating_sub(min_us) <= self.window_us {
                     return;
                 }
                 // 跨度太大：再等下去只会让内存越堆越多，照现有信息输出
@@ -382,5 +385,19 @@ mod tests {
         assert!(it.pop().is_none());
         it.flush();
         assert!(it.drain_all().is_empty());
+    }
+
+    #[test]
+    fn extreme_timestamps_do_not_overflow_the_interleaver() {
+        let tracks = vec![track(1, MediaKind::Video, 1), track(2, MediaKind::Audio, 1)];
+        let mut it = Interleaver::with_window_us(&tracks, 1_000);
+        // 极端刻度能塞进 i64，但换算成微秒会超过 i64；旧实现 `as i64` 回绕后
+        // span 相减还会溢出。现在必须被夹紧、可比较、不 panic。
+        it.push(pkt(1, i64::MAX, i64::MAX, 1)).unwrap();
+        it.push(pkt(2, i64::MIN, i64::MIN, 1)).unwrap();
+        let out = it.drain_all();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].track_id, 2, "负时间戳必须排在最大时间戳之前");
+        assert_eq!(out[1].track_id, 1);
     }
 }

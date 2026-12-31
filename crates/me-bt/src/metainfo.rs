@@ -240,17 +240,25 @@ impl MetaInfo {
     }
 
     /// 落盘用的相对路径。
+    ///
+    /// 种子里 `name` / `files[].path` 是**外部输入**，不能直接当磁盘路径用：
+    /// `..`、绝对路径、反斜杠、盘符冒号、NUL 都能把文件写到下载目录之外
+    /// （经典的路径穿越漏洞）。这里按段清洗：非法分隔符/控制字符/冒号替换为 `_`，
+    /// `""` / `.` / `..` 整段替换为 `_`，保证结果永远是一组普通相对路径段。
+    /// 展示用的原始 `path` 字段保持不变，只有落盘用的 `relative_path` 被清洗。
     pub fn relative_path(&self, f: &FileEntry) -> String {
+        let clean_file = sanitize_relative_path(&f.path);
         if self.is_multi_file {
-            if self.name.is_empty() {
-                f.path.clone()
+            let clean_name = sanitize_path_component(&self.name);
+            if clean_name.is_empty() {
+                clean_file
             } else {
-                format!("{}/{}", self.name, f.path)
+                format!("{clean_name}/{clean_file}")
             }
         } else {
             // 单文件种子的"相对路径"就是文件名，前面**不要**再套一层目录名，
             // 否则会和绝大多数客户端（以及用户的预期）不一致。
-            f.path.clone()
+            clean_file
         }
     }
 
@@ -283,6 +291,37 @@ impl MetaInfo {
             "files": files,
         })
     }
+}
+
+/// 清洗单个路径段：去掉任何能改变目录层级或文件系统语义的字符。
+fn sanitize_path_component(part: &str) -> String {
+    let mut out = String::with_capacity(part.len());
+    for ch in part.chars() {
+        if ch == '/' || ch == '\\' || ch == '\0' || ch == ':' || ch.is_control() {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    // Windows 会忽略段尾的空格与点（`.. ` 等价于 `..`），统一去掉尾随点/空格；
+    // 去掉后为空或是 `.` / `..` 的段一律变成 `_`。
+    let trimmed = out.trim_end_matches([' ', '.']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "_".to_string();
+    }
+    trimmed.to_string()
+}
+
+/// 清洗整条相对路径（按 `/` 分段后逐段清洗并重新用 `/` 连接）。
+fn sanitize_relative_path(path: &str) -> String {
+    let parts: Vec<String> = path
+        .split('/')
+        .map(sanitize_path_component)
+        .collect();
+    if parts.is_empty() || parts.iter().all(|p| p == "_") && path.is_empty() {
+        return "_".to_string();
+    }
+    parts.join("/")
 }
 
 /// 磁力链接（BEP 9 的 `xt=urn:btih:` 形态）。
@@ -970,4 +1009,41 @@ mod tests {
         // 长度对但含非法字符
         assert!(base32_decode("1AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").is_none());
     }
+    #[test]
+    fn relative_path_sanitizes_traversal_and_unsafe_components() {
+        let mut m = MetaInfo {
+            info_hash: [0u8; 20],
+            name: "../evil".to_string(),
+            piece_length: 16,
+            piece_hashes: vec![[0u8; 20]],
+            files: vec![FileEntry {
+                path: "../../etc/passwd".to_string(),
+                length: 16,
+                offset: 0,
+            }],
+            total_length: 16,
+            is_multi_file: true,
+            private: true,
+            announce: vec![],
+            comment: None,
+            created_by: None,
+            creation_date: None,
+        };
+        let rel = m.relative_path(&m.files[0]);
+        assert!(
+            rel.split('/').all(|p| p != ".." && p != "." && !p.is_empty()),
+            "相对路径不能含空段/./..：{rel}"
+        );
+        assert_eq!(rel, ".._evil/_/_/etc/passwd");
+        // 反斜杠与 Windows 盘符同样不能出现在落盘路径里
+        m.files[0].path = "C:\\Windows\\system32\\a.dll".to_string();
+        let rel = m.relative_path(&m.files[0]);
+        assert!(!rel.contains('\\') && !rel.contains(':'), "{rel}");
+        assert_eq!(rel, ".._evil/C__Windows_system32_a.dll");
+        // 单文件：name 是 "../../x"，只取文件路径并清洗
+        m.is_multi_file = false;
+        m.files[0].path = "..".to_string();
+        assert_eq!(m.relative_path(&m.files[0]), "_");
+    }
+
 }

@@ -340,7 +340,7 @@ impl MpegAudioDemuxer {
                 bytes as i128 * 8 * 1_000_000 / (first.bitrate_kbps as i128 * 1000)
             }),
         }
-        .map(|d| d as i64);
+        .map(|d| d.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64);
 
         let total_samples = match (xing.frames, duration_us) {
             (Some(frames), _) if frames > 0 => Some(frames.saturating_mul(first.samples as u64)),
@@ -352,7 +352,8 @@ impl MpegAudioDemuxer {
 
         // 平均码率：有字节数与时长就用"字节 ÷ 时长"（VBR 文件的真平均），否则用第一帧的
         let avg_bitrate = match (xing.bytes.or(audio_bytes), duration_us) {
-            (Some(bytes), Some(us)) if us > 0 => (bytes as u128 * 8 * 1_000_000 / us as u128) as u64,
+            (Some(bytes), Some(us)) if us > 0 => (bytes as u128 * 8 * 1_000_000 / us as u128)
+                .min(u128::from(u64::MAX)) as u64,
             _ => first.bitrate_kbps as u64 * 1000,
         };
 
@@ -462,10 +463,13 @@ impl MpegAudioDemuxer {
                 self.audio_start + off.clamp(0, bytes as i128) as u64
             }
             _ => {
-                // 没有时长（直播/流式）：按"平均一帧多少字节"折
-                let frames = want as u64 * self.first.sample_rate as u64 / 1_000_000
-                    / self.first.samples as u64;
-                self.audio_start + frames * self.avg_frame_len()
+                // 没有时长（直播/流式）：按"平均一帧多少字节"折。
+                // 极端 seek 目标用 u128 + saturating 计算，不能溢出回绕成错误的偏移。
+                let frames = (want as u128 * self.first.sample_rate as u128 / 1_000_000
+                    / self.first.samples as u128)
+                    .min(u128::from(u64::MAX)) as u64;
+                self.audio_start
+                    .saturating_add(frames.saturating_mul(self.avg_frame_len()))
             }
         };
         let pos = match self.total_bytes {
@@ -482,10 +486,11 @@ impl MpegAudioDemuxer {
             }
             _ => {
                 let frames = self.pos.saturating_sub(self.audio_start) / self.avg_frame_len();
-                frames * self.first.samples as u64
+                frames.saturating_mul(self.first.samples as u64)
             }
         };
-        Ok((self.samples_out as i128 * 1_000_000 / self.first.sample_rate as i128) as i64)
+        Ok((self.samples_out as i128 * 1_000_000 / self.first.sample_rate as i128)
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
     }
 
     /// 平均一帧多少字节（没有时长时的 seek 折算用）。

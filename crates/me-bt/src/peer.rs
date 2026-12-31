@@ -456,15 +456,34 @@ impl ExtendedHandshake {
         if let Some(d) = v.get("m").and_then(|x| x.as_dict()) {
             for (k, val) in d {
                 // 扩展名一定是 ASCII；非法 UTF-8 的键直接丢掉（不认识它也用不了）。
+                // BEP 10：扩展 id 0 是握手消息保留值，合法 id 只有 1..=255。
+                // 旧实现把负数钳成 0、把 >255 钳成 255 —— 都会把对面声明的
+                // 扩展映射到错误的消息 id（发出去的请求会被当成握手或被忽略）。
+                // 非法 id 应当整条丢弃，而不是"钳进一个看起来合法的值"。
                 if let (Ok(name), Some(n)) = (String::from_utf8(k.clone()), val.as_int()) {
-                    m.insert(name, n.clamp(0, 255) as u8);
+                    if let Ok(id) = u8::try_from(n) {
+                        if id != 0 {
+                            m.insert(name, id);
+                        }
+                    }
                 }
             }
         }
+        // metadata_size 必须为正数（BEP 9）；负数/0/超出 u32 都是非法声明，
+        // 当作"对面没给"处理，而不是钳成 Some(0) 让上层算出 0 个分块。
+        let metadata_size = v
+            .get_int("metadata_size")
+            .and_then(|x| u32::try_from(x).ok())
+            .filter(|&x| x > 0);
+        // reqq 是请求队列深度；负数/0 没有意义，同样丢弃（不钳成 0）。
+        let reqq = v
+            .get_int("reqq")
+            .and_then(|x| u32::try_from(x).ok())
+            .filter(|&x| x > 0);
         Ok(Self {
             m,
-            metadata_size: v.get_int("metadata_size").map(|x| x.max(0) as u32),
-            reqq: v.get_int("reqq").map(|x| x.max(0) as u32),
+            metadata_size,
+            reqq,
             v: v.get_str("v"),
         })
     }
@@ -523,22 +542,23 @@ impl MetadataMessage {
         let piece = v
             .get_int("piece")
             .ok_or_else(|| MediaError::protocol("ut_metadata 消息缺少 piece"))?;
-        if piece < 0 {
-            return Err(MediaError::protocol("ut_metadata 的 piece 为负"));
-        }
-        let piece = piece as u32;
+        let piece = u32::try_from(piece)
+            .map_err(|_| MediaError::protocol(format!("ut_metadata 的 piece 超出范围: {piece}")))?;
         match msg_type {
             0 => Ok(MetadataMessage::Request(piece)),
             1 => {
                 let total_size = v
                     .get_int("total_size")
                     .ok_or_else(|| MediaError::protocol("ut_metadata data 缺少 total_size"))?;
-                if total_size < 0 {
-                    return Err(MediaError::protocol("ut_metadata 的 total_size 为负"));
+                let total_size = u32::try_from(total_size).map_err(|_| {
+                    MediaError::protocol(format!("ut_metadata 的 total_size 非法: {total_size}"))
+                })?;
+                if total_size == 0 {
+                    return Err(MediaError::protocol("ut_metadata 的 total_size 不能为 0"));
                 }
                 Ok(MetadataMessage::Data {
                     piece,
-                    total_size: total_size as u32,
+                    total_size,
                     data: b[used..].to_vec(),
                 })
             }
@@ -904,11 +924,28 @@ mod tests {
         m.insert(b"broken".to_vec(), BValue::Bytes(b"not-an-int".to_vec()));
         m.insert(vec![0xff, 0xfe], BValue::Int(9));
         d.insert(b"m".to_vec(), BValue::Dict(m));
-        d.insert(b"metadata_size".to_vec(), BValue::Int(-5)); // 负数钳成 0
+        d.insert(b"metadata_size".to_vec(), BValue::Int(-5)); // 非法：应当丢弃
+        d.insert(b"reqq".to_vec(), BValue::Int(0)); // 非法：应当丢弃
         let back = ExtendedHandshake::parse(&BValue::Dict(d).encode()).unwrap();
         assert_eq!(back.m.len(), 1);
         assert_eq!(back.m["ut_metadata"], 3);
-        assert_eq!(back.metadata_size, Some(0));
+        assert_eq!(back.metadata_size, None, "负数 metadata_size 不能钳成 Some(0)");
+        assert_eq!(back.reqq, None, "0 reqq 应当丢弃");
+
+        // 扩展 id 0（握手保留）与 >255 的越界 id 必须整条丢弃，不能钳成 0/255
+        let mut d = BTreeMap::new();
+        let mut m = BTreeMap::new();
+        m.insert(b"ut_metadata".to_vec(), BValue::Int(0));
+        m.insert(b"ut_pex".to_vec(), BValue::Int(300));
+        m.insert(b"ut_holepunch".to_vec(), BValue::Int(5));
+        d.insert(b"m".to_vec(), BValue::Dict(m));
+        d.insert(b"metadata_size".to_vec(), BValue::Int(0));
+        d.insert(b"reqq".to_vec(), BValue::Int(1i64 << 40));
+        let back = ExtendedHandshake::parse(&BValue::Dict(d).encode()).unwrap();
+        assert_eq!(back.m.len(), 1);
+        assert_eq!(back.m["ut_holepunch"], 5);
+        assert_eq!(back.metadata_size, None);
+        assert_eq!(back.reqq, None);
     }
 
     #[test]
@@ -941,6 +978,8 @@ mod tests {
         assert!(MetadataMessage::parse(b"d8:msg_typei0ee").is_err());
         // piece 为负
         assert!(MetadataMessage::parse(b"d8:msg_typei0e5:piecei-1ee").is_err());
+        // data 的 total_size 不能为 0
+        assert!(MetadataMessage::parse(b"d8:msg_typei1e5:piecei0e10:total_sizei0ee").is_err());
     }
 
     #[test]

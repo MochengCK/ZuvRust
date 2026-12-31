@@ -25,6 +25,11 @@ use me_core::error::{MediaError, Result};
 use crate::url;
 use crate::xml::{self, XmlNode};
 
+/// 单次展开允许生成的最大分片数。真实点播/直播清单远小于这个量级
+/// （24 小时 × 1 秒/段 = 86400），但畸形 MPD 可以写 `r=9223372036854775807`
+/// 或超大 `mediaPresentationDuration`，无上限展开会直接吃光内存。
+pub const MAX_SEGMENTS: usize = 200_000;
+
 // ---------------------------------------------------------------------------
 // 数据模型
 // ---------------------------------------------------------------------------
@@ -55,6 +60,11 @@ pub struct Period {
     pub duration_us: Option<i64>,
     pub base_urls: Vec<String>,
     pub adaptations: Vec<AdaptationSet>,
+    /// Period 层的 `SegmentTemplate`（若写了）。下层 AdaptationSet / Representation
+    /// 没有自己的模板时按 DASH 规范逐层继承。
+    pub segment_template: Option<SegmentTemplate>,
+    /// Period 层的 `SegmentList`（若写了）。
+    pub segment_list: Option<SegmentList>,
 }
 
 /// 一个 AdaptationSet（一组内容相同、编码不同的 Representation）。
@@ -121,8 +131,12 @@ pub struct TimelineEntry {
 /// `SegmentList`：把分片地址逐条列出来。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SegmentList {
-    /// `SegmentList@duration`（微秒）。规范里它是 `@duration` 属性（秒的小数写法），
-    /// 有些清单把它写在 `<SegmentDuration>` 子元素里，两种都认。
+    /// `SegmentList@duration` 换算后的微秒数。
+    ///
+    /// 规范（MPEG-DASH 5.3.9.2）里 `@duration` 是**以 `@timescale` 为单位的无符号整数
+    /// 刻度**（与 `SegmentTemplate@duration` 同义）；部分老工具写成 ISO 8601 秒
+    /// （`PT4S`）或 `<SegmentDuration>` 子元素，这里三种写法都认：数字按刻度换微秒，
+    /// 以 `P` 开头的按 ISO 8601 时长解析。
     pub duration_us: Option<i64>,
     pub timescale: u64,
     pub urls: Vec<String>,
@@ -170,7 +184,9 @@ fn parse_duration_us(s: &str) -> Result<i64> {
     let mut total_us: i64 = 0;
     let mut num = String::new();
     let mut in_time = false;
+    let mut seen_t = false;
     let mut saw_any = false;
+    let mut saw_time = false;
 
     for c in rest.chars() {
         match c {
@@ -178,28 +194,47 @@ fn parse_duration_us(s: &str) -> Result<i64> {
                 if !num.is_empty() {
                     return Err(MediaError::protocol(format!("ISO 8601 时长里 T 的位置不对: {t}")));
                 }
+                if seen_t {
+                    return Err(MediaError::protocol(format!("ISO 8601 时长里出现了多个 T: {t}")));
+                }
+                seen_t = true;
                 in_time = true;
             }
             '0'..='9' | '.' | ',' => num.push(if c == ',' { '.' } else { c }),
             'D' | 'd' => {
-                total_us += whole_days(&num, t)?;
+                let add = whole_days(&num, t)?;
+                total_us = total_us.checked_add(add).ok_or_else(|| {
+                    MediaError::protocol(format!("ISO 8601 时长累加溢出: {t}"))
+                })?;
                 num.clear();
                 saw_any = true;
             }
             'H' | 'h' if in_time => {
-                total_us += scale_us(&num, 3_600_000_000, t)?;
+                let add = scale_us(&num, 3_600_000_000, t)?;
+                total_us = total_us.checked_add(add).ok_or_else(|| {
+                    MediaError::protocol(format!("ISO 8601 时长累加溢出: {t}"))
+                })?;
                 num.clear();
                 saw_any = true;
+                saw_time = true;
             }
             'M' | 'm' if in_time => {
-                total_us += scale_us(&num, 60_000_000, t)?;
+                let add = scale_us(&num, 60_000_000, t)?;
+                total_us = total_us.checked_add(add).ok_or_else(|| {
+                    MediaError::protocol(format!("ISO 8601 时长累加溢出: {t}"))
+                })?;
                 num.clear();
                 saw_any = true;
+                saw_time = true;
             }
             'S' | 's' if in_time => {
-                total_us += scale_us(&num, 1_000_000, t)?;
+                let add = scale_us(&num, 1_000_000, t)?;
+                total_us = total_us.checked_add(add).ok_or_else(|| {
+                    MediaError::protocol(format!("ISO 8601 时长累加溢出: {t}"))
+                })?;
                 num.clear();
                 saw_any = true;
+                saw_time = true;
             }
             'Y' | 'y' | 'M' | 'm' => {
                 return Err(MediaError::Unsupported(format!(
@@ -221,14 +256,35 @@ fn parse_duration_us(s: &str) -> Result<i64> {
     if !saw_any {
         return Err(MediaError::protocol(format!("ISO 8601 时长里没有任何时间量: {t}")));
     }
+    if seen_t && !saw_time {
+        return Err(MediaError::protocol(format!(
+            "ISO 8601 时长里 T 后面没有任何时间单位: {t}"
+        )));
+    }
     Ok(total_us)
 }
 
 fn whole_days(num: &str, full: &str) -> Result<i64> {
+    if num.is_empty() {
+        return Err(MediaError::protocol(format!(
+            "ISO 8601 时长里缺少数值: {full}"
+        )));
+    }
     let d: f64 = num
         .parse()
         .map_err(|_| MediaError::protocol(format!("ISO 8601 时长里的天数非法: {full}")))?;
-    Ok((d * 86_400_000_000.0).round() as i64)
+    if !d.is_finite() || d < 0.0 {
+        return Err(MediaError::protocol(format!(
+            "ISO 8601 时长里的天数不是有限非负数: {full}"
+        )));
+    }
+    let us = (d * 86_400_000_000.0).round();
+    if !us.is_finite() || us > i64::MAX as f64 {
+        return Err(MediaError::protocol(format!(
+            "ISO 8601 时长的天数换算成微秒后溢出: {full}"
+        )));
+    }
+    Ok(us as i64)
 }
 
 /// `num`（小数秒形式的数值）× 单位微秒。这里只做一次浮点乘法，结果立刻取整，
@@ -242,7 +298,18 @@ fn scale_us(num: &str, unit_us: i64, full: &str) -> Result<i64> {
     let v: f64 = num
         .parse()
         .map_err(|_| MediaError::protocol(format!("ISO 8601 时长里的数值非法: {full}")))?;
-    Ok((v * unit_us as f64).round() as i64)
+    if !v.is_finite() || v < 0.0 {
+        return Err(MediaError::protocol(format!(
+            "ISO 8601 时长里的数值不是有限非负数: {full}"
+        )));
+    }
+    let us = (v * unit_us as f64).round();
+    if !us.is_finite() || us > i64::MAX as f64 {
+        return Err(MediaError::protocol(format!(
+            "ISO 8601 时长换算成微秒后溢出: {full}"
+        )));
+    }
+    Ok(us as i64)
 }
 
 /// 解析属性里的整数（刻度、时基、带宽都用它）。
@@ -343,47 +410,76 @@ impl SegmentTemplate {
         bandwidth: u64,
         period_duration_ticks: Option<u64>,
     ) -> Vec<(String, u64, u64)> {
+        self.media_urls_bounded(rep_id, bandwidth, period_duration_ticks, MAX_SEGMENTS)
+            .unwrap_or_default()
+    }
+
+    /// 同 [`SegmentTemplate::media_urls`]，但展开超过 `max_segments` 或时间刻度
+    /// 溢出时返回错误而不是生成超大表/回绕（上游必须用这个版本，不能静默截断）。
+    pub fn media_urls_bounded(
+        &self,
+        rep_id: &str,
+        bandwidth: u64,
+        period_duration_ticks: Option<u64>,
+        max_segments: usize,
+    ) -> Result<Vec<(String, u64, u64)>> {
         let Some(media) = self.media.as_deref() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let mut out = Vec::new();
         let mut number = self.start_number;
 
         if !self.timeline.is_empty() {
-            for (start, duration) in self.expand_timeline(period_duration_ticks) {
+            for (start, duration) in self.expand_timeline_bounded(period_duration_ticks, max_segments)? {
                 out.push((
                     fill_template(media, rep_id, bandwidth, Some(number), Some(start)),
                     start,
                     duration,
                 ));
-                number += 1;
+                number = number
+                    .checked_add(1)
+                    .ok_or_else(|| MediaError::protocol("DASH 分片编号溢出 u64"))?;
             }
-            return out;
+            return Ok(out);
         }
 
         let Some(dur) = self.duration else {
             // 既没有 timeline 又没有 duration：算不出任何一段。返回空表比编一个
             // 假的时长好 —— 上层看到空表就能明确报"这份清单没法播"。
-            return Vec::new();
+            return Ok(Vec::new());
         };
         if dur == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         // 用 SegmentTemplate@duration 时必须知道总时长才能知道有几段。
         // Period 时长未知（直播常见）时按 0 段返回，等清单更新后再来。
         let Some(total) = period_duration_ticks else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        let count = total / dur;
+        // 段数要向上取整：Period 总时长不是 dur 的整数倍时，最后一段虽然更短
+        // 但仍然存在（旧实现 floor 会静默丢掉片尾最后一小段，播放直接提前结束）。
+        let count_u128 = (total as u128 + dur as u128 - 1) / dur as u128;
+        if count_u128 > max_segments as u128 {
+            return Err(MediaError::protocol(format!(
+                "DASH 清单展开出 {count_u128} 个分片，超过上限 {max_segments}（清单时长或分片时长异常）"
+            )));
+        }
+        let count = count_u128 as u64;
         for i in 0..count {
-            let start = i * dur;
+            let start = i
+                .checked_mul(dur)
+                .ok_or_else(|| MediaError::protocol("DASH 分片起始刻度溢出 u64"))?;
+            let num = self
+                .start_number
+                .checked_add(i)
+                .ok_or_else(|| MediaError::protocol("DASH 分片编号溢出 u64"))?;
             out.push((
-                fill_template(media, rep_id, bandwidth, Some(self.start_number + i), Some(start)),
+                fill_template(media, rep_id, bandwidth, Some(num), Some(start)),
                 start,
                 dur,
             ));
         }
-        out
+        Ok(out)
     }
 
     /// 初始化段地址（`$RepresentationID$` / `$Bandwidth$`；`$Number$` 与 `$Time$` 在这里没有意义）。
@@ -398,6 +494,17 @@ impl SegmentTemplate {
     /// 推算次数；推不出来时按"不重复"处理 —— 这一段自身的 `d` 是明确的，
     /// 丢掉它反而丢信息，但**绝不猜一个次数**：猜错会让后面所有时间戳整体错位。
     pub fn expand_timeline(&self, period_duration_ticks: Option<u64>) -> Vec<(u64, u64)> {
+        self.expand_timeline_bounded(period_duration_ticks, MAX_SEGMENTS)
+            .unwrap_or_default()
+    }
+
+    /// 同 [`SegmentTemplate::expand_timeline`]，但分片数超过 `max_segments` 或
+    /// 时间刻度累加溢出时返回错误（避免 `r` 巨大或时长巨大导致 OOM/回绕）。
+    pub fn expand_timeline_bounded(
+        &self,
+        period_duration_ticks: Option<u64>,
+        max_segments: usize,
+    ) -> Result<Vec<(u64, u64)>> {
         let mut out = Vec::new();
         let mut cursor: u64 = 0;
         for entry in &self.timeline {
@@ -407,24 +514,42 @@ impl SegmentTemplate {
             }
             // 显式 `t` 优先（规范允许它与上一段结尾不连续，比如中间有空洞）。
             let mut start = entry.start.unwrap_or(cursor);
-            let reps = if entry.repeat < 0 {
+            let reps: u64 = if entry.repeat < 0 {
                 match period_duration_ticks {
-                    Some(total) if total > start => (total - start) / entry.duration,
-                    // Period 时长未知（或已经走到末尾）：推不出次数就按"不重复"处理。
-                    // 这一段自身的 `d` 是明确的，丢掉它反而丢信息；
-                    // 但绝不猜一个次数 —— 猜错会让后面所有时间戳整体错位。
-                    _ => 1,
+                    // r=-1 要覆盖到 Period 结束：最后一段只要起点 < total 就存在，
+                    // 即使它的 d 超出剩余时长（部分末段）。向上取整，不能 floor。
+                    Some(total) if total > start => {
+                        let remain = (total - start) as u128;
+                        let d = entry.duration as u128;
+                        ((remain + d - 1) / d).min(u64::MAX as u128) as u64
+                    }
+                    // 已知 Period 总时长且这段的起点已经到/超过末尾：没有这一段。
+                    // 旧实现落进 `_ => 1`，会凭空多出一个超出 Period 的幻影分片。
+                    Some(_) => 0,
+                    // Period 时长未知：推不出次数就按"不重复"处理。
+                    None => 1,
                 }
             } else {
-                entry.repeat as u64 + 1
+                // repeat >= 0：条目数 = repeat + 1，i64::MAX + 1 仍在 u64 内。
+                (entry.repeat as u64)
+                    .checked_add(1)
+                    .ok_or_else(|| MediaError::protocol("SegmentTimeline@r 溢出"))?
             };
+            if reps > (max_segments - out.len()) as u64 {
+                return Err(MediaError::protocol(format!(
+                    "SegmentTimeline 展开出的分片数超过上限 {max_segments}（r={} 或 Period 时长异常）",
+                    entry.repeat
+                )));
+            }
             for _ in 0..reps {
                 out.push((start, entry.duration));
-                start += entry.duration;
+                start = start
+                    .checked_add(entry.duration)
+                    .ok_or_else(|| MediaError::protocol("SegmentTimeline 时间刻度溢出 u64"))?;
             }
             cursor = start;
         }
-        out
+        Ok(out)
     }
 }
 
@@ -588,20 +713,29 @@ pub fn parse_mpd(text: &str, base_url: &str) -> Result<Mpd> {
             Some(v) => Some(parse_duration_us(v)?),
             None => None,
         };
-        cursor_us = start_us + duration_us.unwrap_or(0);
+        cursor_us = start_us.saturating_add(duration_us.unwrap_or(0));
 
         let period_base = apply_base(&mpd_base, p, &base_url_texts(p));
+        // Period 层也可以写 SegmentTemplate / SegmentList（规范允许，常见于整份
+        // 清单统一模板的写法）；它们必须向下继承给 AdaptationSet 和 Representation。
+        let period_template = parse_segment_template(p)?;
+        let period_list = parse_segment_list(p, &period_base)?;
         let mut period = Period {
             id: p.attr("id").map(|s| s.to_string()),
             start_us,
             duration_us,
             base_urls: vec![period_base.clone()],
             adaptations: Vec::new(),
+            segment_template: period_template.clone(),
+            segment_list: period_list.clone(),
         };
         for a in p.children_named("AdaptationSet") {
-            period
-                .adaptations
-                .push(parse_adaptation_set(a, &period_base)?);
+            period.adaptations.push(parse_adaptation_set(
+                a,
+                &period_base,
+                period_template.as_ref(),
+                period_list.as_ref(),
+            )?);
         }
         mpd.periods.push(period);
     }
@@ -613,7 +747,12 @@ pub fn parse_mpd(text: &str, base_url: &str) -> Result<Mpd> {
     Ok(mpd)
 }
 
-fn parse_adaptation_set(node: &XmlNode, base: &str) -> Result<AdaptationSet> {
+fn parse_adaptation_set(
+    node: &XmlNode,
+    base: &str,
+    inherited_template: Option<&SegmentTemplate>,
+    inherited_list: Option<&SegmentList>,
+) -> Result<AdaptationSet> {
     let base = apply_base(base, node, &base_url_texts(node));
     let declared = node.attr("contentType");
     let mime = node.attr("mimeType").map(|s| s.to_string());
@@ -639,8 +778,8 @@ fn parse_adaptation_set(node: &XmlNode, base: &str) -> Result<AdaptationSet> {
         width: attr_u32(node, "width"),
         height: attr_u32(node, "height"),
         representations: Vec::new(),
-        segment_template: parse_segment_template(node)?,
-        segment_list: parse_segment_list(node, &base)?,
+        segment_template: parse_segment_template(node)?.or_else(|| inherited_template.cloned()),
+        segment_list: parse_segment_list(node, &base)?.or_else(|| inherited_list.cloned()),
     };
 
     for r in node.children_named("Representation") {
@@ -712,11 +851,22 @@ fn parse_segment_list(node: &XmlNode, base: &str) -> Result<Option<SegmentList>>
         return Ok(None);
     };
     let timescale = attr_u64(l, "timescale").unwrap_or(1).max(1);
+    // 规范写法是刻度整数（如 timescale="1000" duration="2000"）；兼容 ISO 8601 时长。
+    let parse_duration_value = |raw: &str| -> Result<i64> {
+        let t = raw.trim();
+        if t.starts_with('P') || t.starts_with('p') {
+            return parse_duration_us(t);
+        }
+        let ticks: u64 = t.parse().map_err(|_| {
+            MediaError::protocol(format!("SegmentList@duration 既不是刻度整数也不是 ISO 8601 时长: {t}"))
+        })?;
+        Ok((ticks as u128 * 1_000_000 / timescale as u128).min(i64::MAX as u128) as i64)
+    };
     let duration_us = match l.attr("duration") {
-        Some(v) => Some(parse_duration_us(v)?),
+        Some(v) => Some(parse_duration_value(&v)?),
         // 有些清单把每段时长写成 <SegmentDuration> 子元素（老编码器的写法）
         None => match l.child_text("SegmentDuration") {
-            Some(v) => Some(parse_duration_us(v)?),
+            Some(v) => Some(parse_duration_value(&v)?),
             None => None,
         },
     };
@@ -741,8 +891,9 @@ fn parse_segment_list(node: &XmlNode, base: &str) -> Result<Option<SegmentList>>
 impl SegmentList {
     /// 每段时长（刻度）；`duration_us` 未知时按 `timescale` 反推。
     pub fn segment_duration_ticks(&self) -> Option<u64> {
-        self.duration_us
-            .map(|us| (us as u128 * self.timescale as u128 / 1_000_000) as u64)
+        self.duration_us.map(|us| {
+            ((us.max(0) as u128 * self.timescale as u128 / 1_000_000).min(u64::MAX as u128)) as u64
+        })
     }
 
     /// 把所有分片按时长串成 `(URL, 起始刻度, 时长刻度)`。
@@ -753,7 +904,7 @@ impl SegmentList {
         self.urls
             .iter()
             .enumerate()
-            .map(|(i, u)| (u.clone(), i as u64 * dur, dur))
+            .map(|(i, u)| (u.clone(), (i as u64).saturating_mul(dur), dur))
             .collect()
     }
 }
@@ -821,7 +972,10 @@ impl Mpd {
     /// Period 没写 `@duration` 时退用 MPD 的 `mediaPresentationDuration`（点播常见写法）。
     pub fn period_duration_ticks(&self, period: &Period, timescale: u64) -> Option<u64> {
         let us = period.duration_us.or(self.duration_us)?;
-        Some((us as u128 * timescale.max(1) as u128 / 1_000_000) as u64)
+        if us < 0 {
+            return None;
+        }
+        Some((us as u128 * timescale.max(1) as u128 / 1_000_000).min(u64::MAX as u128) as u64)
     }
 }
 
@@ -932,6 +1086,31 @@ mod tests {
     }
 
     #[test]
+    fn segment_template_rounds_the_last_partial_segment_up() {
+        let t = SegmentTemplate {
+            media: Some("s-$Number$.m4s".to_string()),
+            duration: Some(2000),
+            timescale: 1000,
+            start_number: 1,
+            ..SegmentTemplate::default()
+        };
+        // 5 秒 / 每段 2 秒：段起点 0、2、4 共 3 段（旧实现 floor 只给 2 段，末尾 1 秒丢）
+        let urls = t.media_urls("v", 1, Some(5000));
+        assert_eq!(urls.len(), 3);
+        assert_eq!(urls[2].0, "s-3.m4s");
+        assert_eq!(urls[2].1, 4000);
+        // 时间轴 r=-1 的末段同样不能 floor 丢掉
+        let tl = SegmentTemplate {
+            media: Some("t-$Time$.m4s".to_string()),
+            timescale: 1000,
+            timeline: vec![TimelineEntry { start: Some(0), duration: 2000, repeat: -1 }],
+            ..SegmentTemplate::default()
+        };
+        let got = tl.expand_timeline(Some(5000));
+        assert_eq!(got, vec![(0, 2000), (2000, 2000), (4000, 2000)]);
+    }
+
+    #[test]
     fn segment_template_without_period_duration_yields_no_segments() {
         let mpd = parse_mpd(
             r#"<MPD type="dynamic"><Period>
@@ -1008,9 +1187,14 @@ mod tests {
         // 推不出次数：保留这一段（它自己的 d 是明确的），但绝不猜次数
         let got = t.expand_timeline(None);
         assert_eq!(got, vec![(500, 1000)]);
-        // 给了 Period 时长就能算：(5000-500)/1000 = 4 段
+        // 给了 Period 时长就能算：覆盖 [500, 5000) 需要 4.5 个 1000 刻度的段
+        // → 向上取整 5 段（最后一段起点 4500 < 5000，是部分末段；旧实现 floor
+        // 会把它整个丢掉，4.5 秒的 Period 只播到 4.5-? 即 4.5 秒内容缺 0.5 秒）
         let got = t.expand_timeline(Some(5000));
-        assert_eq!(got, vec![(500, 1000), (1500, 1000), (2500, 1000), (3500, 1000)]);
+        assert_eq!(
+            got,
+            vec![(500, 1000), (1500, 1000), (2500, 1000), (3500, 1000), (4500, 1000)]
+        );
     }
 
     #[test]
@@ -1277,5 +1461,126 @@ mod tests {
         assert_eq!(mpd.periods[0].start_us, 0);
         // 第二个 Period 没写 start：应当接着上一个的结束
         assert_eq!(mpd.periods[1].start_us, 10_000_000);
+    }
+
+    #[test]
+    fn timeline_repeat_to_end_adds_nothing_once_period_is_exhausted() {
+        let t = SegmentTemplate {
+            media: Some("s-$Time$.m4s".into()),
+            timeline: vec![TimelineEntry { start: Some(8000), duration: 2000, repeat: -1 }],
+            ..Default::default()
+        };
+        // 已知总长 8000，起点正好在末尾：不能再产出一个超界分片
+        assert!(t.expand_timeline(Some(8000)).is_empty());
+        // 起点已经超过总长同理
+        assert!(t.expand_timeline(Some(4000)).is_empty());
+        // 总长未知（直播）仍按"这一段自身保留、不猜次数"
+        assert_eq!(t.expand_timeline(None), vec![(8000, 2000)]);
+    }
+
+    #[test]
+    fn period_level_segment_template_is_inherited_all_the_way_down() {
+        let mpd_text = r#"<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S">
+  <Period>
+    <SegmentTemplate timescale="1000" duration="2000" startNumber="1"
+                     initialization="init-$RepresentationID$.mp4"
+                     media="seg-$RepresentationID$-$Number$.m4s"/>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <Representation id="v0" bandwidth="1000000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let mpd = parse_mpd(mpd_text, BASE).unwrap();
+        let p = &mpd.periods[0];
+        assert!(p.segment_template.is_some(), "Period 层的模板要被解析出来");
+        let set = &p.adaptations[0];
+        assert!(set.segment_template.is_some(), "AdaptationSet 要继承 Period 的模板");
+        let rep = &set.representations[0];
+        let t = rep.segment_template.as_ref().expect("Representation 要继承到模板");
+        let ticks = mpd.period_duration_ticks(p, t.timescale);
+        let urls = t.media_urls(&rep.id, rep.bandwidth, ticks);
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0].0, "seg-v0-1.m4s");
+        assert_eq!(urls[1].0, "seg-v0-2.m4s");
+    }
+
+    #[test]
+    fn segment_list_duration_accepts_timescale_ticks() {
+        // 规范写法：timescale=1000, duration=2000 刻度 = 2 秒/段
+        let mpd = parse_mpd(
+            r#"<MPD type="static" mediaPresentationDuration="PT4S">
+                 <Period>
+                   <AdaptationSet contentType="video" mimeType="video/mp4">
+                     <SegmentList timescale="1000" duration="2000">
+                       <Initialization sourceURL="init.mp4"/>
+                       <SegmentURL media="s0.m4s"/>
+                       <SegmentURL media="s1.m4s"/>
+                     </SegmentList>
+                     <Representation id="v" bandwidth="500000" height="480"/>
+                   </AdaptationSet>
+                 </Period>
+               </MPD>"#,
+            BASE,
+        )
+        .unwrap();
+        let list = mpd.periods[0].adaptations[0].representations[0]
+            .segment_list
+            .as_ref()
+            .unwrap();
+        assert_eq!(list.duration_us, Some(2_000_000));
+        assert_eq!(list.segment_duration_ticks(), Some(2000));
+        let urls = list.media_urls();
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[1].1, 2000, "第二段起点 = 1 × 2000 刻度");
+    }
+
+    #[test]
+    fn absurd_segment_counts_are_rejected_instead_of_allocating_forever() {
+        // r 巨大：超过上限必须报错，而不是 OOM/卡死
+        let huge_repeat = SegmentTemplate {
+            media: Some("s-$Number$.m4s".to_string()),
+            duration: Some(2000),
+            timescale: 1000,
+            timeline: vec![TimelineEntry { start: Some(0), duration: 2000, repeat: i64::MAX }],
+            ..Default::default()
+        };
+        assert!(huge_repeat.expand_timeline_bounded(None, 100).is_err());
+        assert!(huge_repeat.media_urls_bounded("v", 1, None, 100).is_err());
+        // 兼容旧 API 遇到越界时返回空表，不 panic、不生成超大 Vec
+        assert!(huge_repeat.expand_timeline(None).is_empty());
+
+        // duration 寻址、超长 Period：count 超过上限同样报错
+        let by_duration = SegmentTemplate {
+            media: Some("s-$Number$.m4s".to_string()),
+            duration: Some(1),
+            timescale: 1,
+            ..Default::default()
+        };
+        assert!(by_duration.media_urls_bounded("v", 1, Some(10_000), 10).is_err());
+        let ok = by_duration.media_urls_bounded("v", 1, Some(10), 10).unwrap();
+        assert_eq!(ok.len(), 10);
+
+        // 时间刻度累加溢出要报错，不能 debug panic / release 回绕
+        let overflowing = SegmentTemplate {
+            media: Some("s-$Number$.m4s".to_string()),
+            duration: Some(u64::MAX),
+            timeline: vec![TimelineEntry { start: Some(u64::MAX - 1), duration: 10, repeat: 3 }],
+            ..Default::default()
+        };
+        assert!(overflowing.expand_timeline_bounded(None, 100).is_err());
+    }
+
+    #[test]
+    fn iso8601_durations_reject_overflow_and_bad_shapes() {
+        assert!(parse_duration_us("P999999999999999999999D").is_err());
+        assert!(parse_duration_us("PT999999999999999999999S").is_err());
+        assert!(parse_duration_us("P999999999999D").is_err());
+        assert!(parse_duration_us("PT1T2S").is_err());
+        assert!(parse_duration_us("PT1H2").is_err());
+        assert!(parse_duration_us("PT").is_err());
+        assert!(parse_duration_us("P").is_err());
+        // 正常累加不受影响
+        assert_eq!(parse_duration_us("P1DT2H3M4.5S").unwrap(), 93_784_500_000);
     }
 }

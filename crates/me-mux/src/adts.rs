@@ -31,14 +31,17 @@ pub(crate) fn adts_header(asc: &[u8], payload_len: usize) -> Option<Vec<u8>> {
     let aot = (asc[0] >> 3) & 0x1F;
     let sf_index = ((asc[0] & 0x07) << 1) | (asc[1] >> 7);
     let channels = (asc[1] >> 3) & 0x0F;
-    if aot == 0 || sf_index >= 13 {
+    // ADTS 的 profile 只有 2 位（AOT-1），只能表示 Main/LC/SSR/LTP（1..=4）；
+    // 更高 AOT（例如 HE-AAC 的 5）不能靠 `& 0x03` 硬截断成别的档位。
+    // 声道配置也是 3 位，0 表示声道布局在 PCE 里（本引擎未接）。
+    if aot == 0 || aot > 4 || sf_index >= 13 || !(1..=7).contains(&channels) {
         return None;
     }
     let frame_len = 7 + payload_len;
     if frame_len > 0x1FFF {
         return None; // ADTS 的长度字段只有 13 位
     }
-    let profile = (aot - 1) & 0x03;
+    let profile = aot - 1;
     Some(vec![
         0xFF,
         0xF1, // MPEG-4, layer 0, protection_absent
@@ -185,6 +188,17 @@ mod tests {
         m.write_packet(&Packet::new(1, 0, 0, 1024, frame.clone())).unwrap();
         let data = m.finish().unwrap();
         assert_eq!(data, frame, "已经带头的输入要原样写出");
+    }
+
+    #[test]
+    fn rejects_unrepresentable_adts_profile_and_channels() {
+        // AOT=5（HE-AAC）：2 位 profile 装不下，不能悄悄写成 Main
+        assert!(adts_header(&[0x2B, 0x92], 4).is_none());
+        // channel_configuration=8 超出 3 位
+        assert!(adts_header(&[0x12, 0x40], 4).is_none());
+        // 0 声道（PCE）本引擎不支持
+        assert!(adts_header(&[0x12, 0x00], 4).is_none());
+        assert!(adts_header(&[0x12, 0x10], 4).is_some());
     }
 
     #[test]

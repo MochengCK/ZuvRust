@@ -23,6 +23,8 @@ pub struct Route {
     /// 是否支持 Range。真实 CDN 大多数支持，但**不支持 Range 回 200 全量**也是真实行为，
     /// 两种都要能造出来（上层对这两种的处置完全不同）。
     pub supports_range: bool,
+    /// 是否省略 `Content-Length`（分块/连接关闭定界，用来模拟 HEAD 拿不到长度的服务器）。
+    pub omit_content_length: bool,
 }
 
 impl Route {
@@ -31,6 +33,7 @@ impl Route {
             body: body.into(),
             content_type: "application/octet-stream".to_string(),
             supports_range: true,
+            omit_content_length: false,
         }
     }
 
@@ -39,11 +42,18 @@ impl Route {
             body: body.into().into_bytes(),
             content_type: "application/vnd.apple.mpegurl".to_string(),
             supports_range: true,
+            omit_content_length: false,
         }
     }
 
     pub fn no_range(mut self) -> Self {
         self.supports_range = false;
+        self
+    }
+
+    /// 响应里不带 `Content-Length`（HEAD 探不到长度）。
+    pub fn unknown_length(mut self) -> Self {
+        self.omit_content_length = true;
         self
     }
 }
@@ -177,7 +187,7 @@ fn handle_conn(
         let path = target.split(['?', '#']).next().unwrap_or("/").to_string();
         let Some(route) = table.get(&path) else {
             let body = b"not found";
-            let _ = write_head(&mut sock, 404, "Not Found", body.len(), None, None);
+            let _ = write_head(&mut sock, 404, "Not Found", Some(body.len()), None, None);
             let _ = sock.write_all(body);
             return;
         };
@@ -196,7 +206,7 @@ fn handle_conn(
                     &mut sock,
                     206,
                     "Partial Content",
-                    part.len(),
+                    Some(part.len()),
                     Some(&route.content_type),
                     Some(&cr),
                 );
@@ -205,11 +215,12 @@ fn handle_conn(
                 }
             }
             None => {
+                let len = if route.omit_content_length { None } else { Some(route.body.len()) };
                 let _ = write_head(
                     &mut sock,
                     200,
                     "OK",
-                    route.body.len(),
+                    len,
                     Some(&route.content_type),
                     None,
                 );
@@ -219,6 +230,10 @@ fn handle_conn(
             }
         }
         let _ = sock.flush();
+        if route.omit_content_length {
+            // 没有 Content-Length 时响应体以关闭连接定界，处理完这条就结束。
+            return;
+        }
         // **不能在这里 return**：响应头里写了 `Connection: keep-alive`，
         // 关掉连接会让客户端（ureq 的连接池）在下一次复用这条连接时报
         // "Peer disconnected"。继续循环、等下一个请求即可。
@@ -229,11 +244,14 @@ fn write_head(
     sock: &mut TcpStream,
     code: u16,
     reason: &str,
-    len: usize,
+    len: Option<usize>,
     ctype: Option<&str>,
     content_range: Option<&str>,
 ) -> std::io::Result<()> {
-    let mut head = format!("HTTP/1.1 {code} {reason}\r\nContent-Length: {len}\r\n");
+    let mut head = format!("HTTP/1.1 {code} {reason}\r\n");
+    if let Some(len) = len {
+        head.push_str(&format!("Content-Length: {len}\r\n"));
+    }
     head.push_str(&format!(
         "Content-Type: {}\r\n",
         ctype.unwrap_or("application/octet-stream")
@@ -241,7 +259,11 @@ fn write_head(
     if let Some(cr) = content_range {
         head.push_str(&format!("Content-Range: {cr}\r\n"));
     }
-    head.push_str("Accept-Ranges: bytes\r\nConnection: keep-alive\r\n\r\n");
+    if len.is_some() {
+        head.push_str("Accept-Ranges: bytes\r\nConnection: keep-alive\r\n\r\n");
+    } else {
+        head.push_str("Connection: close\r\n\r\n");
+    }
     sock.write_all(head.as_bytes())
 }
 

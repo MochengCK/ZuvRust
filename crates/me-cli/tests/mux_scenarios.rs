@@ -163,7 +163,7 @@ fn ac3_packet(id: u32, dts: i64) -> Packet {
         }
     };
     push(0, 2); // fscod = 48 kHz
-    push(38, 6); // frmsizecod → bit_rate_code = 19
+    push(36, 6); // frmsizecod → bit_rate_code = 18（合法码率码最大 18）
     push(8, 5); // bsid = 8（AC-3）
     push(0, 3); // bsmod
     push(7, 3); // acmod = 7（5.1：cmixlev + surmixlev 都要跳）

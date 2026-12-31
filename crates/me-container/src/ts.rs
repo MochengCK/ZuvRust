@@ -765,16 +765,25 @@ impl TsDemuxer {
 
     /// PAT：`program_number → PMT PID` 的映射表。
     fn parse_pat(&mut self, payload: &[u8]) {
-        if payload.is_empty() {
+        // PSI 段以 pointer_field 开头，指向 section 起始偏移。恶意/损坏
+        // 流可给任意大值（0..255）或截断载荷，必须全程 checked 切片，
+        // 旧实现直接 `&payload[1 + pointer..]` 会 panic（崩溃播放器）。
+        let Some(body) = psi_section_body(payload) else {
             return;
-        }
-        let pointer = payload[0] as usize;
-        let body = &payload[1 + pointer..];
+        };
         if body.len() < 8 || body[0] != 0x00 {
             return; // 不是 PAT
         }
-        let section_len = ((((body[1] & 0x0F) as usize) << 8) | body[2] as usize).min(body.len() - 3);
-        let entries = &body[8..3 + section_len.saturating_sub(4)];
+        let section_len = ((((body[1] & 0x0F) as usize) << 8) | body[2] as usize)
+            .min(body.len().saturating_sub(3));
+        // section_len 覆盖 section_length 字段之后的全部字节（含 4 字节 CRC）。
+        // 表头固定 8 字节，CRC 4 字节；section_len 过小时旧实现会产生
+        // `&body[8..3]` 这种反向区间 panic。
+        let end = (3 + section_len).saturating_sub(4).min(body.len());
+        if end <= 8 {
+            return;
+        }
+        let entries = &body[8..end];
         let mut i = 0;
         while i + 4 <= entries.len() {
             let program_number = ((entries[i] as u16) << 8) | entries[i + 1] as u16;
@@ -791,29 +800,28 @@ impl TsDemuxer {
 
     /// PMT：这张表决定了"这个节目里有哪几条基本流、分别是什么编码"。
     fn parse_pmt(&mut self, payload: &[u8]) {
-        if payload.is_empty() {
+        let Some(body) = psi_section_body(payload) else {
             return;
-        }
-        let pointer = payload[0] as usize;
-        let body = &payload[1 + pointer..];
+        };
         if body.len() < 12 || body[0] != 0x02 {
             return;
         }
-        let section_len = ((((body[1] & 0x0F) as usize) << 8) | body[2] as usize).min(body.len() - 3);
+        let section_len = ((((body[1] & 0x0F) as usize) << 8) | body[2] as usize)
+            .min(body.len().saturating_sub(3));
         let pcr_pid = (((body[8] & 0x1F) as u16) << 8) | body[9] as u16;
         self.pcr_pid = Some(pcr_pid);
         let program_info_len = (((body[10] & 0x0F) as usize) << 8) | body[11] as usize;
-        let mut i = 12 + program_info_len;
-        let end = 3 + section_len.saturating_sub(4);
-        while i + 5 <= end.min(body.len()) {
+        let end = (3 + section_len).saturating_sub(4).min(body.len());
+        let mut i = 12usize.saturating_add(program_info_len);
+        while i.saturating_add(5) <= end {
             let stream_type = body[i];
             let pid = (((body[i + 1] & 0x1F) as u16) << 8) | body[i + 2] as u16;
             let es_info_len = (((body[i + 3] & 0x0F) as usize) << 8) | body[i + 4] as usize;
             let desc_start = i + 5;
-            let desc_end = (desc_start + es_info_len).min(body.len());
+            let desc_end = desc_start.saturating_add(es_info_len).min(end);
             let language = find_language_descriptor(&body[desc_start..desc_end]);
             self.add_track(stream_type, pid, language);
-            i = desc_start + es_info_len;
+            i = desc_start.saturating_add(es_info_len);
         }
         self.seen_pmt = true;
     }
@@ -1267,6 +1275,14 @@ fn contains_subslice(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 /// ISO_639_language_descriptor（tag 0x0A）：3 字节语言码 + 1 字节 audio_type。
+/// 取 PSI 段载荷：校验 pointer_field 并在越界/截断时返回 None。
+/// pointer_field 可以大于剩余载荷（损坏流），旧代码会直接 slice panic。
+fn psi_section_body(payload: &[u8]) -> Option<&[u8]> {
+    let pointer = *payload.first()? as usize;
+    let start = pointer.checked_add(1)?;
+    payload.get(start..)
+}
+
 fn find_language_descriptor(descs: &[u8]) -> Option<String> {
     let mut i = 0;
     while i + 2 <= descs.len() {
@@ -1858,6 +1874,36 @@ mod tests {
         assert!(!contains_subslice(b"abcdef", b"zz"));
         assert!(!contains_subslice(b"ab", b"abc"));
         assert!(!contains_subslice(b"abc", b""));
+    }
+
+    #[test]
+    fn malformed_psi_pointers_and_short_sections_do_not_panic() {
+        let src: Arc<dyn ReadAt> = Arc::new(Cursor::new(build_stream()));
+        let mut d = TsDemuxer::new(src, "t").unwrap();
+        // 正常流初始化时已解析出节目表：畸形 PAT/PMT 不得改写已有节目
+        let before = d.programs.clone();
+        // pointer_field 超出载荷长度
+        d.parse_pat(&[0xFF]);
+        d.parse_pmt(&[0xFF]);
+        d.parse_pat(&[0x10, 0x00]);
+        d.parse_pmt(&[0x10, 0x00]);
+        // section_length = 0（旧实现 &body[8..3] 反向区间 panic）
+        let mut pat = vec![0u8; 12];
+        pat[0] = 0; // pointer
+        pat[1] = 0x00; // table_id PAT
+        pat[2] = 0x00;
+        pat[3] = 0x00; // section_length 0
+        d.parse_pat(&pat);
+        // PMT 截断 / program_info_length 越界
+        let mut pmt = vec![0u8; 16];
+        pmt[0] = 0;
+        pmt[1] = 0x02;
+        pmt[2] = 0xF0;
+        pmt[3] = 0x0D;
+        pmt[12] = 0xFF;
+        pmt[13] = 0xFF; // program_info_len 远超实际
+        d.parse_pmt(&pmt);
+        assert_eq!(d.programs, before, "无效 PAT 不应改写节目表");
     }
 
     #[test]

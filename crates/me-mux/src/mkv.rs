@@ -407,16 +407,21 @@ impl MkvMuxer {
             if self.doc_type == DocType::WebM {
                 ensure_webm_codec(t)?;
             }
-            // FLAC：`dfLa` 载荷 → `fLaC` 头（Matroska/WebM 的 CodecPrivate 要后者）
-            let codec_private = if t.codec == CodecId::Flac {
-                me_container::flac_config::dfla_to_flac_header(&t.extradata)?
+            // CodecPrivate 的形态必须与采样数据匹配：
+            // - FLAC：`dfLa` 载荷 → `fLaC` 头（Matroska/WebM 的 CodecPrivate 要后者）；
+            // - H.264 / H.265：TS 等来源的 extradata 是 Annex-B 参数集，Matroska
+            //   要的是 `avcC` / `hvcC` 载荷（与长度前缀采样的 nal_len 一致），
+            //   原样写 Annex-B 会让标准播放器完全解不出参数集（黑屏）。
+            let (codec_private, nal_len) = if t.codec == CodecId::Flac {
+                (me_container::flac_config::dfla_to_flac_header(&t.extradata)?, 4)
+            } else if matches!(t.kind, MediaKind::Video)
+                && matches!(t.codec, CodecId::H264 | CodecId::H265)
+            {
+                let avcc = convert::extradata_to_avcc(&t.codec, &t.extradata, 4)?;
+                let nal_len = convert::nal_length_size(&t.codec, &avcc);
+                (avcc, nal_len)
             } else {
-                t.extradata.clone()
-            };
-            let nal_len = if matches!(t.kind, MediaKind::Video) && !t.extradata.is_empty() {
-                convert::nal_length_size(&t.codec, &t.extradata)
-            } else {
-                4
+                (t.extradata.clone(), 4)
             };
             self.tracks.push(EsTrack {
                 track: t.clone(),
@@ -526,7 +531,7 @@ impl MkvMuxer {
             }
             MediaKind::Video => {
                 let nal_len = self.tracks[idx].nal_len;
-                let (out, any) = convert::annexb_to_avcc_checked(&p.data, nal_len);
+                let (out, any) = convert::annexb_to_avcc_checked(&p.data, nal_len)?;
                 if !any {
                     return Err(MediaError::Bitstream(format!(
                         "轨道 {} 的视频采样不是 Annex-B（找不到起始码）",
@@ -977,6 +982,42 @@ mod tests {
         }
         assert_eq!(v, 40 * 25, "画面一条都不能丢");
         assert_eq!(a, 40 * 47, "晚到的音频也要一条不少地写进去");
+    }
+
+    #[test]
+    fn annexb_extradata_is_converted_to_avcc_in_codec_private() {
+        // TS 来源的 H.264 轨：extradata 是带起始码的 SPS/PPS，采样是 Annex-B。
+        // Matroska 的 CodecPrivate 必须是 avcC；原样塞 Annex-B 标准播放器解不出参数集。
+        let mut t = video_track();
+        let mut ed = vec![0u8, 0, 0, 1];
+        ed.extend_from_slice(&[0x67, 0x42, 0x00, 0x1E, 0x95, 0xA8, 0x28, 0x0F]);
+        ed.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80]);
+        t.extradata = ed;
+        let mut m = MkvMuxer::new();
+        m.set_tracks(&[t]).unwrap();
+        m.write_packet(&video_packet(0, true)).unwrap();
+        let bytes = m.finish().unwrap();
+        // avcC：configurationVersion=1 + 0x42(profile) + 0x00 + 0x1E(level) + 0xFF(lenSize=4)
+        assert!(
+            bytes.windows(5).any(|w| w == [1, 0x42, 0x00, 0x1E, 0xFF]),
+            "CodecPrivate 必须是 avcC（含 lengthSizeMinusOne=3）"
+        );
+        let mut d = open(bytes);
+        let info = d.info();
+        let v = info.video().expect("要有视频轨");
+        // 解析层保留容器原始形态（avcC），采样则还原成 Annex-B
+        assert_eq!(&v.extradata[..5], &[1, 0x42, 0x00, 0x1E, 0xFF], "读回应是 avcC");
+        assert!(v.extradata.windows(4).any(|w| w == [0x68, 0xCE, 0x3C, 0x80]));
+        let p = d.next_packet().unwrap().unwrap();
+        assert_eq!(p.data, vec![0, 0, 0, 1, 0x65, 0xAA, 0xBB, 0xCC, 0xDD]);
+    }
+
+    #[test]
+    fn h264_without_extradata_is_rejected_instead_of_writing_empty_codec_private() {
+        let mut t = video_track();
+        t.extradata.clear();
+        let err = MkvMuxer::new().set_tracks(&[t]).unwrap_err();
+        assert!(format!("{err}").contains("extradata"), "{err}");
     }
 
     #[test]

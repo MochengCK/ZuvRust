@@ -180,6 +180,9 @@ pub fn parse_h264_sps(nal: &[u8]) -> Option<SpsInfo> {
         100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
     ) {
         chroma_format_idc = r.read_ue().ok()?;
+        if chroma_format_idc > 3 {
+            return None; // 只有 0..3 四种色度格式，超出的都是畸形 SPS
+        }
         if chroma_format_idc == 3 {
             separate_colour_plane = r.read_bits(1).ok()? == 1;
         }
@@ -219,8 +222,10 @@ pub fn parse_h264_sps(nal: &[u8]) -> Option<SpsInfo> {
 
     r.read_ue().ok()?; // max_num_ref_frames
     r.read_bits(1).ok()?; // gaps_in_frame_num_value_allowed_flag
-    let width_mbs = r.read_ue().ok()? + 1;
-    let height_map_units = r.read_ue().ok()? + 1;
+    // 用 checked_add：畸形码流给 u32::MAX 时 `+ 1` 在 debug 下会 panic，
+    // 这里直接判为解析失败（探测阶段只该返回 None）。
+    let width_mbs = r.read_ue().ok()?.checked_add(1)?;
+    let height_map_units = r.read_ue().ok()?.checked_add(1)?;
     let frame_mbs_only = r.read_bits(1).ok()? == 1;
     if !frame_mbs_only {
         r.read_bits(1).ok()?; // mb_adaptive_frame_field_flag
@@ -241,23 +246,32 @@ pub fn parse_h264_sps(nal: &[u8]) -> Option<SpsInfo> {
         None
     };
 
-    // 4:2:0 的裁剪单位是 (2,2)，4:2:2 是 (2,1)，4:4:4 与单色是 (1,1)
+    // 4:2:0 的裁剪单位是 (2,2)，4:2:2 是 (2,1)，4:4:4 与单色是 (1,1)。
+    // CropUnitY 还要再乘 (2 - frame_mbs_only_flag)：隔行帧里一个宏块行是
+    // 2 个场内宏块，垂直裁剪单位也跟着翻倍（4:2:0 隔行 = 4 行，不是 2 行）。
     let crop_unit_x = if chroma_format_idc == 0 || separate_colour_plane || chroma_format_idc == 3 {
         1
     } else {
         2
     };
-    let crop_unit_y = if chroma_format_idc == 0 || separate_colour_plane {
+    let sub_height_c = if chroma_format_idc == 0 || separate_colour_plane {
         1
     } else if chroma_format_idc == 1 {
         2
     } else {
         1
     };
+    let frame_factor = 2 - frame_mbs_only as u32;
+    let crop_unit_y = sub_height_c * frame_factor;
 
-    let width = (width_mbs * 16).saturating_sub((crop.0 + crop.1) * crop_unit_x);
-    let height = ((2 - frame_mbs_only as u32) * height_map_units * 16)
-        .saturating_sub((crop.2 + crop.3) * crop_unit_y);
+    // 全部用饱和算术：畸形 SPS 里的 ue(v) 可以很大，乘法和裁剪求和不能溢出 panic。
+    let width = width_mbs
+        .saturating_mul(16)
+        .saturating_sub(crop.0.saturating_add(crop.1).saturating_mul(crop_unit_x));
+    let height = frame_factor
+        .saturating_mul(height_map_units)
+        .saturating_mul(16)
+        .saturating_sub(crop.2.saturating_add(crop.3).saturating_mul(crop_unit_y));
 
     if width == 0 || height == 0 {
         return None;
@@ -284,6 +298,9 @@ pub fn parse_h265_sps(nal: &[u8]) -> Option<SpsInfo> {
 
     r.read_ue().ok()?; // sps_seq_parameter_set_id
     let chroma_format_idc = r.read_ue().ok()?;
+    if chroma_format_idc > 3 {
+        return None;
+    }
     let separate_colour_plane = if chroma_format_idc == 3 {
         r.read_bits(1).ok()? == 1
     } else {
@@ -308,8 +325,8 @@ pub fn parse_h265_sps(nal: &[u8]) -> Option<SpsInfo> {
             _ => (1, 1),
         }
     };
-    let width = width.saturating_sub((crop.0 + crop.1) * sub_w);
-    let height = height.saturating_sub((crop.2 + crop.3) * sub_h);
+    let width = width.saturating_sub(crop.0.saturating_add(crop.1).saturating_mul(sub_w));
+    let height = height.saturating_sub(crop.2.saturating_add(crop.3).saturating_mul(sub_h));
     if width == 0 || height == 0 {
         return None;
     }
@@ -659,5 +676,80 @@ mod tests {
         nal.extend_from_slice(&w.bytes());
         let sps = parse_h264_sps(&nal).unwrap();
         assert_eq!(sps.sar, Some((1, 1)));
+    }
+
+    /// 带 `frame_mbs_only_flag` 与裁剪参数的 H.264 Baseline SPS 构造器。
+    fn build_sps_baseline_ex(
+        width_mbs: u32,
+        height_map_units: u32,
+        frame_mbs_only: bool,
+        crop: (u32, u32, u32, u32),
+    ) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        w.u(66, 8);
+        w.u(0, 8);
+        w.u(30, 8);
+        w.ue(0);
+        w.ue(0);
+        w.ue(0);
+        w.ue(0);
+        w.ue(1);
+        w.u(0, 1);
+        w.ue(width_mbs - 1);
+        w.ue(height_map_units - 1);
+        w.u(frame_mbs_only as u64, 1);
+        if !frame_mbs_only {
+            w.u(0, 1); // mb_adaptive_frame_field_flag
+        }
+        w.u(1, 1); // direct_8x8_inference_flag
+        w.u(1, 1); // frame_cropping_flag
+        w.ue(crop.0);
+        w.ue(crop.1);
+        w.ue(crop.2);
+        w.ue(crop.3);
+        w.u(0, 1); // vui
+        let mut out = vec![0x67u8];
+        out.extend_from_slice(&w.bytes());
+        out
+    }
+
+    #[test]
+    fn interlaced_h264_crop_unit_y_counts_both_field_macroblocks() {
+        // 4:2:0 隔行：CropUnitY = SubHeightC(2) * (2 - 0) = 4 行/单位。
+        // 17 x 16 x 2 = 544 行，底部裁 2 个单位 = 8 行 -> 536（不是 540）。
+        let nal = build_sps_baseline_ex(120, 17, false, (0, 0, 0, 2));
+        let sps = parse_h264_sps(&nal).unwrap();
+        assert_eq!(sps.width, 1920);
+        assert_eq!(sps.height, 536);
+        // 同样的裁剪值在逐行帧里只裁 4 行
+        let progressive = build_sps_baseline_ex(120, 34, true, (0, 0, 0, 2));
+        assert_eq!(parse_h264_sps(&progressive).unwrap().height, 540);
+    }
+
+    #[test]
+    fn malformed_sps_with_huge_values_returns_none_without_panicking() {
+        let mut w = BitWriter::new();
+        w.u(66, 8);
+        w.u(0, 8);
+        w.u(30, 8);
+        w.ue(0);
+        w.ue(0);
+        w.ue(0);
+        w.ue(0);
+        w.ue(1);
+        w.u(0, 1);
+        w.ue(u32::MAX); // width_mbs_minus1 超范围
+        w.ue(u32::MAX); // height_map_units_minus1 超范围
+        w.u(1, 1);
+        w.u(1, 1);
+        w.u(1, 1); // crop flag
+        w.ue(u32::MAX);
+        w.ue(u32::MAX);
+        w.ue(u32::MAX);
+        w.ue(u32::MAX);
+        w.u(0, 1);
+        let mut nal = vec![0x67u8];
+        nal.extend_from_slice(&w.bytes());
+        assert!(parse_h264_sps(&nal).is_none(), "超大参数应返回 None 而不是溢出 panic");
     }
 }

@@ -94,6 +94,12 @@ impl Player {
     /// 打开一个源。
     pub fn open(source: Arc<dyn ReadAt>, name: &str, cfg: PlayerConfig) -> Result<Self> {
         let demuxer = demux::open(source.clone(), name)?;
+        // 缓冲上限为 0 时 `fill_buffer` 会一包都不解就让 `next_packet` 返回
+        // `Ok(None)` —— 调用方会把"配置写错"误判成"文件已经播完"。
+        // 这里钳到至少 1 包 / 1 微秒，保证配置错误不会把整条流吞掉。
+        let mut cfg = cfg;
+        cfg.max_buffer_packets = cfg.max_buffer_packets.max(1);
+        cfg.max_buffer_us = cfg.max_buffer_us.max(1);
         Ok(Self {
             demuxer,
             source,
@@ -128,7 +134,7 @@ impl Player {
     fn pts_us_of(&self, p: &Packet) -> i64 {
         match self.track_timebases().iter().find(|(id, _)| *id == p.track_id) {
             Some((_, tb)) => tb.ticks_to_us(p.pts),
-            None => p.pts * 1_000_000 / 90_000,
+            None => me_core::Timebase::MPEG_TS.ticks_to_us(p.pts),
         }
     }
 
@@ -253,7 +259,7 @@ impl Player {
     fn span_of(&self, p: &Packet) -> (i64, i64) {
         let start = self.pts_us_of(p);
         let end = match self.track_timebases().iter().find(|(id, _)| *id == p.track_id) {
-            Some((_, tb)) => tb.ticks_to_us(p.pts + p.duration as i64),
+            Some((_, tb)) => tb.ticks_to_us(p.pts.saturating_add(p.duration as i64)),
             None => start,
         };
         (start, end)
@@ -262,7 +268,7 @@ impl Player {
     /// 缓冲覆盖的媒体时长（微秒）。空缓冲为 0。
     fn buffered_us(&self) -> i64 {
         match self.first_buffered_us {
-            Some(first) => (self.last_buffered_end_us - first).max(0),
+            Some(first) => self.last_buffered_end_us.saturating_sub(first).max(0),
             None => 0,
         }
     }
@@ -278,7 +284,7 @@ impl PacketTime for Packet {
         match info.tracks.iter().find(|t| t.id == self.track_id) {
             Some(t) => t.pts_to_us(self.pts),
             // 找不到轨道（不该发生）：按 MPEG-TS 的 90kHz 兜底，至少单调
-            None => self.pts * 1_000_000 / 90_000,
+            None => me_core::Timebase::MPEG_TS.ticks_to_us(self.pts),
         }
     }
 }

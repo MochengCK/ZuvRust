@@ -98,9 +98,11 @@ impl<'a> BitReader<'a> {
             return Ok(0);
         }
         let rest = self.read_u32(zeros as u8)?;
-        // 2^zeros - 1 + rest；zeros ≤ 32 时用 u64 算再落回 u32
-        let v = ((1u64 << zeros) - 1 + rest as u64) as u32;
-        Ok(v)
+        // 2^zeros - 1 + rest；zeros = 32 时结果可能超过 u32::MAX。
+        // 超过时必须报错而不是 `as u32` 静默截断成一个小值 —— 截断会把
+        // 畸形码流里的超大 ue(v) 变成看似合法的 0/1，后续解析全错位。
+        let v = (1u64 << zeros) - 1 + rest as u64;
+        u32::try_from(v).map_err(|_| MediaError::Bitstream(format!("ue(v) 超出 u32: {v}")))
     }
 
     /// 有符号指数哥伦布 `se(v)`。
@@ -109,7 +111,8 @@ impl<'a> BitReader<'a> {
     pub fn read_se(&mut self) -> Result<i32> {
         let k = self.read_ue()? as i64;
         let v = if k % 2 == 0 { -(k / 2) } else { (k + 1) / 2 };
-        Ok(v as i32)
+        // k = u32::MAX（奇数）时 (k+1)/2 = 2^31 装不进 i32；同样报错不截断。
+        i32::try_from(v).map_err(|_| MediaError::Bitstream(format!("se(v) 超出 i32: {v}")))
     }
 
     /// 对齐到字节边界（丢弃当前字节里剩余的几个填充位）。
@@ -339,5 +342,26 @@ mod tests {
         assert_eq!(r.position_bits(), 16);
         r.byte_align();
         assert_eq!(r.position_bits(), 16);
+    }
+
+    #[test]
+    fn ue_and_se_reject_values_that_do_not_fit() {
+        // 32 个前导零 + 1 + 32 个 1：值 = 2^32 - 1 + 2^32 - 1 = 2^33 - 2，超出 u32。
+        let mut data = Vec::new();
+        data.extend_from_slice(&[0u8; 4]); // 32 个 0
+        data.push(0xFF); // 终止位 1 + 高 7 位
+        data.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0x80]);
+        let mut r = BitReader::new(&data);
+        assert!(matches!(r.read_ue(), Err(MediaError::Bitstream(_))), "超 u32 不能截断");
+
+        // 32 个前导零 + 1 + 32 个 0：值 = u32::MAX。ue 能读；se = (k+1)/2 = 2^31 装不进 i32。
+        let mut data = Vec::new();
+        data.extend_from_slice(&[0u8; 4]);
+        data.push(0x80); // 终止位 1
+        data.extend_from_slice(&[0u8; 4]);
+        let mut r = BitReader::new(&data);
+        assert_eq!(r.read_ue().unwrap(), u32::MAX);
+        let mut r = BitReader::new(&data);
+        assert!(matches!(r.read_se(), Err(MediaError::Bitstream(_))), "se 不能回绕成负数");
     }
 }

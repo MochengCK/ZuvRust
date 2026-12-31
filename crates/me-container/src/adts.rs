@@ -172,7 +172,7 @@ pub fn frame_pair_at(bytes: &[u8], off: usize) -> bool {
 fn first_frame_offset(buf: &[u8], require_pair: bool) -> Option<usize> {
     let start = crate::mpeg_audio::id3v2_len(buf).unwrap_or(0);
     let scan = buf.len().min(start + FIND_FIRST_SCAN);
-    (start..scan.saturating_sub(7)).find(|&off| {
+    (start..=scan.saturating_sub(7)).find(|&off| {
         parse_frame_header(&buf[off..]).is_some() && (!require_pair || frame_pair_at(buf, off))
     })
 }
@@ -433,7 +433,7 @@ impl AdtsDemuxer {
         let scan = self.src.read_range(from, RESYNC_SCAN)?;
         let scan_end = from + scan.len() as u64;
         let last = scan.len().saturating_sub(7);
-        if let Some(off) = (0..last).find(|&off| frame_pair_at(&scan, off)) {
+        if let Some(off) = (0..=last).find(|&off| frame_pair_at(&scan, off)) {
             return Ok(Some(from + off as u64));
         }
         // 文件长度未知（直播）时把窗口末尾当末尾：那种场景本来就没有"最后一帧"可言
@@ -441,7 +441,7 @@ impl AdtsDemuxer {
         if !reaches_eof {
             return Ok(None);
         }
-        Ok((0..last)
+        Ok((0..=last)
             .find(|&off| {
                 parse_frame_header(&scan[off..])
                     .is_some_and(|h| from + off as u64 + h.frame_len as u64 == scan_end)

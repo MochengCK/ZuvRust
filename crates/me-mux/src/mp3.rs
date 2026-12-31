@@ -78,11 +78,22 @@ impl Mp3Muxer {
         if !self.declared {
             return Err(MediaError::Container("写采样之前必须先 set_tracks".into()));
         }
-        if me_container::mpeg_audio::parse_frame_header(&p.data).is_none() {
+        let Some(header) = me_container::mpeg_audio::parse_frame_header(&p.data) else {
             return Err(MediaError::Bitstream(format!(
                 "轨道 {} 的采样不是合法的 MPEG Layer III 帧（前 4 字节 {:02X?}）",
                 p.track_id,
                 &p.data[..p.data.len().min(4)]
+            )));
+        };
+        // 一个采样就是一整帧：长度必须与帧头算出的 frame_len 精确相等。
+        // 只验前 4 字节会放过截断帧（尾巴被切掉）与粘连帧（两帧拼在一个包里），
+        // 写出去就是失步/爆音的坏 MP3。
+        if p.data.len() != header.frame_len {
+            return Err(MediaError::Bitstream(format!(
+                "轨道 {} 的 MP3 帧长度不对：帧头声明 {} 字节，实际 {} 字节",
+                p.track_id,
+                header.frame_len,
+                p.data.len()
             )));
         }
         self.sink.write_all(&p.data)?;
@@ -174,5 +185,21 @@ mod tests {
         m.set_tracks(&[mp3_track()]).unwrap();
         let err = m.write_packet(&Packet::new(1, 0, 0, 1152, vec![0x21, 0x10, 0x05, 0x55])).unwrap_err();
         assert!(format!("{err}").contains("MPEG Layer III"), "{err}");
+    }
+
+    #[test]
+    fn rejects_truncated_or_overlong_frames() {
+        let mut m = Mp3Muxer::new();
+        m.set_tracks(&[mp3_track()]).unwrap();
+        // 截断帧
+        let mut short = frame(0);
+        short.truncate(200);
+        assert!(m.write_packet(&Packet::new(1, 0, 0, 1152, short)).is_err());
+        // 两帧粘在一起
+        let mut glued = frame(0);
+        glued.extend_from_slice(&frame(1));
+        assert!(m.write_packet(&Packet::new(1, 0, 0, 1152, glued)).is_err());
+        // 标准帧仍正常
+        m.write_packet(&Packet::new(1, 0, 0, 1152, frame(0))).unwrap();
     }
 }

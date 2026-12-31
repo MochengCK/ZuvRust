@@ -259,10 +259,12 @@ fn hunt_sub_box<'a>(
             }
         }
     }
-    // 兜底：整段里找第一个"类型命中且长度自洽"的
+    // 兜底：方言偏移下整段扫，但**必须类型等于调用方要的盒子**。
+    // 旧实现只要命中 KNOWN_SAMPLE_ENTRY_BOXES 里任意一种就返回（忽略
+    // want）：条目里先出现 `pasp`/`btrt` 时会被当成 `avcC` 返回，解码器
+    // 拿到畸形 extradata 直接起不来（黑屏/崩溃），且极难排查。
     for (kind, s, e) in scan_sub_boxes(buf, entry_body_start, entry_body_end) {
-        if KNOWN_SAMPLE_ENTRY_BOXES.contains(&&kind) {
-            let _ = want;
+        if &kind == want && KNOWN_SAMPLE_ENTRY_BOXES.contains(&&kind) {
             return buf.get(s..e);
         }
     }
@@ -790,7 +792,7 @@ fn parse_stsd(p: &[u8]) -> Option<SampleEntry> {
                         e.sample_rate = crate::opus_config::OPUS_RATE;
                     }
                 }
-                b"fLaC" | b"alac" => {
+                b"fLaC" => {
                     e.codec = CodecId::Flac;
                     if let Some(c) = hunt_sub_box(p, sub_start, entry_end, b"dfLa") {
                         e.extradata = c.to_vec();
@@ -800,6 +802,18 @@ fn parse_stsd(p: &[u8]) -> Option<SampleEntry> {
                         if let Some(rate) = flac_sample_rate(c) {
                             e.sample_rate = rate;
                         }
+                    }
+                }
+                b"alac" => {
+                    // ALAC（Apple Lossless）是独立编解码器，**不是 FLAC**。
+                    // 旧实现把它归成 CodecId::Flac，播放 ALAC 文件时会拿
+                    // FLAC 解码器去解 ALAC 码流（输出噪声或直接解码失败）。
+                    // 引擎目前没有 ALAC 解码器：保留原始 fourcc 让上层识别为
+                    // 不支持的音轨并优雅报错/静默，而不是产出垃圾音频。
+                    e.codec = CodecId::Unknown(u32::from_be_bytes(*b"alac"));
+                    // 保留 raw cookie（alac 子盒），便于后续接入 ALAC 解码器。
+                    if let Some(c) = hunt_sub_box(p, sub_start, entry_end, b"alac") {
+                        e.extradata = c.to_vec();
                     }
                 }
                 _ => {
@@ -1006,12 +1020,34 @@ fn parse_stts(p: &[u8]) -> Result<Vec<(u32, u32)>> {
 
 fn parse_ctts(p: &[u8]) -> Result<Vec<(u32, i32)>> {
     let mut r = ByteReader::new(p);
-    r.skip(4)?;
+    let version = r.u8()?;
+    r.skip(3)?;
+    if version > 1 {
+        return Err(MediaError::container(format!(
+            "ctts version={version} 不支持（只定义 0/1）"
+        )));
+    }
     let count = r.u32_be()?;
+    if count > MAX_SAMPLES {
+        return Err(MediaError::container(format!(
+            "ctts 声明 {count} 条记录，超过上限 {MAX_SAMPLES}"
+        )));
+    }
     let mut out = Vec::with_capacity(count.min(4096) as usize);
     for _ in 0..count {
         let n = r.u32_be()?;
-        let off = r.u32_be()? as i32;
+        let raw = r.u32_be()?;
+        let off = if version == 0 {
+            // version 0：sample_offset 是无符号非负值（ISO 14496-12 §8.6.1.2.3）
+            i32::try_from(raw).map_err(|_| {
+                MediaError::container(format!(
+                    "ctts v0 offset={raw} 超出受支持范围（版本 1 才允许负偏移）"
+                ))
+            })?
+        } else {
+            // version 1：有符号 SI32
+            raw as i32
+        };
         out.push((n, off));
     }
     Ok(out)
@@ -1556,7 +1592,19 @@ fn parse_trun(
     let mut r = ByteReader::new(p);
     let version = r.u8()?;
     let flags = r.u24_be()?;
+    if version > 1 {
+        return Err(MediaError::container(format!(
+            "trun version={version} 不支持（只定义 0/1）"
+        )));
+    }
     let count = r.u32_be()?;
+    // 若 trun 未携带逐采样字段，循环不消耗载荷字节；恶意的超大 count 会
+    // 在内存里构造数十亿条采样卡死/耗尽内存。与 stsz 同一上限保护。
+    if count > MAX_SAMPLES {
+        return Err(MediaError::container(format!(
+            "trun 声明 {count} 条采样，超过上限 {MAX_SAMPLES}"
+        )));
+    }
     let data_offset = if flags & 0x01 != 0 { Some(r.u32_be()? as i32) } else { None };
     let first_sample_flags = if flags & 0x04 != 0 { Some(r.u32_be()?) } else { None };
 
@@ -1588,12 +1636,21 @@ fn parse_trun(
             def_flags
         };
         let cts = if flags & 0x800 != 0 {
-            // version 0 是无符号、version 1 是有符号；实际数值都很小，直接按位转即可
-            r.u32_be()? as i32
+            let raw = r.u32_be()?;
+            if version == 0 {
+                // version 0：sample_composition_time_offset 无符号
+                i32::try_from(raw).map_err(|_| {
+                    MediaError::container(format!(
+                        "trun v0 composition offset={raw} 超出范围（负偏移需使用 version 1）"
+                    ))
+                })?
+            } else {
+                // version 1：有符号 SI32（B 帧常见负偏移）
+                raw as i32
+            }
         } else {
             0
         };
-        let _ = version;
         out.push(FragmentSample {
             track_index,
             offset: off,
@@ -1878,8 +1935,11 @@ impl Mp4Demuxer {
             for s in &samples {
                 let Some(t) = self.tracks.get(s.track_index) else { continue };
                 let base = s.decode_time + t.edit_shift;
-                start_us = start_us.min(t.timebase().ticks_to_us(base + s.composition_offset as i64));
-                end_us = end_us.max(t.timebase().ticks_to_us(base + s.duration as i64));
+                let pts = base + s.composition_offset as i64;
+                start_us = start_us.min(t.timebase().ticks_to_us(pts));
+                // 采样显示区间是 [pts, pts + duration)，不是 [pts, dts + duration)：
+                // B 帧正 CTS 时旧写法低估末尾时长（CTS 越大误差越大）。
+                end_us = end_us.max(t.timebase().ticks_to_us(pts + s.duration as i64));
             }
         }
         if start_us == i64::MAX || end_us == i64::MIN || end_us <= start_us {
@@ -2041,9 +2101,10 @@ impl Mp4Demuxer {
             // 同轨之间用原始 tick 兜底，保证**轨内顺序严格不变**；
             // 跨轨同一微秒时按轨道号定序（确定性，与 `pump_progressive` 的约定一致）。
             sorted.sort_by_key(|s| {
-                let us = self.tracks[s.track_index]
-                    .timebase()
-                    .ticks_to_us(s.decode_time);
+                let t = &self.tracks[s.track_index];
+                // 跨轨排序必须带上 edit_shift：不同轨道的编辑列表平移可能
+                // 不同，忽略它会让音视频在同一真实时间点的先后次序判断错位。
+                let us = t.timebase().ticks_to_us(s.decode_time + t.edit_shift);
                 (us, s.track_index, s.decode_time)
             });
             for s in sorted {
@@ -2159,7 +2220,9 @@ impl Mp4Demuxer {
                     return Ok(0);
                 }
             };
-            let target = t.timebase().us_to_ticks(pts_us);
+            // 内部采样时间（dts/pts tick）都是**未平移**的媒体时间，对外
+            // 时间轴是 edit list 平移后的时间。目标必须换算回内部时间轴。
+            let target = t.timebase().us_to_ticks(pts_us) - t.edit_shift;
             target_ticks = target;
             let is_video = matches!(t.kind, MediaKind::Video);
             let mut cur = SampleCursor::new(table);
@@ -2195,7 +2258,9 @@ impl Mp4Demuxer {
             return Ok(self.first_media_us().unwrap_or(0));
         };
 
-        let landing_us = self.tracks[pi].timebase().ticks_to_us(pts_ticks);
+        let landing_us = self.tracks[pi]
+            .timebase()
+            .ticks_to_us(pts_ticks + self.tracks[pi].edit_shift);
         let primary_id = self.tracks[pi].id;
 
         // 第二遍：重置各轨游标并空转到落点
@@ -2206,16 +2271,21 @@ impl Mp4Demuxer {
             let start_index = if t.id == primary_id {
                 key_index
             } else {
-                // 其余轨道：落到第一条**结束时间不早于**落点的采样。
+                // 其余轨道：落到第一条**显示结束时间不早于**落点的采样。
+                // 比较用显示时间 pts(=dts+cts) + duration，并把落点换算回
+                // 该轨未平移的内部时间轴（减去 edit_shift）；旧实现用
+                // dts + duration 且忽略 edit_shift，B 帧/编辑列表下会提前
+                // 或滞后切音轨，音画不同步。
                 // 默认值取"采样总数"= 这条轨道在落点之后没有内容了，那就什么都不吐，
                 // 免得把一条已经播完的轨道硬拖到落点之后。
-                let target = t.timebase().us_to_ticks(landing_us);
+                let target = t.timebase().us_to_ticks(landing_us) - t.edit_shift;
                 let mut idx = table.sample_count;
                 let mut cur = SampleCursor::new(table);
                 while cur.next <= table.sample_count {
                     let here = cur.next - 1;
                     let Some(s) = cur.take(table) else { break };
-                    if s.2 + s.3 as i64 >= target {
+                    let display_end = s.2 + s.4 as i64 + s.3 as i64;
+                    if display_end >= target {
                         idx = here;
                         break;
                     }
@@ -2269,13 +2339,24 @@ impl Mp4Demuxer {
             }
             None
         } else {
-            // 渐进式：第一条采样（任一有采样表的轨道）
-            let idx = self.tracks.iter().position(|t| t.stbl.is_some())?;
-            let t = &self.tracks[idx];
-            let table = t.stbl.as_ref()?;
-            let mut cur = SampleCursor::new(table);
-            let s = cur.take(table)?;
-            Some(t.timebase().ticks_to_us(s.2 + s.4 as i64 + t.edit_shift))
+            // 渐进式：所有有采样表的轨道里，取**全部采样中最小显示时间**
+            // （含 cts 与 edit_shift）。旧实现只看第一条有表轨道的第一条
+            // 采样：若该轨首帧显示较晚、另一轨（如音频）首帧更早，或首帧
+            // 因 B 帧重排不是最早显示帧，返回的第一媒体时间偏大，seek/
+            // 归零基准随之错位。
+            let mut min_us: Option<i64> = None;
+            for t in &self.tracks {
+                let Some(table) = t.stbl.as_ref() else { continue };
+                let mut cur = SampleCursor::new(table);
+                while cur.next <= table.sample_count {
+                    let Some(s) = cur.take(table) else { break };
+                    let us = t
+                        .timebase()
+                        .ticks_to_us(s.2 + s.4 as i64 + t.edit_shift);
+                    min_us = Some(min_us.map_or(us, |m| m.min(us)));
+                }
+            }
+            min_us
         }
     }
 
@@ -3238,6 +3319,121 @@ mod tests {
         // 100ms 换算到 44100 时基 = 4410 刻度
         assert_eq!(p.pts, 4410, "空编辑要把时间戳整体后移");
         assert_eq!(p.dts, 4410);
+    }
+
+    #[test]
+    fn hunt_sub_box_never_returns_a_different_known_box() {
+        let pasp = bx(b"pasp", &[0u8; 8]);
+        let only_pasp = pasp.clone();
+        assert!(
+            hunt_sub_box(&only_pasp, 0, only_pasp.len(), b"avcC").is_none(),
+            "条目里只有 pasp 时绝不能把它当 avcC 返回"
+        );
+        let avcc = bx(b"avcC", &[1, 2, 3, 4]);
+        let mut both = pasp;
+        both.extend_from_slice(&avcc);
+        assert_eq!(hunt_sub_box(&both, 0, both.len(), b"avcC"), Some(&avcc[8..]));
+        assert!(hunt_sub_box(&both, 0, both.len(), b"hvcC").is_none());
+    }
+
+    #[test]
+    fn alac_sample_entry_is_not_reported_as_flac() {
+        let raw = stsd(&audio_entry(b"alac", 2, 44_100, &[]));
+        let e = parse_stsd(&raw[8..]).expect("alac 条目应能解析");
+        assert_eq!(e.codec, CodecId::Unknown(u32::from_be_bytes(*b"alac")));
+        assert!(!e.codec.is_audio() && e.codec != CodecId::Flac);
+
+        let raw = stsd(&audio_entry(b"fLaC", 2, 44_100, &[]));
+        let e = parse_stsd(&raw[8..]).unwrap();
+        assert_eq!(e.codec, CodecId::Flac);
+    }
+
+    #[test]
+    fn ctts_and_trun_respect_version_signedness() {
+        // ctts v1：负偏移合法
+        let mut body = 1u32.to_be_bytes().to_vec();
+        body.extend_from_slice(&1u32.to_be_bytes());
+        body.extend_from_slice(&(-500i32).to_be_bytes());
+        let p = full(b"ctts", 1, 0, &body);
+        assert_eq!(parse_ctts(&p[8..]).unwrap(), vec![(1, -500)]);
+
+        // ctts v0：高位被置位的值不是负数，而是超出受支持范围
+        let mut body = 1u32.to_be_bytes().to_vec();
+        body.extend_from_slice(&1u32.to_be_bytes());
+        body.extend_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        let p = full(b"ctts", 0, 0, &body);
+        assert!(parse_ctts(&p[8..]).is_err());
+
+        // trun：v1 负偏移 / v0 溢出报错；v0 正常正值可用
+        let d = demux(progressive_mp4(4));
+        let track = &d.tracks[0];
+        let tfhd = Tfhd::default();
+        let trun_body = |version: u8, cts: u32| {
+            let mut b = 1u32.to_be_bytes().to_vec(); // sample_count
+            b.extend_from_slice(&1000u32.to_be_bytes()); // duration
+            b.extend_from_slice(&4u32.to_be_bytes()); // size
+            b.extend_from_slice(&cts.to_be_bytes());
+            full(b"trun", version, 0x100 | 0x200 | 0x800, &b)
+        };
+        let mut out = Vec::new();
+        let mut dt = 0i64;
+        let v1 = trun_body(1, (-500i32) as u32);
+        parse_trun(&v1[8..], &tfhd, track, 0, 0, &mut dt, &mut out).unwrap();
+        assert_eq!(out[0].composition_offset, -500);
+
+        out.clear();
+        dt = 0;
+        let v0 = trun_body(0, 0xFFFF_FFFF);
+        assert!(parse_trun(&v0[8..], &tfhd, track, 0, 0, &mut dt, &mut out).is_err());
+
+        out.clear();
+        dt = 0;
+        let v0ok = trun_body(0, 500);
+        parse_trun(&v0ok[8..], &tfhd, track, 0, 0, &mut dt, &mut out).unwrap();
+        assert_eq!(out[0].composition_offset, 500);
+    }
+
+    #[test]
+    fn seek_and_first_media_honour_edit_shift() {
+        // 复用空编辑测试的素材：单音频轨，elst 空编辑 100ms → edit_shift=4410 刻度
+        let mut fb = FileBuilder::new();
+        fb.head = ftyp();
+        let mut elst_body = 1u32.to_be_bytes().to_vec();
+        elst_body.extend_from_slice(&100u32.to_be_bytes());
+        elst_body.extend_from_slice(&(-1i32).to_be_bytes());
+        elst_body.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        elst_body.extend_from_slice(&0u32.to_be_bytes());
+        elst_body.extend_from_slice(&9000u32.to_be_bytes());
+        elst_body.extend_from_slice(&0i32.to_be_bytes());
+        elst_body.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        elst_body.extend_from_slice(&0u32.to_be_bytes());
+        let elst = full(b"elst", 0, 0, &elst_body);
+        fb.push_body(&bx(b"mdat", &[0x21u8, 0x10, 0x01, 0x55]));
+        let off = fb.body_offset();
+        fb.tracks = vec![trak(
+            2,
+            b"soun",
+            44_100,
+            1024,
+            b"eng",
+            0,
+            0,
+            stsd(&audio_entry(b"mp4a", 2, 44_100, &[esds_asc(&[0x12, 0x10])])),
+            vec![stts(&[(1, 1024)]), stsc(&[(1, 1, 1)]), stsz_sizes(&[4]), stco(&[off])],
+            Some(elst),
+        )];
+        let bytes = fb.build(None);
+        let mut d = demux(bytes);
+        // 对外时间轴：采样显示于 100ms 处。seek 到 100ms 应落在 100ms 而非 0。
+        let landing = d.seek_us(100_000).unwrap();
+        assert_eq!(landing, 100_000, "落点必须包含 edit_shift");
+        assert_eq!(d.first_media_us(), Some(100_000));
+
+        // 渐进式双轨：第一条轨道被空编辑推后，第二条轨道从 0 开始。
+        // first_media 必须取全部轨道最小，而不是只看第一条轨道。
+        let mut d2 = demux(progressive_mp4(4));
+        d2.tracks[0].edit_shift = 3000; // 视频 30000 时基 → +100ms
+        assert_eq!(d2.compute_first_media_us(), Some(0));
     }
 
     // ── 脏数据 ────────────────────────────────────────────────────────

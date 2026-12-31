@@ -325,29 +325,51 @@ fn normalize_tail(tail: &str) -> String {
 }
 
 /// RFC 3986 §5.2.4：去掉 `.` 与 `..` 段。
+///
+/// 注意**不能把连续斜杠折叠成一个**：`/a//b` 里中间那个空段是路径语义的一部分
+/// （部分 CDN/对象存储把 `a//b` 与 `a/b` 当成不同对象）。旧实现用
+/// `split('/')` 后跳过全部空段，会把 `a//b.ts` 静默改写成 `a/b.ts`。
 fn remove_dot_segments(path: &str) -> String {
-    let starts_slash = path.starts_with('/');
-    let trailing_slash =
-        path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
-    let mut stack: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                stack.pop();
-            }
-            other => stack.push(other),
+    let mut input = path.to_string();
+    let mut output = String::with_capacity(path.len());
+    while !input.is_empty() {
+        if input.starts_with("../") {
+            input.drain(..3);
+        } else if input.starts_with("./") {
+            input.drain(..2);
+        } else if input.starts_with("/./") {
+            // "/./x" → "/x"
+            input.replace_range(..2, "");
+        } else if input == "/." {
+            input.replace_range(.., "/");
+        } else if input.starts_with("/../") {
+            // "/../x" → "/x"，并弹掉输出里上一段
+            input.replace_range(..3, "");
+            pop_last_segment(&mut output);
+        } else if input == "/.." {
+            pop_last_segment(&mut output);
+            input.replace_range(.., "/");
+        } else if input == "." || input == ".." {
+            break;
+        } else {
+            // 取出下一个整段（含开头的 '/'），空段也原样保留。
+            let start = usize::from(input.starts_with('/'));
+            let next = input[start..]
+                .find('/')
+                .map(|i| i + start)
+                .unwrap_or(input.len());
+            output.push_str(&input[..next]);
+            input.drain(..next);
         }
     }
-    let mut out = String::new();
-    if starts_slash {
-        out.push('/');
+    output
+}
+
+fn pop_last_segment(output: &mut String) {
+    match output.rfind('/') {
+        Some(i) => output.truncate(i),
+        None => output.clear(),
     }
-    out.push_str(&stack.join("/"));
-    if trailing_slash && !out.ends_with('/') {
-        out.push('/');
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -578,6 +600,35 @@ mod tests {
         // 中文（UTF-8）编解码
         let enc = percent_encode("中文", "");
         assert_eq!(percent_decode(&enc), "中文");
+    }
+
+    #[test]
+    fn resolve_preserves_double_slashes_in_paths() {
+        assert_eq!(
+            resolve("http://h/a/b.m3u8", "c//d.ts"),
+            "http://h/a/c//d.ts"
+        );
+        assert_eq!(
+            resolve("http://h/a//b.m3u8", "../x.ts"),
+            "http://h/a/x.ts"
+        );
+        assert_eq!(
+            resolve("http://h/a//b.m3u8", "c.ts"),
+            "http://h/a//c.ts"
+        );
+        assert_eq!(
+            resolve("http://h/a/b.m3u8", "/cdn//seg.ts"),
+            "http://h/cdn//seg.ts"
+        );
+        // 点段归一仍然要正确
+        assert_eq!(
+            resolve("http://h/a/b/c.m3u8", "../../x.ts"),
+            "http://h/x.ts"
+        );
+        assert_eq!(
+            resolve("http://h/a/b/c.m3u8", "./x.ts"),
+            "http://h/a/b/x.ts"
+        );
     }
 
     #[test]
