@@ -1196,11 +1196,11 @@ fn b_mb(
     pps: &Pps,
     info: &mut PictureInfo,
     addr: usize,
-    col: Option<&mb::MotionSnapshot>,
+    direct: &mb::DirectCtx,
 ) -> Result<i32> {
     // mb_skip_flag：B 切片的上下文偏移多 +13（ctx 24..26）
     if s.flag(11 + 13 + skip_flag_ctx(info, addr)) {
-        mb::b_direct_macroblock(info, addr, s.qp_y, col, true);
+        mb::b_direct_macroblock(info, addr, s.qp_y, direct, true);
         s.delta_nonzero = false;
         return Ok(s.qp_y);
     }
@@ -1240,7 +1240,7 @@ fn b_mb(
 
     if raw == 0 {
         // 显式 B_Direct_16x16（非 skip）
-        let inter = mb::b_direct_fill_mb(info, addr, col);
+        let inter = mb::b_direct_fill_mb(info, addr, direct);
         let mb = MbInfo {
             mb_type: 0,
             inter: Some(inter),
@@ -1342,20 +1342,29 @@ fn b_mb(
     }
     let any_direct = subs.iter().any(|x| x.is_none());
     if any_direct {
-        let base = mb::b_direct_base(info, addr);
-        for q in 0..4usize {
-            if subs[q].is_none() {
-                let (qx, qy) = ((q % 2) * 8, (q / 2) * 8);
-                if sps.direct_8x8_inference_flag {
-                    let cz = mb::b_col_zero(col, addr, qx / 4, qy / 4);
-                    mb::b_direct_fill_rect(info, addr, qx / 4, qy / 4, 2, 2, base, cz);
-                } else {
-                    for dy in 0..2usize {
-                        for dx in 0..2usize {
-                            let cz = mb::b_col_zero(col, addr, qx / 4 + dx, qy / 4 + dy);
-                            mb::b_direct_fill_rect(info, addr, qx / 4 + dx, qy / 4 + dy, 1, 1, base, cz);
+        if direct.spatial {
+            let base = mb::b_direct_base(info, addr);
+            for q in 0..4usize {
+                if subs[q].is_none() {
+                    let (qx, qy) = ((q % 2) * 8, (q / 2) * 8);
+                    if sps.direct_8x8_inference_flag {
+                        let cz = mb::b_col_zero_quadrant(direct.col, addr, q % 2, q / 2);
+                        mb::b_direct_fill_rect(info, addr, qx / 4, qy / 4, 2, 2, base, cz);
+                    } else {
+                        for dy in 0..2usize {
+                            for dx in 0..2usize {
+                                let cz = mb::b_col_zero(direct.col, addr, qx / 4 + dx, qy / 4 + dy);
+                                mb::b_direct_fill_rect(info, addr, qx / 4 + dx, qy / 4 + dy, 1, 1, base, cz);
+                            }
                         }
                     }
+                }
+            }
+        } else {
+            for q in 0..4usize {
+                if subs[q].is_none() {
+                    let (qx, qy) = ((q % 2) * 8, (q / 2) * 8);
+                    mb::b_direct_fill_temporal_rect(info, addr, qx / 4, qy / 4, 2, 2, direct);
                 }
             }
         }
@@ -1457,7 +1466,7 @@ pub fn decode_b_slice(
     pps: &Pps,
     raw: &[u8],
     info: &mut PictureInfo,
-    col: Option<&mb::MotionSnapshot>,
+    direct: &mb::DirectCtx,
 ) -> Result<()> {
     if !header.is_b() {
         return Err(MediaError::Unsupported(format!(
@@ -1481,7 +1490,7 @@ pub fn decode_b_slice(
         );
     }
     loop {
-        b_mb(&mut s, header, sps, pps, info, addr, col)
+        b_mb(&mut s, header, sps, pps, info, addr, direct)
             .map_err(|e| MediaError::Bitstream(format!("B 切片(CABAC, MB {addr}): {e}")))?;
         info.decoded[addr] = true;
         let eos = s.c.terminate();

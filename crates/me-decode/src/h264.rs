@@ -1759,12 +1759,18 @@ impl Dpb {
     ) -> Result<Vec<RefPic>> {
         let mut list = self.default_list(list1, is_b, cur_poc, curr_frame_num, max_frame_num);
         let active = active.max(1) as usize;
-        if list.len() < active {
+        if list.is_empty() {
             return Err(MediaError::Bitstream(format!(
-                "参考帧不够：切片要 {} 个，DPB 里只有 {} 个",
-                active,
-                list.len()
+                "参考帧不够：切片要 {} 个，DPB 里一个参考帧都没有",
+                active
             )));
+        }
+        // §8.2.4.2：列表不够长时用列表首项补足（与 FFmpeg 的 default_ref 口径一致）。
+        // 不能报错：x264 在序列开头的几帧就会发 num_ref_idx_active_override = 4，
+        // 而此时 DPB 里只有 2 张参考帧（后面帧才逐步填满）。
+        if list.len() < active {
+            let fill = list[0];
+            list.resize(active, fill);
         }
         list.truncate(active);
         // H.264 7.3.3.1 / 8.2.4.3.1：短期帧的 PicNum 推导按 MaxPicNum 取模，
@@ -2720,8 +2726,16 @@ mod tests {
             vec![2, 3, 1]
         );
 
-        // 要 4 个参考帧但只有 2 个 → 明确报错
-        let e = dpb.ref_list(false, false, 0, 4, &[], 4, 16).unwrap_err();
+        // 要 4 个参考帧但只有 2 个 → 不足部分用列表首项补齐（x264 开头就会这样发）
+        let mut two = Dpb::default();
+        two.push(RefPic::short_term(10, 1, 1));
+        two.push(RefPic::short_term(11, 2, 2));
+        let padded = two.ref_list(false, false, 0, 4, &[], 4, 16).unwrap();
+        assert_eq!(padded.iter().map(|r| r.frame_num).collect::<Vec<_>>(), vec![2, 1, 2, 2]);
+
+        // DPB 里一个参考帧都没有 → 仍然明确报错
+        let empty = Dpb::default();
+        let e = empty.ref_list(false, false, 0, 2, &[], 0, 16).unwrap_err();
         assert!(format!("{e}").contains("参考帧不够"), "{e}");
 
         // 重排指向不存在的帧 → 明确报错

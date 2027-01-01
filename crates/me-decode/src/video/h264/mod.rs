@@ -27,14 +27,14 @@
 //! | 熵层·CABAC | §9.3 算术解码器 + §9.3.1 上下文初始化 + 残差/宏块层（I/P/B 切片）| [`cabac`] / [`cabac_mb`] ✅ |
 //! | 宏块层（**I 切片**）| §7.3.4 `mb_type` / `mb_pred` / `coded_block_pattern` / `mb_qp_delta` / `residual()` + `nC` 推导（§9.2.1 第 4~7 步）+ `I_PCM` | [`mb`] ✅ **真实 IDR 切片上「恰好停在 `rbsp_trailing_bits`」已过**（两枚夹具见 [`mb`] 的单测）|
 //! | 宏块层（**P 切片**，CAVLC）| `mb_skip_run` / `mb_type` 表 7-13 / `sub_mb_type` 表 7-14 / `ref_idx` / `mvd` | [`mb::decode_p_slice`] ✅ |
-//! | 宏块层（**B 切片**，CAVLC + CABAC）| `mb_type` 表 7-14、L0/L1/Bi、空间 direct、多参考帧、显式/隐式加权 | [`mb::decode_b_slice`] / [`cabac_mb::decode_b_slice`] ✅ |
+//! | 宏块层（**B 切片**，CAVLC + CABAC）| `mb_type` 表 7-14、L0/L1/Bi、空间/时间 direct、多参考帧、显式/隐式加权 | [`mb::decode_b_slice`] / [`cabac_mb::decode_b_slice`] ✅ |
 //! | 帧内预测 | §8.3 `I_16x16` 四种 / `I_NxN`（4×4 / 8×8 各九种）/ 色度四种 + 参考样本低通 | [`intra`] ✅（**纯函数**，单测钉住方向模式、DC 的三种回退、8×8 的参考滤波）|
 //! | 反变换 | §8.5 反扫描 + 反量化 + 4×4/8×8 整数变换 + `Intra16x16`/色度 DC 的 Hadamard | [`transform`] ✅ |
 //! | 重建接线 | 取参考样本（宏块级 + **块级**可用性）→ 预测 → 加残差 → 写回 | [`reconstruct`] ✅ 能出帧（`ME_DECODE=software` 已跑通）|
 //! | 去块滤波 | §8.7 遍历顺序、阈值（表 8-16/8-17）、`bS < 4` 与 `bS == 4` 两套滤波器、亮度与色度、逐位置帧间 `bS` | [`deblock`] ✅ |
 //! | 帧间预测（**P 切片**）| §8.4.1 运动矢量预测（按 ref 匹配数分支）、§8.4.2 六抽头 + 双线性亚像素插值、加权预测 | [`inter`] ✅ 单参考列表 |
 //! | 参考帧管理 | 滑动窗口标记、POC（type 0 / 2）、按 POC 输出重排 | [`H264Decoder::decode_picture`] ✅ |
-//! | 帧间预测（B 切片）| 双向预测、空间 direct（L0/L1 推导）、显式/隐式双向加权 | [`inter`] / [`reconstruct`] ✅ |
+//! | 帧间预测（B 切片）| 双向预测、空间/时间 direct（L0/L1 推导）、显式/隐式双向加权 | [`inter`] / [`reconstruct`] ✅ |
 //! | §8.7 去块的帧间 bS | `bS = 2/1` 两档（非零系数、运动矢量/参考索引差异）| [`deblock`] ✅（逐 4×4 位置；色度按对应亮度边）|
 //!
 //! ## 现状：I 切片已经**逐样本等于 ffmpeg 的原生解码器**（2026-10-06）
@@ -78,7 +78,7 @@
 //! | I 切片宏块层（mb_type / 帧内模式 / cbp / qp_delta）| ✅ 与 CAVLC 解码同一内容的语法逐项一致 |
 //! | I 切片残差（I16 DC / 4×4 AC / 色度）| ✅ **逐样本等于 FFmpeg**：平坦、渐变、噪声，QP 0 / 27 / 30，16×16 ~ 64×48 全 0 差异 |
 //! | P 切片（skip / mb_type / ref_idx / mvd / 16×8 / 8×16 / 残差）| ✅ `cabac_p_{grad,moving,detail,color,noise}` 各 6 帧，`--noflt` 对拍全 0 差异 |
-//! | B 切片（CAVLC + CABAC：L0/L1/Bi、8×8、多参考、显式/隐式加权、空间 direct、去块）| ✅ 对拍 FFmpeg 逐样本 0 差异 |
+//! | B 切片（CAVLC + CABAC：L0/L1/Bi、8×8、多参考、显式/隐式加权、空间/时间 direct、去块）| ✅ 对拍 FFmpeg 逐样本 0 差异 |
 //!
 //! CABAC 现在**默认启用**（软解按 PPS 的 `entropy_coding_mode_flag` 选择 CAVLC 或 CABAC）。
 //!
@@ -175,17 +175,23 @@
 //! 5. **8×8 参考样本滤波的右上可用性**：`p[0..7]` 与右上 `p[8..15]` 分开判断，
 //!    右上不可用时 `p′[8..15]` 直接取原始 `p[7]`（不是滤波后的 `p′[7]`）。
 //!
+//! ### 时间 direct（`direct_spatial_mv_pred_flag == 0`）
+//!
+//! 按 §8.4.1.2.2 从 `RefPicList1[0]` 的同位 4×4 块推导：参考索引按画面身份
+//! （frame_num / 长期索引）映射到当前 RefPicList0，再按 POC 距离做 MV 缩放
+//! （`mvL0 = scale * mvCol`、`mvL1 = mvL0 - mvCol`，L1 参考索引恒为 0）。
+//! 空间 direct 的 `colZeroFlag` 按**每个 8×8 象限**分别判断（同位帧为 8×16 /
+//! 16×8 分区时各象限可能一边为零一边不为零），且去块 bS 比较参考帧时用
+//! 画面身份而不是原始 ref_idx（重复补齐槽位指向同一画面）。
+//!
 //! ### 已知限制
 //!
-//! - **时间 direct**（`direct_spatial_mv_pred_flag == 0`）：解码入口仍明确返回
-//!   `Unsupported`；当前回归用例全部是空间 direct。
 //! - **多切片**：`first_mb_in_slice > 0` 的后续切片上下文/邻居可用性仍需单独验证。
 //!
 //! ## 下一步
 //!
 //! 1. **多切片**：`first_mb_in_slice > 0` 的后续切片上下文/邻居可用性需要单独验证。
-//! 2. **时间 direct**：按 §8.4.1.2.2 从 `RefPicList1[0]` 同位块推导 L0/L1 运动矢量。
-//! 3. 完成 H.264 后按用户要求转向其他解码器。
+//! 2. 完成 H.264 后按用户要求转向其他解码器。
 //!
 //! ## 诊断开关
 //!
@@ -540,13 +546,27 @@ impl H264Decoder {
         } else {
             Vec::new()
         };
-        if first.is_b() && !first.direct_spatial_mv_pred_flag {
-            return Err(MediaError::Unsupported(
-                "H.264 B 切片用了时间 direct（direct_spatial_mv_pred_flag=0），还没接".into(),
-            ));
-        }
         let col_snapshot: Option<mb::MotionSnapshot> =
             l1_idx.first().map(|&i| self.refs[i].motion.clone());
+        let col_poc = l1_idx.first().map(|&i| self.refs[i].poc).unwrap_or(0);
+        let l0_direct_refs: Vec<mb::DirectRef> = l0_idx
+            .iter()
+            .map(|&i| {
+                let r = &self.refs[i];
+                mb::DirectRef {
+                    frame_num: r.frame_num,
+                    poc: r.poc,
+                    long_term_frame_idx: r.long_term_frame_idx,
+                }
+            })
+            .collect();
+        let direct_ctx = mb::DirectCtx {
+            col: col_snapshot.as_ref(),
+            spatial: first.direct_spatial_mv_pred_flag,
+            cur_poc: poc,
+            col_poc,
+            l0_refs: &l0_direct_refs,
+        };
 
         let mut info = mb::PictureInfo::new(
             sps.coded_width() as usize / 16,
@@ -570,11 +590,11 @@ impl H264Decoder {
             } else if s.header.is_b() {
                 if cabac {
                     cabac_mb::decode_b_slice(
-                        &s.header, &s.sps, &s.pps, &s.raw, &mut info, col_snapshot.as_ref(),
+                        &s.header, &s.sps, &s.pps, &s.raw, &mut info, &direct_ctx,
                     )?;
                 } else {
                     mb::decode_b_slice(
-                        &s.header, &s.sps, &s.pps, &s.raw, &mut info, col_snapshot.as_ref(),
+                        &s.header, &s.sps, &s.pps, &s.raw, &mut info, &direct_ctx,
                     )?;
                 }
             } else {
@@ -614,7 +634,32 @@ impl H264Decoder {
         let refs1: Vec<&FrameBuf> = l1_idx.iter().map(|&i| &self.refs[i].frame).collect();
         let ref_pocs0: Vec<i32> = l0_idx.iter().map(|&i| self.refs[i].poc).collect();
         let ref_pocs1: Vec<i32> = l1_idx.iter().map(|&i| self.refs[i].poc).collect();
-        let motion = info.motion_snapshot();
+        // 本帧两张参考列表每一项的「画面身份」：去块 bS 要按画面身份比对参考
+        // 帧相等（重复补齐的槽位指向同一张参考帧，不能把 ref_idx 直接拿来比）；
+        // 时间 direct 映射同位帧参考索引也用同一份身份表。
+        let l0_ids: Vec<mb::RefId> = l0_idx
+            .iter()
+            .map(|&i| {
+                let r = &self.refs[i];
+                mb::RefId {
+                    frame_num: r.frame_num,
+                    long_term_frame_idx: r.long_term_frame_idx,
+                }
+            })
+            .collect();
+        let l1_ids: Vec<mb::RefId> = l1_idx
+            .iter()
+            .map(|&i| {
+                let r = &self.refs[i];
+                mb::RefId {
+                    frame_num: r.frame_num,
+                    long_term_frame_idx: r.long_term_frame_idx,
+                }
+            })
+            .collect();
+        let mut motion = info.motion_snapshot();
+        motion.ref_ids_l0 = l0_ids.clone();
+        motion.ref_ids_l1 = l1_ids.clone();
         reconstruct::reconstruct_picture(
             &mut frame,
             &mut info,
@@ -630,7 +675,7 @@ impl H264Decoder {
         drop(refs0);
         drop(refs1);
         // §8.7：去块滤波在整张图重建完成之后做（所以帧内预测读的是去块前样本）
-        deblock::deblock_picture(&mut frame, &mut info, &slices[0].pps, &first)?;
+        deblock::deblock_picture(&mut frame, &mut info, &slices[0].pps, &first, &l0_ids, &l1_ids)?;
 
         // 参考帧管理（§8.2.5）：IDR 清空 DPB；非 IDR 按 adaptive_ref_pic_marking
         // 的 MMCO 指令或滑动窗口维护 DPB，然后把当前图登记为参考帧。

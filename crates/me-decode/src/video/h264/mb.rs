@@ -123,6 +123,13 @@ pub struct InterMb {
     pub parts: u8,
 }
 
+/// 参考帧身份（时间 direct 把同位帧的参考索引映射到当前列表时用）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RefId {
+    pub frame_num: u32,
+    pub long_term_frame_idx: Option<u32>,
+}
+
 /// 一张已解码参考帧的运动信息快照（B 切片的 direct 模式要读同位帧的 MV）。
 #[derive(Debug, Clone, Default)]
 pub struct MotionSnapshot {
@@ -132,6 +139,9 @@ pub struct MotionSnapshot {
     pub mv_l1: Vec<MvInfo>,
     pub mb_cols: usize,
     pub mb_intra: Vec<bool>,
+    /// 该帧解码时 RefPicList0 / RefPicList1 每个索引对应的参考帧身份。
+    pub ref_ids_l0: Vec<RefId>,
+    pub ref_ids_l1: Vec<RefId>,
 }
 
 impl MotionSnapshot {
@@ -148,7 +158,15 @@ impl MotionSnapshot {
         (m.ref_idx != -1).then_some(m)
     }
 
-
+    /// 不做 `-1`/`-2` 过滤的原始网格值（时间 direct 要区分「帧内 = -2」）。
+    #[inline]
+    pub fn raw(&self, list: usize, x4: i32, y4: i32) -> MvInfo {
+        if x4 < 0 || y4 < 0 || x4 as usize >= self.cols4 || y4 as usize >= self.rows4 {
+            return MvInfo::default();
+        }
+        let idx = y4 as usize * self.cols4 + x4 as usize;
+        if list == 0 { self.mv_l0[idx] } else { self.mv_l1[idx] }
+    }
 }
 
 impl Default for MbInfo {
@@ -492,6 +510,8 @@ impl PictureInfo {
             mv_l1: self.mv_l1.clone(),
             mb_cols: self.mb_cols,
             mb_intra: self.mb.iter().map(|m| m.is_intra()).collect(),
+            ref_ids_l0: Vec::new(),
+            ref_ids_l1: Vec::new(),
         }
     }
 
@@ -794,11 +814,9 @@ pub(super) struct BDirectBase {
     pub mv1: Mv,
 }
 
-/// §8.4.1.2.2 空间 direct：取 A/B/C 三个邻居各自列表的**最小非负参考索引**，
+/// §8.4.1.2.1 空间 direct：取 A/B/C 三个邻居各自列表的**最小非负参考索引**，
 /// 再按参考索引匹配个数预测该列表的 MV。两个列表都没有可用邻居 ⇒ 都用 ref 0 + 零 MV。
-///
-/// ⚠️ 只实现 `direct_spatial_mv_pred_flag == 1`（x264 默认 `direct=spatial`）。
-/// 时间 direct 需要缩放同位帧 MV，等真碰到 `direct=temporal` 的流再补。
+/// 时间 direct 见 [`b_direct_fill_temporal_rect`]。
 pub(super) fn b_direct_base(info: &PictureInfo, addr: usize) -> BDirectBase {
     let mbx = addr % info.mb_cols;
     let mby = addr / info.mb_cols;
@@ -845,6 +863,19 @@ pub(super) fn b_direct_base(info: &PictureInfo, addr: usize) -> BDirectBase {
 /// direct 的 `colZeroFlag`：同位帧对应块非帧内、且其 L0 参考索引为 0、MV 两个分量
 /// 绝对值都 ≤ 1（1/4 样本）。若同位块 L0 未用而 L1 ref=0 同条件，也按 FFmpeg
 /// 对 x264 流的兼容口径视为 true。
+/// 空间 direct 的 8×8 象限 colZeroFlag：按参考实现（FFmpeg h264_direct）的取样点，
+/// 取同位帧该象限的「外角」4×4 块（x8*3, y8*3）。同位帧是 16×16 / 帧内时四个
+/// 象限一致；同位帧是 8×16 / 16×8 / 8×8 分区时，各象限可能一边为零一边不为零，
+/// 必须逐象限判断（整块只查左上角会把某一边的 MV 错误清零）。
+pub(super) fn b_col_zero_quadrant(
+    ctx_col: Option<&MotionSnapshot>,
+    addr: usize,
+    x8: usize,
+    y8: usize,
+) -> bool {
+    b_col_zero(ctx_col, addr, x8 * 3, y8 * 3)
+}
+
 pub(super) fn b_col_zero(ctx_col: Option<&MotionSnapshot>, addr: usize, bx4: usize, by4: usize) -> bool {
     let Some(snap) = ctx_col else { return false };
     let mb_cols = snap.mb_cols;
@@ -865,6 +896,128 @@ pub(super) fn b_col_zero(ctx_col: Option<&MotionSnapshot>, addr: usize, bx4: usi
         return m1.ref_idx == 0 && small(m1);
     }
     false
+}
+
+/// 当前 RefPicList0 中一帧的描述（时间 direct 缩放 / 映射用）。
+#[derive(Debug, Clone, Copy)]
+pub struct DirectRef {
+    pub frame_num: u32,
+    pub poc: i32,
+    pub long_term_frame_idx: Option<u32>,
+}
+
+/// 当前 B 切片 direct 推导的上下文（空间 / 时间两种模式共用入口）。
+pub struct DirectCtx<'a> {
+    /// 同位帧（RefPicList1[0]）的运动快照
+    pub col: Option<&'a MotionSnapshot>,
+    /// `direct_spatial_mv_pred_flag`：true = 空间 direct，false = 时间 direct
+    pub spatial: bool,
+    pub cur_poc: i32,
+    /// RefPicList1[0] 的 POC（时间 direct 的 ColPic）
+    pub col_poc: i32,
+    /// 当前 RefPicList0（按 active 列表顺序，含补齐的重复项）
+    pub l0_refs: &'a [DirectRef],
+}
+
+/// §8.4.1.2.2 时间 direct 的距离缩放因子（与 FFmpeg `get_scale_factor` 同口径）。
+fn temporal_scale(direct: &DirectCtx, ref0: usize) -> i64 {
+    let Some(r) = direct.l0_refs.get(ref0) else {
+        return 256;
+    };
+    let td = (direct.col_poc as i64 - r.poc as i64).clamp(-128, 127);
+    if td == 0 || r.long_term_frame_idx.is_some() {
+        return 256;
+    }
+    let tb = (direct.cur_poc as i64 - r.poc as i64).clamp(-128, 127);
+    let tx = (16384 + (td.abs() >> 1)) / td;
+    ((tb * tx + 32) >> 6).clamp(-1024, 1023)
+}
+
+/// 把同位帧的参考索引按「frame_num / 长期索引」映射到当前 RefPicList0 下标。
+/// 找不到时按参考实现口径回退到 0。
+fn map_col_ref_to_l0(direct: &DirectCtx, id: RefId) -> usize {
+    direct
+        .l0_refs
+        .iter()
+        .position(|r| match (id.long_term_frame_idx, r.long_term_frame_idx) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => r.frame_num == id.frame_num,
+            _ => false,
+        })
+        .unwrap_or(0)
+}
+
+/// 从同位帧 x4/y4 处的 4×4 块推导时间 direct 的 (ref0, mv0, ref1, mv1)。
+fn temporal_direct_block(direct: &DirectCtx, snap: &MotionSnapshot, x4: i32, y4: i32) -> BDirectBase {
+    let zero = BDirectBase {
+        ref0: 0,
+        mv0: Mv::ZERO,
+        ref1: 0,
+        mv1: Mv::ZERO,
+    };
+    let m0 = snap.raw(0, x4, y4);
+    let m1 = snap.raw(1, x4, y4);
+    // 帧内宏块在网格里两列表都标 -2；确认一下宏块级标记，防脏数据
+    let intra = m0.ref_idx == -2
+        || m1.ref_idx == -2
+        || snap
+            .mb_intra
+            .get((y4 as usize / 4) * snap.mb_cols + (x4 as usize / 4))
+            .copied()
+            .unwrap_or(true);
+    if intra {
+        return zero;
+    }
+    // 同位块用了 L0 就取 L0，否则取 L1（与 FFmpeg 的 l1ref0 / l1ref1 选择一致）
+    let (ids, col_ref, mv_col) = if m0.ref_idx >= 0 {
+        (&snap.ref_ids_l0, m0.ref_idx as usize, m0.mv)
+    } else if m1.ref_idx >= 0 {
+        (&snap.ref_ids_l1, m1.ref_idx as usize, m1.mv)
+    } else {
+        return zero;
+    };
+    let id = ids.get(col_ref).copied().unwrap_or_default();
+    let ref0 = map_col_ref_to_l0(direct, id);
+    let scale = temporal_scale(direct, ref0);
+    let mv0 = Mv::new(
+        ((scale * mv_col.x as i64 + 128) >> 8) as i32,
+        ((scale * mv_col.y as i64 + 128) >> 8) as i32,
+    );
+    let mv1 = Mv::new(mv0.x - mv_col.x, mv0.y - mv_col.y);
+    BDirectBase {
+        ref0: ref0 as i8,
+        mv0,
+        ref1: 0,
+        mv1,
+    }
+}
+
+/// 时间 direct：把矩形内的 4×4 块逐个按同位帧运动信息推导并写入网格。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn b_direct_fill_temporal_rect(
+    info: &mut PictureInfo,
+    addr: usize,
+    bx4: usize,
+    by4: usize,
+    w4: usize,
+    h4: usize,
+    direct: &DirectCtx,
+) {
+    let mbx = addr % info.mb_cols;
+    let mby = addr / info.mb_cols;
+    for dy in 0..h4 {
+        for dx in 0..w4 {
+            let x4 = (mbx * 4 + bx4 + dx) as i32;
+            let y4 = (mby * 4 + by4 + dy) as i32;
+            let b = match direct.col {
+                Some(snap) => temporal_direct_block(direct, snap, x4, y4),
+                None => BDirectBase { ref0: 0, mv0: Mv::ZERO, ref1: 0, mv1: Mv::ZERO },
+            };
+            info.mv_set_list(0, x4 as usize, y4 as usize, MvInfo { mv: b.mv0, ref_idx: b.ref0 });
+            info.mv_set_list(1, x4 as usize, y4 as usize, MvInfo { mv: b.mv1, ref_idx: b.ref1 });
+            info.direct_set(x4 as usize, y4 as usize, true);
+        }
+    }
 }
 
 /// 把 direct 基准（含 colZero 归零规则）写进 `info` 的 4×4 MV 网格的一个矩形区域。
@@ -915,11 +1068,18 @@ pub(super) fn inter_from_grid(info: &PictureInfo, addr: usize, parts: u8) -> Int
 pub(super) fn b_direct_fill_mb(
     info: &mut PictureInfo,
     addr: usize,
-    col: Option<&MotionSnapshot>,
+    direct: &DirectCtx,
 ) -> InterMb {
-    let base = b_direct_base(info, addr);
-    let cz = b_col_zero(col, addr, 0, 0);
-    b_direct_fill_rect(info, addr, 0, 0, 4, 4, base, cz);
+    if direct.spatial {
+        let base = b_direct_base(info, addr);
+        for q in 0..4usize {
+            let (x8, y8) = (q % 2, q / 2);
+            let cz = b_col_zero_quadrant(direct.col, addr, x8, y8);
+            b_direct_fill_rect(info, addr, x8 * 2, y8 * 2, 2, 2, base, cz);
+        }
+    } else {
+        b_direct_fill_temporal_rect(info, addr, 0, 0, 4, 4, direct);
+    }
     inter_from_grid(info, addr, 1)
 }
 
@@ -928,10 +1088,10 @@ pub(super) fn b_direct_macroblock(
     info: &mut PictureInfo,
     addr: usize,
     qp_y: i32,
-    col: Option<&MotionSnapshot>,
+    direct: &DirectCtx,
     skipped: bool,
 ) {
-    let inter = b_direct_fill_mb(info, addr, col);
+    let inter = b_direct_fill_mb(info, addr, direct);
     let mb = MbInfo {
         mb_type: 0,
         inter: Some(inter),
@@ -1437,7 +1597,7 @@ fn macroblock_layer_b(
     info: &mut PictureInfo,
     addr: usize,
     qp_y: i32,
-    col: Option<&MotionSnapshot>,
+    direct: &DirectCtx,
 ) -> Result<i32> {
     let raw = c.ue()?;
     if raw >= 23 {
@@ -1449,7 +1609,7 @@ fn macroblock_layer_b(
 
     // B_Direct_16x16（显式，非 skip）
     if raw == 0 {
-        let inter = b_direct_fill_mb(info, addr, col);
+        let inter = b_direct_fill_mb(info, addr, direct);
         let t8_ok = sps.direct_8x8_inference_flag;
         return finish_b_mb(c, header, sps, pps, info, addr, qp_y, raw, Some(inter), t8_ok);
     }
@@ -1547,23 +1707,35 @@ fn macroblock_layer_b(
     let any_direct = subs.iter().any(|s| s.is_none());
     let mut allow_t8 = true;
     if any_direct {
-        // direct 子块的基准用宏块外面的邻居，必须在任何本宏块写入之前算好
-        let base = b_direct_base(info, addr);
-        for q in 0..4usize {
-            if subs[q].is_none() {
-                let (qx, qy) = ((q % 2) * 8, (q / 2) * 8);
-                if sps.direct_8x8_inference_flag {
-                    let cz = b_col_zero(col, addr, qx / 4, qy / 4);
-                    b_direct_fill_rect(info, addr, qx / 4, qy / 4, 2, 2, base, cz);
-                } else {
-                    allow_t8 = false;
-                    for dy in 0..2 {
-                        for dx in 0..2 {
-                            let cz = b_col_zero(col, addr, qx / 4 + dx, qy / 4 + dy);
-                            b_direct_fill_rect(info, addr, qx / 4 + dx, qy / 4 + dy, 1, 1, base, cz);
+        if direct.spatial {
+            // direct 子块的基准用宏块外面的邻居，必须在任何本宏块写入之前算好
+            let base = b_direct_base(info, addr);
+            for q in 0..4usize {
+                if subs[q].is_none() {
+                    let (qx, qy) = ((q % 2) * 8, (q / 2) * 8);
+                    if sps.direct_8x8_inference_flag {
+                        let cz = b_col_zero_quadrant(direct.col, addr, q % 2, q / 2);
+                        b_direct_fill_rect(info, addr, qx / 4, qy / 4, 2, 2, base, cz);
+                    } else {
+                        allow_t8 = false;
+                        for dy in 0..2 {
+                            for dx in 0..2 {
+                                let cz = b_col_zero(direct.col, addr, qx / 4 + dx, qy / 4 + dy);
+                                b_direct_fill_rect(info, addr, qx / 4 + dx, qy / 4 + dy, 1, 1, base, cz);
+                            }
                         }
                     }
                 }
+            }
+        } else {
+            for q in 0..4usize {
+                if subs[q].is_none() {
+                    let (qx, qy) = ((q % 2) * 8, (q / 2) * 8);
+                    b_direct_fill_temporal_rect(info, addr, qx / 4, qy / 4, 2, 2, direct);
+                }
+            }
+            if !sps.direct_8x8_inference_flag {
+                allow_t8 = false;
             }
         }
     } else if !sps.direct_8x8_inference_flag {
@@ -1653,7 +1825,7 @@ pub fn decode_b_slice(
     pps: &Pps,
     raw: &[u8],
     info: &mut PictureInfo,
-    col: Option<&MotionSnapshot>,
+    direct: &DirectCtx,
 ) -> Result<()> {
     if !header.is_b() {
         return Err(MediaError::Unsupported(format!(
@@ -1688,7 +1860,7 @@ pub fn decode_b_slice(
                     "mb_skip_run 越过了图末尾（addr = {addr}，图里只有 {total_mb} 个宏块）"
                 )));
             }
-            b_direct_macroblock(info, addr, qp_y, col, true);
+            b_direct_macroblock(info, addr, qp_y, direct, true);
             info.decoded[addr] = true;
             addr += 1;
         }
@@ -1700,7 +1872,7 @@ pub fn decode_b_slice(
                 "宏块还没解完就到了图末尾（已解 {addr} 个，图里只有 {total_mb} 个）—— 多半是语法错位"
             )));
         }
-        qp_y = macroblock_layer_b(&mut c, header, sps, pps, info, addr, qp_y, col)
+        qp_y = macroblock_layer_b(&mut c, header, sps, pps, info, addr, qp_y, direct)
             .map_err(|e| MediaError::Bitstream(format!("B 切片(MB {addr}): {e}")))?;
         info.decoded[addr] = true;
         addr += 1;
@@ -2007,7 +2179,7 @@ mod tests {
                 0,
             )?;
             // §8.7：去块在整图重建之后做，参考帧也是**含去块**的
-            crate::video::h264::deblock::deblock_picture(&mut frame, &mut info, &pps, &header)?;
+            crate::video::h264::deblock::deblock_picture(&mut frame, &mut info, &pps, &header, &[], &[])?;
             return Ok(frame.to_nv12());
         }
         Err(MediaError::Bitstream("夹具里没有 VCL 切片".into()))
@@ -2085,5 +2257,87 @@ mod tests {
         assert_eq!(m.luma_nc(1, 0), 7);
         // (0,1) 只有上邻
         assert_eq!(m.luma_nc(0, 1), 7, "上邻是 (0,0) = 7");
+    }
+
+    /// 时间 direct：同位块 MV 按 POC 距离缩放（`mvL0 = scale * mvCol`、
+    /// `mvL1 = mvL0 - mvCol`、L1 ref 恒为 0）；同位块帧内 ⇒ 双列表 ref 0 + 零 MV。
+    #[test]
+    fn temporal_direct_scales_col_mv_and_maps_ref_by_identity() {
+        let mut info = PictureInfo::new(1, 1);
+        let mut snap = MotionSnapshot {
+            cols4: 4,
+            rows4: 4,
+            mv_l0: vec![MvInfo::default(); 16],
+            mv_l1: vec![MvInfo::default(); 16],
+            mb_cols: 1,
+            mb_intra: vec![false],
+            ref_ids_l0: vec![RefId { frame_num: 1, long_term_frame_idx: None }],
+            ref_ids_l1: Vec::new(),
+        };
+        snap.mv_l0[0] = MvInfo { mv: Mv::new(100, -40), ref_idx: 0 };
+        let l0_refs = [
+            DirectRef { frame_num: 1, poc: 2, long_term_frame_idx: None },
+            DirectRef { frame_num: 2, poc: 6, long_term_frame_idx: None },
+        ];
+        {
+            let ctx = DirectCtx {
+                col: Some(&snap),
+                spatial: false,
+                cur_poc: 4,
+                col_poc: 6,
+                l0_refs: &l0_refs,
+            };
+            let b = temporal_direct_block(&ctx, &snap, 0, 0);
+            assert_eq!((b.ref0, b.ref1), (0, 0), "按 frame_num=1 映射到当前 L0[0]");
+            // td = 6-2 = 4, tb = 4-2 = 2 ⇒ tx = 4096, scale = (2*4096+32)>>6 = 128
+            assert_eq!(b.mv0, Mv::new((100 * 128 + 128) >> 8, (-40 * 128 + 128) >> 8));
+            assert_eq!(b.mv1, Mv::new(b.mv0.x - 100, b.mv0.y + 40));
+            assert_eq!(b.mv1, Mv::new(-b.mv0.x, -b.mv0.y), "对称参考距离下双向 MV 互为相反数");
+        }
+
+        // 同位块帧内 ⇒ ref 0 + 零 MV
+        snap.mv_l0[1] = MvInfo { mv: Mv::ZERO, ref_idx: -2 };
+        snap.mv_l1[1] = MvInfo { mv: Mv::ZERO, ref_idx: -2 };
+        let ctx = DirectCtx {
+            col: Some(&snap),
+            spatial: false,
+            cur_poc: 4,
+            col_poc: 6,
+            l0_refs: &l0_refs,
+        };
+        let intra = temporal_direct_block(&ctx, &snap, 1, 0);
+        assert_eq!((intra.ref0, intra.ref1), (0, 0));
+        assert_eq!((intra.mv0, intra.mv1), (Mv::ZERO, Mv::ZERO));
+
+        // 填整块时每个 4×4 都写进网格
+        b_direct_fill_temporal_rect(&mut info, 0, 0, 0, 4, 4, &ctx);
+        assert!(info.direct_get(3, 3));
+        assert_eq!(info.mv_get_list(1, 3, 3).unwrap().ref_idx, 0);
+    }
+
+    /// 空间 direct 的 colZeroFlag 必须按 8×8 象限分别判断：同位帧是 8×16 分区、
+    /// 右半有运动左半没有时，左象限清零（colZero=true）、右象限保留原 MV。
+    #[test]
+    fn spatial_col_zero_is_checked_per_8x8_quadrant() {
+        let mut snap = MotionSnapshot {
+            cols4: 4,
+            rows4: 4,
+            mv_l0: vec![MvInfo { mv: Mv::ZERO, ref_idx: 0 }; 16],
+            mv_l1: vec![MvInfo::default(); 16],
+            mb_cols: 1,
+            mb_intra: vec![false],
+            ref_ids_l0: Vec::new(),
+            ref_ids_l1: Vec::new(),
+        };
+        // 右半（x4 = 2,3）是 8×16 分区，有 7 像素的水平运动
+        for y in 0..4 {
+            for x in 2..4 {
+                snap.mv_l0[y * 4 + x] = MvInfo { mv: Mv::new(28, 0), ref_idx: 0 };
+            }
+        }
+        assert!(b_col_zero_quadrant(Some(&snap), 0, 0, 0), "左象限定点为 0,0");
+        assert!(!b_col_zero_quadrant(Some(&snap), 0, 1, 0), "右上象限外角 (3,0) 有大 MV");
+        assert!(b_col_zero_quadrant(Some(&snap), 0, 0, 1), "左下象限外角 (0,3) 仍为零");
+        assert!(!b_col_zero_quadrant(Some(&snap), 0, 1, 1), "右下象限外角 (3,3) 有大 MV");
     }
 }

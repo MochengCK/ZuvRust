@@ -30,7 +30,7 @@
 use me_core::Result;
 
 use super::frame::{FrameBuf, Plane};
-use super::mb::PictureInfo;
+use super::mb::{PictureInfo, RefId};
 use super::transform;
 use super::inter::MvInfo;
 use crate::h264::{Pps, SliceHeader};
@@ -80,6 +80,8 @@ pub fn deblock_picture(
     info: &mut PictureInfo,
     pps: &Pps,
     sh: &SliceHeader,
+    l0_ids: &[RefId],
+    l1_ids: &[RefId],
 ) -> Result<()> {
     // `disable_deblocking_filter_idc == 1` ⇒ 整条流不过滤
     if sh.disable_deblocking_filter_idc == 1 {
@@ -123,7 +125,7 @@ pub fn deblock_picture(
             } else {
                 let mut b = [0u8; 4];
                 for i in 0..4 {
-                    b[i] = bs_luma_pair(info, is_b, (mbx4 - 1, mby4 + i as i32), (mbx4, mby4 + i as i32));
+                    b[i] = bs_luma_pair(info, is_b, (mbx4 - 1, mby4 + i as i32), (mbx4, mby4 + i as i32), l0_ids, l1_ids);
                 }
                 b
             }
@@ -134,7 +136,7 @@ pub fn deblock_picture(
             } else {
                 let mut b = [0u8; 4];
                 for i in 0..4 {
-                    b[i] = bs_luma_pair(info, is_b, (mbx4 + i as i32, mby4 - 1), (mbx4 + i as i32, mby4));
+                    b[i] = bs_luma_pair(info, is_b, (mbx4 + i as i32, mby4 - 1), (mbx4 + i as i32, mby4), l0_ids, l1_ids);
                 }
                 b
             }
@@ -147,7 +149,7 @@ pub fn deblock_picture(
             let c = (dx / 4) as i32;
             let mut b = [0u8; 4];
             for i in 0..4 {
-                b[i] = bs_luma_pair(info, is_b, (mbx4 + c - 1, mby4 + i as i32), (mbx4 + c, mby4 + i as i32));
+                b[i] = bs_luma_pair(info, is_b, (mbx4 + c - 1, mby4 + i as i32), (mbx4 + c, mby4 + i as i32), l0_ids, l1_ids);
             }
             b
         };
@@ -158,7 +160,7 @@ pub fn deblock_picture(
             let r = (dy / 4) as i32;
             let mut b = [0u8; 4];
             for i in 0..4 {
-                b[i] = bs_luma_pair(info, is_b, (mbx4 + i as i32, mby4 + r - 1), (mbx4 + i as i32, mby4 + r));
+                b[i] = bs_luma_pair(info, is_b, (mbx4 + i as i32, mby4 + r - 1), (mbx4 + i as i32, mby4 + r), l0_ids, l1_ids);
             }
             b
         };
@@ -229,7 +231,14 @@ fn expand_bs(bs4: [u8; 4], per_block: usize) -> [u8; 16] {
 /// §8.7.2.1 帧间相邻两个 4×4 亮度块的 `bS`（2 / 1 / 0）：
 /// 任一块有非零系数 ⇒ 2；否则参考索引不同或 MV 差超过阈值（x/y 任一分量
 /// 绝对值 ≥ 4 个 1/4 样本）⇒ 1；否则 0。
-fn bs_luma_pair(info: &PictureInfo, is_b: bool, p: (i32, i32), q: (i32, i32)) -> u8 {
+fn bs_luma_pair(
+    info: &PictureInfo,
+    is_b: bool,
+    p: (i32, i32),
+    q: (i32, i32),
+    l0_ids: &[RefId],
+    l1_ids: &[RefId],
+) -> u8 {
     // 8×8 变换块：去块滤波的“有残差”判定按整个 8×8 块（CBP 对应位）算，
     // 不能只看其中某一个 4×4 子块 —— 子块自己非零而兄弟为 0 时会把 bS 误判成 0。
     let nz = |(x4, y4): (i32, i32)| -> bool {
@@ -248,26 +257,45 @@ fn bs_luma_pair(info: &PictureInfo, is_b: bool, p: (i32, i32), q: (i32, i32)) ->
     if nz_p || nz_q {
         return 2;
     }
-    // 参考索引为 -1 的格子在 mv_get 里返回 None；按 FFmpeg check_mv 的口径当作
-    // 同一"未用"值（两边都 -1 不算不同，MV 差也是 0）。
+    // 参考帧等价性按**画面身份**比，不能直接比 ref_idx：参考列表按 active 数
+    // 补齐时（x264 开头就会把 active 发到 4 而实际只有 2 帧）同一张参考帧会
+    // 占多个不同下标的重复槽位，FFmpeg 的去块缓存用 ref2frm 把它们映射回同一
+    // 身份再比；直接比 ref_idx 会把同一画面误判成不同参考帧，bS 多出 1。
+    // 参考索引为 -1 表示未用，按 FFmpeg check_mv 的口径当作同一个「未用」值。
     let raw = |list: usize, x: i32, y: i32| info.mv_get_list(list, x, y).unwrap_or_default();
+    let ident = |m: MvInfo, ids: &[RefId]| -> i32 {
+        if m.ref_idx < 0 {
+            return -1;
+        }
+        match ids.get(m.ref_idx as usize) {
+            Some(r) => match r.long_term_frame_idx {
+                Some(idx) => 1000 + idx as i32,
+                None => r.frame_num as i32,
+            },
+            None => -1,
+        }
+    };
     let mv_diff = |a: MvInfo, b: MvInfo| {
         (a.mv.x - b.mv.x).abs() >= 4 || (a.mv.y - b.mv.y).abs() >= 4
     };
     let p0 = raw(0, p.0, p.1);
     let q0 = raw(0, q.0, q.1);
-    let mut v = p0.ref_idx != q0.ref_idx;
-    if !v && p0.ref_idx != -1 {
+    let id0p = ident(p0, l0_ids);
+    let id0q = ident(q0, l0_ids);
+    let mut v = id0p != id0q;
+    if !v && id0p != -1 {
         v = mv_diff(p0, q0);
     }
     if is_b {
         let p1 = raw(1, p.0, p.1);
         let q1 = raw(1, q.0, q.1);
+        let id1p = ident(p1, l1_ids);
+        let id1q = ident(q1, l1_ids);
         if !v {
-            v = p1.ref_idx != q1.ref_idx || mv_diff(p1, q1);
+            v = id1p != id1q || mv_diff(p1, q1);
         }
         if v {
-            if p0.ref_idx != q1.ref_idx || p1.ref_idx != q0.ref_idx {
+            if id0p != id1q || id1p != id0q {
                 return 1;
             }
             return u8::from(mv_diff(p0, q1) || mv_diff(p1, q0));
@@ -640,31 +668,45 @@ mod tests {
         let mut info = PictureInfo::new(1, 1);
         let p = (0i32, 0i32);
         let q = (1i32, 0i32);
+        let l0 = [
+            RefId { frame_num: 1, long_term_frame_idx: None },
+            RefId { frame_num: 2, long_term_frame_idx: None },
+        ];
+        let empty: [RefId; 0] = [];
         let a = MvInfo { mv: Mv::new(10, -6), ref_idx: 0 };
         let b = MvInfo { mv: Mv::new(10, -6), ref_idx: 0 };
         info.mv_set(0, 0, a);
         info.mv_set(1, 0, b);
-        assert_eq!(bs_luma_pair(&info, false, p, q), 0, "同参考、同 MV、无系数");
+        assert_eq!(bs_luma_pair(&info, false, p, q, &l0, &empty), 0, "同参考、同 MV、无系数");
 
         // 任一块有非零系数 ⇒ 2（优先于 MV 判断）
         info.tc.luma_set(1, 0, 3);
         info.mv_set(1, 0, MvInfo { mv: Mv::new(0, 0), ref_idx: 0 });
-        assert_eq!(bs_luma_pair(&info, false, p, q), 2);
+        assert_eq!(bs_luma_pair(&info, false, p, q, &l0, &empty), 2);
         info.tc.luma_set(1, 0, 0);
 
         // MV 分量差达到 4 个 1/4 样本才跳到 1；3 还不够
         info.mv_set(1, 0, MvInfo { mv: Mv::new(13, -6), ref_idx: 0 });
-        assert_eq!(bs_luma_pair(&info, false, p, q), 0, "|dx| = 3 不触发 bS=1");
+        assert_eq!(bs_luma_pair(&info, false, p, q, &l0, &empty), 0, "|dx| = 3 不触发 bS=1");
         info.mv_set(1, 0, MvInfo { mv: Mv::new(14, -6), ref_idx: 0 });
-        assert_eq!(bs_luma_pair(&info, false, p, q), 1, "|dx| = 4 触发 bS=1");
+        assert_eq!(bs_luma_pair(&info, false, p, q, &l0, &empty), 1, "|dx| = 4 触发 bS=1");
         info.mv_set(1, 0, MvInfo { mv: Mv::new(10, -2), ref_idx: 0 });
-        assert_eq!(bs_luma_pair(&info, false, p, q), 1, "|dy| = 4 触发 bS=1");
+        assert_eq!(bs_luma_pair(&info, false, p, q, &l0, &empty), 1, "|dy| = 4 触发 bS=1");
         info.mv_set(1, 0, MvInfo { mv: Mv::new(10, -3), ref_idx: 0 });
-        assert_eq!(bs_luma_pair(&info, false, p, q), 0, "|dy| = 3 不触发 bS=1");
+        assert_eq!(bs_luma_pair(&info, false, p, q, &l0, &empty), 0, "|dy| = 3 不触发 bS=1");
 
         // 同 MV、参考索引不同 ⇒ 1
         info.mv_set(1, 0, MvInfo { mv: Mv::new(10, -6), ref_idx: 1 });
-        assert_eq!(bs_luma_pair(&info, false, p, q), 1);
+        assert_eq!(bs_luma_pair(&info, false, p, q, &l0, &empty), 1);
+
+        // 不同 ref_idx 指向同一张参考帧（列表按 active 数补齐的重复槽位）⇒ 不算不同
+        let dup = [
+            RefId { frame_num: 7, long_term_frame_idx: None },
+            RefId { frame_num: 7, long_term_frame_idx: None },
+        ];
+        info.mv_set(0, 0, MvInfo { mv: Mv::new(10, -6), ref_idx: 0 });
+        info.mv_set(1, 0, MvInfo { mv: Mv::new(10, -6), ref_idx: 1 });
+        assert_eq!(bs_luma_pair(&info, false, p, q, &dup, &empty), 0, "重复槽位指向同一画面，bS 应为 0");
     }
 
     /// 4 个 `bS` 值展开到 16 个亮度/8 个色度样本的映射。
